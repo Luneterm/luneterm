@@ -10,6 +10,8 @@
 //! [`ProfileId::generate`], and the only code that joins one into a path is [`profile_dir`] and
 //! [`home_dir`].
 
+pub mod blocks;
+
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
