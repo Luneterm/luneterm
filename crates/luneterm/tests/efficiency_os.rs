@@ -36,6 +36,7 @@ fn spawn_child() -> Box<dyn Pty> {
         args: args.iter().map(|a| (*a).to_owned()).collect(),
         cwd: None,
         env: Vec::new(),
+        env_remove: Vec::new(),
     };
     lune_pty::PortablePtyBackend::new()
         .spawn(&options, size())
@@ -102,6 +103,7 @@ mod os {
             .to_vec(),
             cwd: None,
             env: vec![("EFFICIENCY_OS_CHILD".to_owned(), mode.to_owned())],
+            env_remove: Vec::new(),
         };
         let mut pty = lune_pty::PortablePtyBackend::new()
             .spawn(&options, size())

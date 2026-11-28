@@ -88,6 +88,7 @@ pub fn candidates(settings: &Settings, os: Os) -> Vec<SpawnOptions> {
         args,
         cwd: cwd.clone(),
         env: Vec::new(),
+        env_remove: Vec::new(),
     };
     let shell = settings.shell.trim();
     if !shell.is_empty() {
@@ -425,6 +426,7 @@ pub fn program_spawn(
         args,
         cwd: Some(spec.cwd.clone()),
         env: env.to_vec(),
+        env_remove: Vec::new(),
     };
     if os == Os::Windows {
         let found = windows_program(program, lookup, env)?;

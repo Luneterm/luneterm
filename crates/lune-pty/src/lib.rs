@@ -72,6 +72,12 @@ pub struct SpawnOptions {
     pub cwd: Option<PathBuf>,
     /// Added on top of the inherited environment (`TERM`, `COLORTERM`, `TERM_PROGRAM`, ...).
     pub env: Vec<(String, String)>,
+    /// Names removed from the inherited environment before `env` is added: the child gets the
+    /// inherited environment, minus these, plus `env`. A name in both lists ends up set to the
+    /// `env` value. On Unix a name matches exactly; on Windows it matches whatever its case
+    /// (portable-pty's `EnvEntry::map_key` lower-cases a key that is valid Unicode, and a key
+    /// that is not stays as it is, so it matches only itself).
+    pub env_remove: Vec<String>,
 }
 
 /// Line discipline of the PTY as seen from the terminal side.

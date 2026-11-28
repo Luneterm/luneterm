@@ -188,6 +188,7 @@ fn spawn_pty(program: &Path, args: &[String]) -> Result<Box<dyn Pty>, String> {
         args: args.to_vec(),
         cwd: None,
         env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
+        env_remove: Vec::new(),
     };
     lune_pty::PortablePtyBackend::new()
         .spawn(&options, pty_size())

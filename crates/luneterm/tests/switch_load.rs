@@ -168,6 +168,7 @@ fn start(mode: &str, cols: usize, rows: usize) -> LoadTab {
         args: args_of(mode),
         cwd: None,
         env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
+        env_remove: Vec::new(),
     };
     let size = PtySize {
         columns: cols as u16,

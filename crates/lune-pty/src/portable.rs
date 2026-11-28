@@ -121,6 +121,9 @@ impl PtyBackend for PortablePtyBackend {
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
         }
+        for key in &options.env_remove {
+            cmd.env_remove(key);
+        }
         for (key, value) in &options.env {
             cmd.env(key, value);
         }

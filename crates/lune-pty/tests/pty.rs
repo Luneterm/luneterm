@@ -49,6 +49,76 @@ mod unix {
         assert_eq!(s.wait_exit(DEADLINE), 0);
     }
 
+    /// A variable this process has, which a shell does not default or manage itself (`PATH` is
+    /// given a default by `sh` when it is absent, so it would not show a removal).
+    fn inherited_name() -> String {
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .map(|(k, _)| k)
+            .find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "PATH" | "PWD" | "OLDPWD" | "SHLVL" | "IFS" | "_"
+                ) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !k.starts_with(|c: char| c.is_ascii_digit())
+            })
+            .expect("the test process has an environment variable to remove")
+    }
+
+    /// Runs `echo "got:[${name-unset}]"` in a child with `env_remove` and `env` as given.
+    fn echo_var(name: &str, env_remove: Vec<String>, env: Vec<(String, String)>) -> String {
+        let mut options = sh(&format!("echo \"got:[${{{name}-unset}}]\""));
+        options.env_remove = env_remove;
+        options.env = env;
+        let mut s = Session::spawn(&options, size(80, 24));
+        assert_eq!(s.wait_exit(DEADLINE), 0);
+        s.wait_eof(DEADLINE);
+        let text = s.text();
+        text.lines()
+            .find_map(|line| line.strip_prefix("got:").map(str::to_owned))
+            .unwrap_or_else(|| panic!("no answer line in {text:?}"))
+    }
+
+    #[test]
+    fn env_remove_drops_an_inherited_variable() {
+        let name = inherited_name();
+        let value = std::env::var(&name).expect("UTF-8 value");
+        // The instrument first: with nothing removed the child sees the inherited value.
+        assert_eq!(
+            echo_var(&name, Vec::new(), Vec::new()),
+            format!("[{value}]")
+        );
+        // Removed: unset. An unrelated removed name changes nothing.
+        assert_eq!(echo_var(&name, vec![name.clone()], Vec::new()), "[unset]");
+        assert_eq!(
+            echo_var(&name, vec!["LUNE_NOT_SET_7f3a".to_owned()], Vec::new()),
+            format!("[{value}]")
+        );
+        // Unix matches exactly: the same name in another case removes nothing.
+        let other_case = if name.to_lowercase() != name {
+            name.to_lowercase()
+        } else {
+            name.to_uppercase()
+        };
+        if other_case != name {
+            assert_eq!(
+                echo_var(&name, vec![other_case], Vec::new()),
+                format!("[{value}]")
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_in_both_lists_ends_up_set_to_the_env_value() {
+        let name = inherited_name();
+        let got = echo_var(
+            &name,
+            vec![name.clone()],
+            vec![(name.clone(), "from-env".to_owned())],
+        );
+        assert_eq!(got, "[from-env]");
+    }
+
     #[test]
     fn exit_codes_are_reported_and_stable() {
         for code in [0, 7, 255] {
@@ -304,6 +374,28 @@ mod windows {
         s.write(b"exit\r");
         assert_eq!(s.wait_exit(DEADLINE), 0);
         s.wait_eof(DEADLINE);
+    }
+
+    /// `cmd /d /c echo %USERNAME%` with `env_remove` as given; the line cmd printed.
+    fn echo_username(env_remove: Vec<String>) -> String {
+        let mut options = cmd(&["/d", "/c", "echo", "got:%USERNAME%"]);
+        options.env_remove = env_remove;
+        let mut s = Session::spawn(&options, size(120, 30));
+        assert_eq!(s.wait_exit(DEADLINE), 0);
+        s.wait_eof(DEADLINE);
+        let text = s.text();
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("got:").map(str::to_owned))
+            .unwrap_or_else(|| panic!("no answer line in {text:?}"))
+    }
+
+    #[test]
+    fn env_remove_matches_whatever_the_case() {
+        // The instrument first: with nothing removed cmd expands the variable.
+        let kept = echo_username(Vec::new());
+        assert_ne!(kept, "%USERNAME%", "USERNAME is not inherited here");
+        // `cmd` leaves an unset variable's text as it is.
+        assert_eq!(echo_username(vec!["username".to_owned()]), "%USERNAME%");
     }
 
     #[test]
