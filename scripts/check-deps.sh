@@ -23,7 +23,7 @@ set -euo pipefail
 # One "<repo url> <40-hex rev>" pair per allowed git dependency. Nothing else is accepted: another
 # repo, a branch or tag, or another rev of either repo fails.
 ALLOWED_GIT=(
-  "https://github.com/lune-rs/luneui 8177b9d0175218d4ae5862d34b2184d8d8381bd5"
+  "https://github.com/lune-rs/luneui d263fafea1e9bdef138d75f67387e1648ad2e1b7"
   "https://github.com/lune-rs/lunepack be29be066341c52a1af95f9f6d7d30cabe2cba35"
 )
 

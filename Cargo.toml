@@ -13,7 +13,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 lune-vt = { path = "crates/lune-vt" }
 lune-pty = { path = "crates/lune-pty" }
-lune-ui = { git = "https://github.com/lune-rs/luneui", rev = "8177b9d0175218d4ae5862d34b2184d8d8381bd5" }
+lune-ui = { git = "https://github.com/lune-rs/luneui", rev = "d263fafea1e9bdef138d75f67387e1648ad2e1b7" }
 lune-termview = { path = "crates/lune-termview" }
 # The update client (auto-update plan step 2; CLAUDE.md decision 2 note in step 7). One pinned rev, held by scripts/check-deps.sh.
 lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
