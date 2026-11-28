@@ -79,6 +79,7 @@ use crate::persist::{
     Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restore_dirs, restore_layout,
     snapshot,
 };
+use crate::profiles::Profiles;
 use crate::raise;
 use crate::render::{
     Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
@@ -472,6 +473,7 @@ fn run_window(launch: Launch) -> ExitCode {
             Startup {
                 settings: Settings::default(),
                 workspace: None,
+                profiles: Profiles::default(),
                 notices: Vec::new(),
                 save_view: false,
             },
@@ -482,6 +484,7 @@ fn run_window(launch: Launch) -> ExitCode {
         event_loop.create_proxy(),
         persist,
         start.workspace,
+        start.profiles,
         start.notices,
         config_dir,
     );
@@ -1161,6 +1164,9 @@ struct App {
     instance: String,
     /// The tabs of the last run, restored when the window exists.
     startup_workspace: Option<Workspace>,
+    /// The profiles `profiles.json` holds. Loaded and kept; the profile tabs read it (later steps).
+    #[allow(dead_code)]
+    profiles: Profiles,
     /// What the files had wrong, shown once the first frame can show it.
     startup_notices: Vec<String>,
     guard: SaveGuard,
@@ -1286,6 +1292,7 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         persist: Persist,
         startup_workspace: Option<Workspace>,
+        profiles: Profiles,
         startup_notices: Vec<String>,
         config_dir: Option<PathBuf>,
     ) -> App {
@@ -1296,6 +1303,7 @@ impl App {
             instance: ctl::token::new().unwrap_or_default(),
             persist,
             startup_workspace,
+            profiles,
             startup_notices,
             guard: SaveGuard::new(),
             ws_dirty: false,

@@ -20,6 +20,7 @@
 //! before a tab starts in it.
 
 pub mod json_write;
+pub mod profiles_file;
 pub mod settings_file;
 pub mod workspace;
 
@@ -34,14 +35,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lune_ui::json::{MAX_INPUT, Value};
 
 pub use json_write::{Json, WriteError};
+pub use profiles_file::{PROFILES_VERSION, ProfilesDoc, parse_profiles, render_profiles};
 pub use settings_file::{SETTINGS_VERSION, SettingsDoc, parse_settings, render_settings};
 pub use workspace::{
     MAX_TABS, SaveGuard, TabInfo, TabState, WORKSPACE_VERSION, Workspace, parse_workspace,
-    render_workspace, restore_dirs, restore_layout, snapshot,
+    render_workspace, restorable, restore_dirs, restore_layout, snapshot,
 };
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const WORKSPACE_FILE: &str = "workspace.json";
+pub const PROFILES_FILE: &str = "profiles.json";
 
 /// The most a backup copies: a file past this is not kept, and not saved over.
 pub const MAX_BACKUP_BYTES: u64 = 64 << 20;
@@ -410,8 +413,10 @@ pub struct Persist {
     persister: Option<Persister>,
     settings_unknown: Vec<(String, Json)>,
     workspace_unknown: Vec<(String, Json)>,
+    profiles_unknown: Vec<(String, Json)>,
     settings_blocked: bool,
     workspace_blocked: bool,
+    profiles_blocked: bool,
     /// The workspace file was rejected: it is not rewritten until the user touches the tabs.
     workspace_armed: bool,
 }
@@ -421,7 +426,10 @@ pub struct Persist {
 #[derive(Debug)]
 pub struct Startup {
     pub settings: Settings,
+    /// The tabs of the last run that can be restored: a tab in a profile that is not listed is
+    /// not among them (D7).
     pub workspace: Option<Workspace>,
+    pub profiles: Profiles,
     pub notices: Vec<String>,
     /// The view was decided by this start (D23) and no file says so yet: the app saves the
     /// settings once, so a later start cannot decide differently. Never set for a settings file
@@ -429,6 +437,7 @@ pub struct Startup {
     pub save_view: bool,
 }
 
+use crate::profiles::Profiles;
 use crate::settings::Settings;
 
 impl Persist {
@@ -438,8 +447,10 @@ impl Persist {
             persister: None,
             settings_unknown: Vec::new(),
             workspace_unknown: Vec::new(),
+            profiles_unknown: Vec::new(),
             settings_blocked: true,
             workspace_blocked: true,
+            profiles_blocked: true,
             workspace_armed: false,
         }
     }
@@ -452,8 +463,10 @@ impl Persist {
             persister: None,
             settings_unknown: Vec::new(),
             workspace_unknown: Vec::new(),
+            profiles_unknown: Vec::new(),
             settings_blocked: false,
             workspace_blocked: false,
+            profiles_blocked: false,
             workspace_armed: true,
         };
         // Whether the directory holds a settings file, and whether it may be rewritten at start.
@@ -478,12 +491,40 @@ impl Persist {
                 Settings::default()
             }
         };
+        // A profiles file is not what an earlier version left: it does not decide the view (D23).
+        let profiles = match store.load(PROFILES_FILE, parse_profiles) {
+            Loaded::Missing => Profiles::default(),
+            Loaded::Ok(doc) => {
+                persist.profiles_unknown = doc.unknown;
+                doc.profiles
+            }
+            Loaded::Rejected {
+                backup,
+                save_blocked,
+                ..
+            } => {
+                persist.profiles_blocked = save_blocked;
+                notices.push(rejected_notice("Profiles", backup.is_some()));
+                Profiles::default()
+            }
+        };
         let mut workspace_file = false;
         let workspace = match store.load(WORKSPACE_FILE, parse_workspace) {
             Loaded::Missing => None,
             Loaded::Ok(ws) => {
                 workspace_file = true;
                 persist.workspace_unknown.clone_from(&ws.unknown);
+                // A tab in a profile that is not listed (deleted, or the profiles file was
+                // rejected) is not restored: never reopened in the real home (D7).
+                let (tabs, active) = restorable(ws.tabs, ws.active, &profiles);
+                let mut groups = ws.groups;
+                groups.retain(|g| tabs.iter().any(|t| t.group.as_ref() == Some(&g.name)));
+                let ws = Workspace {
+                    tabs,
+                    active,
+                    groups,
+                    unknown: ws.unknown,
+                };
                 (!ws.tabs.is_empty()).then_some(ws)
             }
             Loaded::Rejected {
@@ -520,6 +561,7 @@ impl Persist {
             Startup {
                 settings,
                 workspace,
+                profiles,
                 notices,
                 save_view,
             },
@@ -538,6 +580,23 @@ impl Persist {
         match (render_settings(&doc), &self.persister) {
             (Ok(text), Some(p)) => p.submit(SETTINGS_FILE, text.into_bytes()),
             (Err(e), _) => eprintln!("luneterm: settings not saved: {e:?}"),
+            _ => {}
+        }
+    }
+
+    /// Saves the profiles (the user changed one). Does nothing when the file is blocked. A file
+    /// that was rejected at start is first written by this, never before.
+    pub fn save_profiles(&self, profiles: &Profiles) {
+        if self.profiles_blocked {
+            return;
+        }
+        let doc = ProfilesDoc {
+            profiles: profiles.clone(),
+            unknown: self.profiles_unknown.clone(),
+        };
+        match (render_profiles(&doc), &self.persister) {
+            (Ok(text), Some(p)) => p.submit(PROFILES_FILE, text.into_bytes()),
+            (Err(e), _) => eprintln!("luneterm: profiles not saved: {e:?}"),
             _ => {}
         }
     }

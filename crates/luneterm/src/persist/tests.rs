@@ -705,6 +705,7 @@ mod v0_8_0 {
                         current_directory: dir_text(tab, "live_cwd"),
                         manual_title: title_text(tab),
                         group: None,
+                        profile: None,
                     }),
                     _ => None,
                 })
@@ -1006,4 +1007,180 @@ fn no_persistence_writes_and_reads_nothing() {
     p.save_workspace(&Workspace::default());
     assert!(!p.workspace_writable());
     assert!(p.flush(Duration::from_millis(10)));
+}
+
+// ------------------------------------------------------------------------------- profiles
+
+fn profile_id(text: &str) -> crate::profiles::ProfileId {
+    crate::profiles::ProfileId::parse(text).expect("an id")
+}
+
+fn one_profile() -> crate::profiles::Profiles {
+    use crate::profiles::{ProfileColor, Profiles, Share};
+    let mut p = Profiles::default();
+    p.create(
+        profile_id("p7k2m"),
+        "Client A",
+        ProfileColor::Teal,
+        Share::recommended(),
+    )
+    .expect("room");
+    p.set_new_tab(Some(&profile_id("p7k2m")));
+    p
+}
+
+#[test]
+fn saved_profiles_load_back_with_what_the_file_held_that_is_unknown() {
+    let s = Scratch::new("profiles-round");
+    fs::write(
+        s.0.join(PROFILES_FILE),
+        br#"{"version":1,"later":[1],"profiles":[{"id":"p7k2m","name":"A","color":"pink","share":{},"note":"x"}]}"#,
+    )
+    .expect("write");
+    let (persist, start) = Persist::load(s.store());
+    assert!(start.notices.is_empty());
+    assert_eq!(start.profiles.list.len(), 1);
+    let mut profiles = start.profiles.clone();
+    profiles.set_new_tab(Some(&profile_id("p7k2m")));
+    persist.save_profiles(&profiles);
+    assert!(persist.flush(Duration::from_secs(5)));
+    let text = fs::read_to_string(s.0.join(PROFILES_FILE)).expect("file");
+    assert!(
+        text.contains(r#""later":[1]"#) && text.contains(r#""note":"x""#),
+        "{text}"
+    );
+    let (_, again) = Persist::load(s.store());
+    assert_eq!(again.profiles, profiles);
+    assert!(again.notices.is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(s.0.join(PROFILES_FILE))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn a_missing_profiles_file_is_no_profiles_and_nothing_is_written() {
+    let s = Scratch::new("profiles-missing");
+    let (persist, start) = Persist::load(s.store());
+    assert!(start.profiles.list.is_empty() && start.profiles.new_tab.is_none());
+    assert!(persist.flush(Duration::from_secs(5)));
+    assert!(!s.0.join(PROFILES_FILE).exists());
+}
+
+#[test]
+fn a_profiles_file_that_cannot_be_read_is_kept_noticed_and_not_saved_over_until_a_change() {
+    for (tag, bytes) in [
+        ("garbage", b"not json".to_vec()),
+        ("version", br#"{"version":2,"profiles":[]}"#.to_vec()),
+        ("array", b"[]".to_vec()),
+    ] {
+        let s = Scratch::new(&format!("profiles-bad-{tag}"));
+        fs::write(s.0.join(PROFILES_FILE), &bytes).expect("write");
+        let (persist, start) = Persist::load(s.store());
+        assert!(start.profiles.list.is_empty(), "{tag}");
+        assert_eq!(start.notices.len(), 1, "{tag}");
+        assert!(
+            start.notices[0].starts_with("Profiles could not be read"),
+            "{tag}"
+        );
+        assert_eq!(
+            fs::read(s.0.join("profiles.json.bak")).expect("backup"),
+            bytes,
+            "{tag}"
+        );
+        assert_eq!(
+            fs::read(s.0.join(PROFILES_FILE)).expect("file"),
+            bytes,
+            "{tag}: untouched"
+        );
+        assert!(persist.flush(Duration::from_secs(5)));
+        assert_eq!(
+            fs::read(s.0.join(PROFILES_FILE)).expect("file"),
+            bytes,
+            "{tag}: still"
+        );
+        // The user changes a profile: now it is written.
+        persist.save_profiles(&one_profile());
+        assert!(persist.flush(Duration::from_secs(5)));
+        let (_, again) = Persist::load(s.store());
+        assert_eq!(again.profiles, one_profile(), "{tag}");
+    }
+}
+
+#[test]
+fn a_profiles_file_over_1_mib_is_rejected_and_never_read() {
+    let s = Scratch::new("profiles-big");
+    let pad = "x".repeat(lune_ui::json::MAX_INPUT);
+    fs::write(
+        s.0.join(PROFILES_FILE),
+        format!(r#"{{"version":1,"profiles":[],"pad":"{pad}"}}"#),
+    )
+    .expect("write");
+    let (_, start) = Persist::load(s.store());
+    assert!(start.profiles.list.is_empty());
+    assert_eq!(start.notices.len(), 1);
+}
+
+#[test]
+fn a_directory_with_only_profiles_is_still_a_new_install() {
+    // 3.9: neither the file nor the folder decides the view (D23).
+    let s = Scratch::new("profiles-new-install");
+    fs::write(
+        s.0.join(PROFILES_FILE),
+        br#"{"version":1,"profiles":[{"id":"p7k2m","name":"A"}]}"#,
+    )
+    .expect("write");
+    fs::create_dir_all(s.0.join("profiles").join("p7k2m").join("home")).expect("dirs");
+    let (_, start) = Persist::load(s.store());
+    assert_eq!(start.profiles.list.len(), 1);
+    assert_eq!(start.settings.side_pane, Some(true));
+    assert!(start.save_view);
+}
+
+#[test]
+fn a_tab_of_a_profile_that_is_not_listed_is_not_restored() {
+    let s = Scratch::new("profiles-restore");
+    let ws = br#"{"version":1,"active":2,"tabs":[
+        {"cwd":"/a"},{"cwd":"/b","profile":"gone1","group":"G"},
+        {"cwd":"/c","profile":"p7k2m","group":"H"},{"cwd":"/d","profile":"gone1"}],
+        "groups":[{"name":"G","color":"red","collapsed":false},{"name":"H","color":"blue","collapsed":true}]}"#;
+    fs::write(s.0.join(WORKSPACE_FILE), ws).expect("write");
+    // With the profile listed: the tabs of listed profiles stay, the active one is the same tab.
+    fs::write(
+        s.0.join(PROFILES_FILE),
+        br#"{"version":1,"profiles":[{"id":"p7k2m","name":"A"}]}"#,
+    )
+    .expect("write");
+    let (_, start) = Persist::load(s.store());
+    let restored = start.workspace.expect("a workspace");
+    let dirs: Vec<_> = restored
+        .tabs
+        .iter()
+        .map(|t| t.working_directory.as_deref().expect("cwd"))
+        .collect();
+    assert_eq!(dirs, ["/a", "/c"]);
+    assert_eq!(restored.active, 1);
+    assert_eq!(restored.tabs[1].profile.as_deref(), Some("p7k2m"));
+    let groups: Vec<_> = restored.groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(groups, ["H"], "a group none of the kept tabs is in is gone");
+    // The profiles file was rejected: no profile is listed, so the profile tabs are not restored.
+    fs::write(s.0.join(PROFILES_FILE), b"not json").expect("write");
+    let (_, start) = Persist::load(s.store());
+    let restored = start.workspace.expect("a workspace");
+    assert_eq!(restored.tabs.len(), 1);
+    assert_eq!(restored.tabs[0].profile, None);
+    assert_eq!(restored.active, 0);
+    // Only profile tabs, and none listed: no workspace, as for an empty one.
+    fs::write(
+        s.0.join(WORKSPACE_FILE),
+        br#"{"version":1,"tabs":[{"cwd":"/b","profile":"gone1"}]}"#,
+    )
+    .expect("write");
+    let (_, start) = Persist::load(s.store());
+    assert!(start.workspace.is_none());
 }
