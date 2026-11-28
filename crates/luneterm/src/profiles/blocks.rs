@@ -192,7 +192,7 @@ pub fn edit(existing: Option<&[u8]>, want: Option<&str>, prefix: &str) -> Edit {
 pub struct BadPath;
 
 /// `path` as text, when it has no control character.
-fn text_of(path: &Path) -> Result<&str, BadPath> {
+pub(super) fn text_of(path: &Path) -> Result<&str, BadPath> {
     let text = path.to_str().ok_or(BadPath)?;
     if text.chars().any(|c| c < '\u{20}' || c == '\u{7f}') {
         return Err(BadPath);

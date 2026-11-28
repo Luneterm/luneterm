@@ -11,6 +11,7 @@
 //! [`home_dir`].
 
 pub mod blocks;
+pub mod home;
 
 use std::fmt;
 use std::io;

@@ -206,6 +206,18 @@ mod platform {
     }
 }
 
+/// The effective user id (for the profile home's checks, `profiles::home`).
+#[cfg(unix)]
+pub(crate) fn euid() -> u32 {
+    platform::euid()
+}
+
+/// `lstat` of `path` (for the profile home's checks, `profiles::home`).
+#[cfg(unix)]
+pub(crate) fn lstat_facts(path: &Path) -> io::Result<Facts> {
+    platform::facts(path)
+}
+
 // ------------------------------------------------------------------------------- installing
 
 /// The scripts are in place: their directory, checked.
