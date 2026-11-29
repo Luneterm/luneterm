@@ -238,14 +238,18 @@ mod windows {
         }
         let out_literal = pwsh_literal(&out.display().to_string());
         let line = format!(
-            "[IO.File]::WriteAllText({out_literal}, \"$HOME|$PROFILE|$(try {{ LtFn }} catch {{ 'MISSING' }})|$(if (Test-Path variable:LtVar) {{ $LtVar }} else {{ 'MISSING' }})|$((Get-PSReadLineOption).HistorySavePath)|$env:USERPROFILE|$(if (Test-Path variable:LtReal) {{ $LtReal }} else {{ 'MISSING' }})\")\r"
+            "[IO.File]::WriteAllText({out_literal}, \"$HOME|$PROFILE|$(try {{ LtFn }} catch {{ 'MISSING' }})|$(if (Test-Path variable:LtVar) {{ $LtVar }} else {{ 'MISSING' }})|$((Get-PSReadLineOption).HistorySavePath)|$env:USERPROFILE|$(if (Test-Path variable:LtReal) {{ $LtReal }} else {{ 'MISSING' }})|END\")\r"
         );
         pty.write_all(line.as_bytes())
             .map_err(|e| format!("write: {:?}", e.kind()))?;
         let started = Instant::now();
+        // `WriteAllText` creates the file before it writes: the answer is whole only once its
+        // last field, `END`, is there.
         let answer = loop {
-            if let Ok(text) = fs::read_to_string(out) {
-                break text;
+            if let Ok(text) = fs::read_to_string(out)
+                && let Some(whole) = text.strip_suffix("|END")
+            {
+                break whole.to_owned();
             }
             if started.elapsed() > ANSWER_WAIT {
                 stop(&mut *pty);
