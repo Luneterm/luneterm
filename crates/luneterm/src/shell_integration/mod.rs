@@ -406,6 +406,66 @@ pub fn pwsh_command(script: &str) -> String {
     )
 }
 
+/// The arguments of a profile tab's PowerShell (D13, plan 7.3): `-NoProfile -NoExit -Command
+/// <loader>`, with `home` the profile's home and `install` the integration scripts when the
+/// setting is on. `None` when the spawn is not PowerShell with no arguments (`original_args` are the
+/// spawn's before integration; one with arguments, cmd and every other shell is left alone) or the
+/// system is not Windows (on macOS and Linux `$PROFILE` follows `HOME`).
+///
+/// PowerShell follows `USERPROFILE` for `$HOME`, `~`, the FileSystem provider's home, `$PROFILE`
+/// and the PSReadLine history path (measured with 5.1 and 7.7, plan notes "7.1"), so the loader
+/// only has to say so explicitly (a redirected `Documents` folder would otherwise lead the
+/// profile to the real one) and to load the profile itself: `-NoProfile` keeps the real one out.
+/// The profile's text is evaluated, not the file, so the execution policy does not apply to it;
+/// its unscoped definitions are visible at the prompt because the text runs in the session's
+/// scope. Every path enters through [`pwsh_literal`].
+pub fn profile_powershell(
+    program: Option<&str>,
+    original_args: &[String],
+    home: &str,
+    install: Option<&Install>,
+    os: Os,
+) -> Option<Vec<String>> {
+    if os != Os::Windows || !original_args.is_empty() {
+        return None;
+    }
+    let program = program?;
+    if detect_kind(program, os) != ShellKind::PowerShell {
+        return None;
+    }
+    let stem = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let folder = if stem.strip_suffix(".exe").unwrap_or(&stem) == "powershell" {
+        "WindowsPowerShell"
+    } else {
+        "PowerShell"
+    };
+    let home = home.trim_end_matches(['/', '\\']);
+    let profile = pwsh_literal(&format!(
+        "{home}\\Documents\\{folder}\\Microsoft.PowerShell_profile.ps1"
+    ));
+    let home = pwsh_literal(home);
+    let mut loader = format!(
+        "$PROFILE = {profile}; \
+         try {{ Set-Variable -Name HOME -Value {home} -Force -Scope Global }} catch {{}}; \
+         try {{ (Get-PSProvider FileSystem).Home = {home} }} catch {{}}; \
+         if (Test-Path -LiteralPath $PROFILE) {{ try {{ Invoke-Expression (Get-Content -Raw -Encoding UTF8 -LiteralPath $PROFILE) }} catch {{ $_ }} }}"
+    );
+    if let Some(install) = install {
+        loader.push_str("; ");
+        loader.push_str(&pwsh_command(&install.pwsh_script()));
+    }
+    Some(vec![
+        "-NoProfile".to_owned(),
+        "-NoExit".to_owned(),
+        "-Command".to_owned(),
+        loader,
+    ])
+}
+
 /// Whether `args` are the default of bash: none, or exactly `-l`.
 fn default_bash_args(args: &[String]) -> bool {
     args.is_empty() || (args.len() == 1 && args[0] == "-l")

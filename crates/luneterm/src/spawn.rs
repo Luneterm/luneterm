@@ -265,67 +265,130 @@ pub struct EnvChange {
 /// Why a profile tab has no environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileEnvError {
-    /// Windows has its own environment (step 7); until then a profile tab does not start there.
-    Unsupported,
     /// A path is relative, not UTF-8, or has a control character.
     BadPath,
 }
 
-/// `path` as text when it is absolute, UTF-8 and has no control character.
-fn usable(path: &Path) -> Option<&str> {
-    let text = path.to_str()?;
-    (path.is_absolute() && !text.chars().any(|c| c < '\u{20}' || c == '\u{7f}')).then_some(text)
+/// Whether `text` is an absolute path of `os` with no control character. Judged on the text, so a
+/// Windows path is judged the same on every host.
+fn usable(os: Os, text: &str) -> bool {
+    let absolute = if os == Os::Windows {
+        let b = text.as_bytes();
+        text.starts_with("\\\\")
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/'))
+    } else {
+        text.starts_with('/')
+    };
+    absolute && !text.chars().any(|c| c < '\u{20}' || c == '\u{7f}')
 }
 
-/// The environment change of a profile tab (D5, D10, D23). `lookup` reads the app's environment (a
-/// variable set to the empty string counts as unset).
+/// `base` and `parts` joined with the separator of `os`, as text.
+fn join_text(os: Os, base: &str, parts: &[&str]) -> String {
+    let sep = if os == Os::Windows { '\\' } else { '/' };
+    let mut out = base.trim_end_matches(sep).to_owned();
+    for part in parts {
+        out.push(sep);
+        out.push_str(part);
+    }
+    out
+}
+
+/// A path as the text of an environment value: absolute and clean, else [`ProfileEnvError::BadPath`].
+fn env_text(os: Os, path: &Path) -> Result<&str, ProfileEnvError> {
+    path.to_str()
+        .filter(|t| usable(os, t))
+        .ok_or(ProfileEnvError::BadPath)
+}
+
+/// The environment change of a profile tab (D5, D10, D13, D23). `lookup` reads the app's
+/// environment (a variable set to the empty string counts as unset).
 ///
 /// macOS and Linux: `HOME` and `LUNETERM_CONFIG_DIR` are set; [`PROFILE_REMOVED`] is removed. With
 /// `cloud` off the four of [`CLOUD_VARS`] are removed too; with it on each the app's environment
 /// does not set is pointed at the real file, and one it does set is left as it is. With no real
 /// paths, or a Luneterm started inside a profile (its "real home" is a profile's), none is set.
+///
+/// Windows: `USERPROFILE` and `HOME` are the profile's home (`USERPROFILE` is what PowerShell
+/// follows), `HOMEDRIVE` and `HOMEPATH` too when the home has a drive letter and are removed when it
+/// has not, `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` are removed. Cloud as above for the three
+/// files; `CLOUDSDK_CONFIG` is left alone (gcloud keeps its directory under `%APPDATA%`, which is
+/// never moved), and so are `APPDATA` and `LOCALAPPDATA`.
 pub fn profile_env(
     os: Os,
     profile: &ProfileSpawn,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<EnvChange, ProfileEnvError> {
-    if os == Os::Windows {
-        return Err(ProfileEnvError::Unsupported);
+    let home = env_text(os, &profile.home)?;
+    let config = env_text(os, &profile.config_dir)?;
+    let windows = os == Os::Windows;
+    let mut change = EnvChange::default();
+    if windows {
+        change.set.push(("USERPROFILE".to_owned(), home.to_owned()));
     }
-    let home = usable(&profile.home).ok_or(ProfileEnvError::BadPath)?;
-    let config = usable(&profile.config_dir).ok_or(ProfileEnvError::BadPath)?;
-    let mut change = EnvChange {
-        set: vec![
-            ("HOME".to_owned(), home.to_owned()),
-            (CONFIG_DIR_VAR.to_owned(), config.to_owned()),
-        ],
-        remove: PROFILE_REMOVED.iter().map(|k| (*k).to_owned()).collect(),
+    change.set.push(("HOME".to_owned(), home.to_owned()));
+    change
+        .set
+        .push((CONFIG_DIR_VAR.to_owned(), config.to_owned()));
+    let remove: &[&str] = if windows {
+        &["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"]
+    } else {
+        &PROFILE_REMOVED
+    };
+    change.remove = remove.iter().map(|k| (*k).to_owned()).collect();
+    if windows {
+        let b = home.as_bytes();
+        if b[1] == b':' {
+            change
+                .set
+                .push(("HOMEDRIVE".to_owned(), home[..2].to_owned()));
+            change
+                .set
+                .push(("HOMEPATH".to_owned(), home[2..].to_owned()));
+        } else {
+            change.remove.push("HOMEDRIVE".to_owned());
+            change.remove.push("HOMEPATH".to_owned());
+        }
+    }
+    // gcloud's directory is under `%APPDATA%` on Windows, which is not moved.
+    let cloud: &[&str] = if windows {
+        &CLOUD_VARS[..3]
+    } else {
+        &CLOUD_VARS
     };
     if !profile.cloud {
-        change
-            .remove
-            .extend(CLOUD_VARS.iter().map(|k| (*k).to_owned()));
+        change.remove.extend(cloud.iter().map(|k| (*k).to_owned()));
         return Ok(change);
     }
     let Some(real) = profile.real.as_ref().filter(|r| !r.nested) else {
         return Ok(change);
     };
-    let files = [
-        real.home.join(".aws").join("config"),
-        real.home.join(".aws").join("credentials"),
-        real.home.join(".kube").join("config"),
-        real.config.join("gcloud"),
+    let real_home = env_text(os, &real.home)?;
+    let mut files = vec![
+        join_text(os, real_home, &[".aws", "config"]),
+        join_text(os, real_home, &[".aws", "credentials"]),
+        join_text(os, real_home, &[".kube", "config"]),
     ];
-    for (key, file) in CLOUD_VARS.iter().zip(files) {
-        if lookup(key).is_some_and(|v| !v.is_empty()) {
-            continue;
+    if !windows {
+        files.push(join_text(os, env_text(os, &real.config)?, &["gcloud"]));
+    }
+    for (key, file) in cloud.iter().zip(files) {
+        if lookup(key).is_none_or(|v| v.is_empty()) {
+            change.set.push(((*key).to_owned(), file));
         }
-        change.set.push((
-            (*key).to_owned(),
-            usable(&file).ok_or(ProfileEnvError::BadPath)?.to_owned(),
-        ));
     }
     Ok(change)
+}
+
+/// Whether two environment names are the same variable on this system (Windows ignores case).
+fn same_key(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 /// Puts `change` on one spawn: a variable of `set` replaces any the spawn has; what is to be
@@ -333,12 +396,12 @@ pub fn profile_env(
 fn apply_change(options: &mut SpawnOptions, change: &EnvChange) {
     options
         .env
-        .retain(|(k, _)| !change.set.iter().any(|(s, _)| s == k));
+        .retain(|(k, _)| !change.set.iter().any(|(s, _)| same_key(s, k)));
     options.env.extend(change.set.iter().cloned());
     options.env_remove = change
         .remove
         .iter()
-        .filter(|k| !options.env.iter().any(|(set, _)| set == *k))
+        .filter(|k| !options.env.iter().any(|(set, _)| same_key(set, k)))
         .cloned()
         .collect();
 }
@@ -370,10 +433,9 @@ fn home_failure(error: HomeError) -> SpawnFailure {
 }
 
 fn env_failure(error: ProfileEnvError) -> SpawnFailure {
-    profile_failure(match error {
-        ProfileEnvError::Unsupported => io::ErrorKind::Unsupported,
-        ProfileEnvError::BadPath => io::ErrorKind::InvalidInput,
-    })
+    match error {
+        ProfileEnvError::BadPath => profile_failure(io::ErrorKind::InvalidInput),
+    }
 }
 
 /// A profile tab to start: the profile and what it needs of the app.
@@ -530,7 +592,7 @@ pub fn launch_with(
         .map(|p| profile_env(Os::HOST, p, &process_env).map_err(env_failure))
         .transpose()?;
     if let Some(change) = &change {
-        env.retain(|(k, _)| !change.set.iter().any(|(s, _)| s == k));
+        env.retain(|(k, _)| !change.set.iter().any(|(s, _)| same_key(s, k)));
         env.extend(change.set.iter().cloned());
     }
     let mut installed: Option<Option<shell_integration::Install>> = None;
@@ -563,10 +625,24 @@ pub fn launch_with(
     };
     let mut list = spawn_list(settings, Os::HOST, &env, cwd, &var, &mut install);
     if let (Some(change), Some(profile)) = (&change, profile) {
-        for options in &mut list {
+        let originals = candidates(settings, Os::HOST);
+        let scripts = settings.shell_integration.then(&mut install).flatten();
+        for (options, original) in list.iter_mut().zip(&originals) {
             apply_change(options, change);
             if options.cwd.is_none() {
                 options.cwd = Some(profile.home.clone());
+            }
+            // Windows PowerShell with no arguments loads the profile's own profile (D13).
+            if let Some(home) = profile.home.to_str()
+                && let Some(args) = shell_integration::profile_powershell(
+                    original.program.as_deref().and_then(Path::to_str),
+                    &original.args,
+                    home,
+                    scripts.as_ref(),
+                    Os::HOST,
+                )
+            {
+                options.args = args;
             }
         }
     }
@@ -1734,6 +1810,97 @@ mod tests {
 
     // ------------------------------------------------------------------------- profile tabs
 
+    /// The Windows arm is text: it runs, and is pinned, on every host.
+    mod profile_windows {
+        use super::*;
+        use crate::profiles::home::RealPaths;
+
+        fn spawn_for(home: &str, cloud: bool, real: Option<RealPaths>) -> ProfileSpawn {
+            ProfileSpawn {
+                home: PathBuf::from(home),
+                config_dir: PathBuf::from("C:\\Users\\ann\\.luneterm"),
+                real,
+                cloud,
+            }
+        }
+
+        fn real() -> RealPaths {
+            RealPaths {
+                home: PathBuf::from("C:\\Users\\ann"),
+                config: PathBuf::from("C:\\Users\\ann\\.config"),
+                documents: Some(PathBuf::from("C:\\Users\\ann\\Documents")),
+                nested: false,
+            }
+        }
+
+        const HOME: &str = "C:\\Users\\ann\\.luneterm\\profiles\\p7k2m\\home";
+
+        #[test]
+        fn the_windows_environment_is_exactly_these_keys() {
+            let got =
+                profile_env(Os::Windows, &spawn_for(HOME, false, None), &|_| None).expect("env");
+            assert_eq!(
+                got.set,
+                pairs(&[
+                    ("USERPROFILE", HOME),
+                    ("HOME", HOME),
+                    ("LUNETERM_CONFIG_DIR", "C:\\Users\\ann\\.luneterm"),
+                    ("HOMEDRIVE", "C:"),
+                    ("HOMEPATH", "\\Users\\ann\\.luneterm\\profiles\\p7k2m\\home"),
+                ])
+            );
+            assert_eq!(
+                got.remove,
+                [
+                    "XDG_CONFIG_HOME",
+                    "GIT_CONFIG_GLOBAL",
+                    "AWS_CONFIG_FILE",
+                    "AWS_SHARED_CREDENTIALS_FILE",
+                    "KUBECONFIG"
+                ]
+            );
+            // APPDATA, LOCALAPPDATA and gcloud's directory are never touched.
+            for key in ["APPDATA", "LOCALAPPDATA", "CLOUDSDK_CONFIG"] {
+                assert!(!got.set.iter().any(|(k, _)| k == key), "{key}");
+                assert!(!got.remove.iter().any(|k| k == key), "{key}");
+            }
+        }
+
+        #[test]
+        fn a_home_with_no_drive_letter_removes_the_drive_variables() {
+            let unc = "\\\\server\\share\\home";
+            let got =
+                profile_env(Os::Windows, &spawn_for(unc, false, None), &|_| None).expect("env");
+            assert!(
+                !got.set
+                    .iter()
+                    .any(|(k, _)| k == "HOMEDRIVE" || k == "HOMEPATH")
+            );
+            assert!(got.remove.iter().any(|k| k == "HOMEDRIVE"));
+            assert!(got.remove.iter().any(|k| k == "HOMEPATH"));
+            assert_eq!(value(&got.set, "USERPROFILE"), Some(unc));
+        }
+
+        #[test]
+        fn cloud_sharing_points_three_files_at_the_real_ones_and_leaves_gcloud_alone() {
+            let got = profile_env(Os::Windows, &spawn_for(HOME, true, Some(real())), &|k| {
+                (k == "KUBECONFIG").then(|| "D:\\kube".to_owned())
+            })
+            .expect("env");
+            assert_eq!(
+                value(&got.set, "AWS_CONFIG_FILE"),
+                Some("C:\\Users\\ann\\.aws\\config")
+            );
+            assert_eq!(
+                value(&got.set, "AWS_SHARED_CREDENTIALS_FILE"),
+                Some("C:\\Users\\ann\\.aws\\credentials")
+            );
+            assert_eq!(value(&got.set, "KUBECONFIG"), None, "the app's own stays");
+            assert_eq!(got.remove, ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"]);
+            assert!(!got.set.iter().any(|(k, _)| k == "CLOUDSDK_CONFIG"));
+        }
+    }
+
     #[cfg(unix)]
     mod profile {
         use super::*;
@@ -1844,10 +2011,23 @@ mod tests {
 
         #[test]
         fn a_path_that_cannot_be_an_environment_value_is_refused() {
-            assert_eq!(
-                profile_env(Os::Windows, &spawn_for(false, None), &lookup(&[])),
-                Err(ProfileEnvError::Unsupported)
-            );
+            // Windows judges a path as Windows text, on any host.
+            for home in [
+                "/cfg/home",
+                "relative\\home",
+                "C:",
+                "C:home",
+                "C:\\h\\ome\u{7f}",
+            ] {
+                let mut p = spawn_for(false, None);
+                p.home = PathBuf::from(home);
+                p.config_dir = PathBuf::from("C:\\cfg");
+                assert_eq!(
+                    profile_env(Os::Windows, &p, &lookup(&[])),
+                    Err(ProfileEnvError::BadPath),
+                    "{home:?}"
+                );
+            }
             for (home, config) in [
                 ("relative/home", "/cfg"),
                 ("/cfg/home\n", "/cfg"),
