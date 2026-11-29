@@ -3215,7 +3215,23 @@ mod tests {
 
         use super::*;
 
-        const CONFIG: &str = "/Users/demo/.luneterm";
+        // Absolute on the system the test runs on (a `/Users/...` path is not absolute on
+        // Windows, and the page makes the config directory absolute before it shows a home).
+        const HOME: &str = if cfg!(windows) {
+            r"C:\Users\demo"
+        } else {
+            "/Users/demo"
+        };
+        const CONFIG: &str = if cfg!(windows) {
+            r"C:\Users\demo\.luneterm"
+        } else {
+            "/Users/demo/.luneterm"
+        };
+        const REAL_CONFIG: &str = if cfg!(windows) {
+            r"C:\Users\demo\.config"
+        } else {
+            "/Users/demo/.config"
+        };
         const NAME_LEN: f32 = 1040.0;
 
         struct Page {
@@ -3246,8 +3262,8 @@ mod tests {
                     list,
                     outcomes: HashMap::new(),
                     real: RealPaths {
-                        home: PathBuf::from("/Users/demo"),
-                        config: PathBuf::from("/Users/demo/.config"),
+                        home: PathBuf::from(HOME),
+                        config: PathBuf::from(REAL_CONFIG),
                         documents: None,
                         nested: false,
                     },
@@ -3386,6 +3402,12 @@ mod tests {
             }
         }
 
+        /// A profile's list text: its home under the real one as `~`, in this system's separator.
+        fn home_text(id: &str, shares: &str) -> String {
+            let sep = std::path::MAIN_SEPARATOR;
+            format!("~{sep}.luneterm{sep}profiles{sep}{id}{sep}home, {shares}")
+        }
+
         fn choice(id: &str) -> Choice {
             Choice::Profile(pid(id))
         }
@@ -3413,17 +3435,9 @@ mod tests {
             assert_eq!(
                 items,
                 [
-                    ("Default", "/Users/demo (your home)", false),
-                    (
-                        "Work",
-                        "~/.luneterm/profiles/p7k2m/home, Shares 2 of 4",
-                        true
-                    ),
-                    (
-                        "Client",
-                        "~/.luneterm/profiles/q8r3n/home, Shares nothing",
-                        false
-                    ),
+                    ("Default", &*format!("{HOME} (your home)"), false),
+                    ("Work", &*home_text("p7k2m", "Shares 2 of 4"), true),
+                    ("Client", &*home_text("q8r3n", "Shares nothing"), false),
                 ]
             );
             assert!(page.has(Role::Button, "New Profile\u{2026}"));
