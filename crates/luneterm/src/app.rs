@@ -71,7 +71,9 @@ use crate::input::{
     selection_position, selection_scroll, terminal_mods, wheel, wheel_delta, wheel_report,
 };
 use crate::links::{self, open::OpenError};
-use crate::menus::{self, GroupOp, MenuAction, MenuGroups, MenuKind, MenuModel, MenuStep, TabOp};
+use crate::menus::{
+    self, GroupOp, MenuAction, MenuGroups, MenuKind, MenuModel, MenuProfiles, MenuStep, TabOp,
+};
 use crate::notices::{self, Admit, DrawnRows, Inbox, PressClock, TOAST_LIFE, ToastSlots, route};
 use crate::pacing::{self, EventKind, Pacer, PresentAsk};
 use crate::palettes;
@@ -80,8 +82,10 @@ use crate::persist::{
     Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restore_dirs, restore_layout,
     snapshot,
 };
+use crate::profile_form::ProfileForm;
+use crate::profiles::create::{self, Draft};
 use crate::profiles::home::RealPaths;
-use crate::profiles::{Choice, ProfileId, Profiles};
+use crate::profiles::{self, Choice, ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
     Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
@@ -98,7 +102,7 @@ use crate::shell::{
     ThumbDrag,
 };
 use crate::spawn::{
-    self, Outcomes, ProfileStart, ProgramFailure, ProgramSpec, Refused, SpawnFailure,
+    self, Os, Outcomes, ProfileStart, ProgramFailure, ProgramSpec, Refused, SpawnFailure,
 };
 use crate::tabs::{
     ClosePlan, CwdCheck, CwdState, Message, Origin, PasteState, Tab, TabId, TabSet,
@@ -810,6 +814,8 @@ enum ModalState {
         color: GroupColor,
         frames: u32,
     },
+    /// The New Profile dialog (step 9). `frames` as for the rename dialog.
+    NewProfile { draft: Box<Draft>, frames: u32 },
     /// The question before a group is closed: `ids` are the tabs it had when asked that are
     /// still in it, the ones the answer closes.
     CloseGroup {
@@ -999,6 +1005,7 @@ fn modal_is_moot<T>(
             ids.retain(|id| tabs.get(*id).is_some());
             ids.is_empty()
         }
+        ModalState::NewProfile { .. } => false,
         ModalState::GroupEditor { target, .. } => match *target {
             GroupTarget::NewTab => false,
             GroupTarget::Tab(id) => tabs.get(id).is_none(),
@@ -1057,6 +1064,7 @@ fn group_menu<T>(tabs: &TabSet<T>, g: GroupId, at: (f32, f32)) -> Option<OpenMen
         place: MenuPlace::At(at),
         tab: None,
         groups: menu_groups(tabs, Some(g)),
+        profiles: MenuProfiles::default(),
         sub: None,
     })
 }
@@ -1116,6 +1124,8 @@ struct OpenMenu {
     tab: Option<TabId>,
     /// The groups as the menu opened: its rows and the group its group entries act on.
     groups: MenuGroups,
+    /// The profiles as the menu opened: what the app menu's profiles submenu lists.
+    profiles: MenuProfiles,
     /// Where a tab menu's submenu of groups stands while it is open beside it. It is about this
     /// menu's tab and `groups`, and there is none without this menu.
     sub: Option<MenuPlace>,
@@ -1125,7 +1135,12 @@ impl OpenMenu {
     /// The open submenu: its rows and where it stands.
     fn submenu(&self, strings: &StringTable, macos: bool) -> Option<(MenuModel, MenuPlace)> {
         let place = self.sub?;
-        let model = MenuModel::with_groups(MenuKind::AddToGroup, &self.groups, strings, macos);
+        // The app menu's row opens the profiles, a tab menu's the groups.
+        let kind = match self.kind {
+            MenuKind::App { .. } => MenuKind::NewTabInProfile,
+            _ => MenuKind::AddToGroup,
+        };
+        let model = MenuModel::for_menu(kind, &self.groups, &self.profiles, strings, macos);
         Some((model, place))
     }
 }
@@ -2043,12 +2058,14 @@ impl App {
                 | MenuAction::About
                 | MenuAction::ShowSidePane
                 | MenuAction::HideSidePane
+                | MenuAction::NewProfile
         ) {
             self.close_page();
         }
         match action {
             MenuAction::NewTab => self.new_tab_request(NewTabSource::Menu),
             MenuAction::NewTabIn(n) => self.new_tab_in_position(n),
+            MenuAction::NewProfile => self.open_profile_dialog(),
             MenuAction::Close => {
                 if let Some(id) = self.tabs.active() {
                     self.request_close(vec![id], event_loop);
@@ -2094,6 +2111,7 @@ impl App {
             // Rows of a tab's or a group's menu only (`menus::tab_op`, `menus::group_op`, the
             // tab menu's submenu).
             MenuAction::AddToGroupMenu
+            | MenuAction::NewTabInProfileMenu
             | MenuAction::AddToNewGroup
             | MenuAction::AddToGroup(_)
             | MenuAction::RemoveFromGroup
@@ -2230,13 +2248,65 @@ impl App {
     /// The list of profiles changed (created, deleted): the shortcut tables follow its length. The
     /// band and the OS title read the list at every frame, so a rename or a recolour shows at the
     /// next one.
-    #[allow(dead_code)] // the dialog and the page that change the list call it (steps 9 and 11)
     fn profiles_changed(&mut self) {
         let (with_copy, without_copy) =
             shortcut_tables(cfg!(target_os = "macos"), self.profiles.list.len());
         self.shortcuts = with_copy;
         self.shortcuts_no_copy = without_copy;
         self.request_redraw();
+    }
+
+    /// The New Profile dialog, over whatever is on screen: a fresh id is reserved in memory (no
+    /// directory, no list entry until the button). Nothing without a config directory or when the
+    /// OS gives no randomness.
+    fn open_profile_dialog(&mut self) {
+        let Some(config) = self.config_dir.as_deref() else {
+            return;
+        };
+        let id = match create::reserve_id(config, &self.profiles) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("luneterm: profile id: {:?}", e.kind());
+                return;
+            }
+        };
+        let sources = create::copy_sources(&self.profiles, self.real.as_ref());
+        self.modal = Some(ModalState::NewProfile {
+            draft: Box::new(Draft::new(id, &self.profiles, &sources)),
+            frames: 0,
+        });
+        self.request_redraw();
+    }
+
+    /// The dialog's button: `create`, then a tab in the new profile. On a failure the dialog
+    /// stays, with what went wrong.
+    fn confirm_profile(&mut self, mut draft: Box<Draft>, frames: u32) {
+        let Some(config) = self.config_dir.clone() else {
+            return;
+        };
+        let env = create::Env {
+            config_dir: &config,
+            real: self.real.as_ref(),
+            os: Os::HOST,
+        };
+        let persist = &self.persist;
+        let made = create::create(&mut self.profiles, &draft, &env, &mut |p| {
+            persist.save_profiles(p);
+        });
+        match made {
+            Ok(created) => {
+                self.profile_outcomes
+                    .insert(created.id.clone(), created.outcomes);
+                self.profiles_changed();
+                // The new tab is what the user wants to see (D31).
+                self.close_page();
+                self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), Some(created.id));
+            }
+            Err(failure) => {
+                draft.failure = Some(failure);
+                self.modal = Some(ModalState::NewProfile { draft, frames });
+            }
+        }
     }
 
     /// A new tab was asked for by `source`, from the active tab ([`NewTabPlace::From`]); its
@@ -3003,9 +3073,19 @@ impl App {
         {
             return;
         }
+        // The profile dialog never takes a name that cannot be used either.
+        if out.confirmed
+            && let Some(ModalState::NewProfile { draft, .. }) = &self.modal
+            && self.profiles.valid_name(&draft.name, None).is_err()
+        {
+            return;
+        }
         let modal = self.modal.take();
         if out.confirmed {
             match modal {
+                Some(ModalState::NewProfile { draft, frames }) => {
+                    self.confirm_profile(draft, frames);
+                }
                 Some(ModalState::Confirm { ids, dont_ask, .. }) => {
                     if dont_ask {
                         self.settings.confirm_close = false;
@@ -3583,8 +3663,50 @@ impl App {
             _ => Vec::new(),
         };
         let close_group_title = stack.renderer.strings().tr("group.close.title").to_owned();
+        // What the New Profile dialog lists: "Copy from"'s sources, and where the new home is.
+        let (profile_sources, profile_home) = match &self.modal {
+            Some(ModalState::NewProfile { draft, .. }) => {
+                let default_name = stack.renderer.strings().tr("profile.default").to_owned();
+                let sources: Vec<(Choice, String)> =
+                    create::copy_sources(&self.profiles, self.real.as_ref())
+                        .into_iter()
+                        .filter_map(|c| match &c {
+                            Choice::Default => Some((c, default_name.clone())),
+                            Choice::Profile(id) => {
+                                let name = self.profiles.get(id)?.name.clone();
+                                Some((c, name))
+                            }
+                        })
+                        .collect();
+                let home = self
+                    .config_dir
+                    .as_deref()
+                    .map(|config| {
+                        let config = std::path::absolute(config).unwrap_or_else(|_| config.into());
+                        create::tilde(
+                            &profiles::home_dir(&config, &draft.id),
+                            self.real.as_ref().map(|r| r.home.as_path()),
+                        )
+                    })
+                    .unwrap_or_default();
+                (sources, home)
+            }
+            _ => (Vec::new(), String::new()),
+        };
         let look = self.settings.theme;
         let modal = match &mut self.modal {
+            Some(ModalState::NewProfile { draft, frames }) => {
+                let focus = *frames == 1;
+                *frames = frames.saturating_add(1);
+                Some(Modal::NewProfile(ProfileForm {
+                    draft,
+                    profiles: &self.profiles,
+                    sources: &profile_sources,
+                    os: Os::HOST,
+                    home: &profile_home,
+                    focus,
+                }))
+            }
             Some(ModalState::Confirm {
                 message, dont_ask, ..
             }) => Some(Modal::Confirm {
@@ -3660,7 +3782,13 @@ impl App {
         };
         let inbox_name = shell::inbox_button_name(&inbox_list_name, inbox_unread);
         let menu_model = self.menu.as_ref().map(|m| {
-            let model = MenuModel::with_groups(m.kind, &m.groups, stack.renderer.strings(), macos);
+            let model = MenuModel::for_menu(
+                m.kind,
+                &m.groups,
+                &m.profiles,
+                stack.renderer.strings(),
+                macos,
+            );
             (m.clone(), model)
         });
         let menu_name = menu_model
@@ -3947,6 +4075,7 @@ impl App {
                 place: MenuPlace::At(ctx.at),
                 tab: Some(ctx.id),
                 groups: menu_groups(&self.tabs, self.tabs.group_of(ctx.id)),
+                profiles: MenuProfiles::default(),
                 sub: None,
             });
             self.request_redraw();
@@ -3970,6 +4099,7 @@ impl App {
                 },
                 tab: None,
                 groups: MenuGroups::default(),
+                profiles: MenuProfiles::of(&self.profiles),
                 sub: None,
             });
             self.request_redraw();
@@ -4300,6 +4430,7 @@ impl App {
                 place: MenuPlace::At(pos),
                 tab: None,
                 groups: MenuGroups::default(),
+                profiles: MenuProfiles::default(),
                 sub: None,
             });
             self.request_redraw();
@@ -6577,6 +6708,7 @@ mod tests {
             place: MenuPlace::At((10.0, 20.0)),
             tab: Some(ids[1]),
             groups: menu_groups(&s, Some(a)),
+            profiles: MenuProfiles::default(),
             sub: None,
         };
         assert!(menu.submenu(&strings, true).is_none());
@@ -6616,6 +6748,7 @@ mod tests {
             place: MenuPlace::At((0.0, 0.0)),
             tab,
             groups: menu_groups(&s, own),
+            profiles: MenuProfiles::default(),
             sub: None,
         };
         let tab_menu = menu(MenuKind::Tab { closable: true }, Some(ids[0]), None);

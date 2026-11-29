@@ -39,6 +39,9 @@ use crate::links;
 use crate::menus::{self, MenuGroups, MenuKind, MenuModel, MenuStep};
 use crate::notices::{Admit, Inbox, TOAST_LIFE, ToastSlots};
 use crate::pane::{self, PaneEvent, PaneList};
+use crate::profile_form::ProfileForm;
+use crate::profiles::create::{Draft, Start};
+use crate::profiles::{Choice, ProfileColor, ProfileId, Profiles, Share};
 use crate::render::{Content, InboxDraw, LinkTip, MenuDraw, MenusDraw, Renderer};
 use crate::settings::{DEFAULT_PANE_WIDTH, MAX_PANE_WIDTH, MIN_PANE_WIDTH};
 use crate::settings::{Settings, Theme};
@@ -47,7 +50,7 @@ use crate::shell::{
     CLOSE_SESSION_TITLE, Chrome, HOST, InboxButton, InboxList, Layout, Modal, NoticeTexts,
     ScrollView, StripTab, TAB_CLOSABLE, WINDOWS_CHROME, close_group_message, notice_toast,
 };
-use crate::spawn::SpawnFailure;
+use crate::spawn::{Os, SpawnFailure};
 use crate::tabs::{TabSet, confirm_message};
 use crate::update::{Unavailable, UpdateState};
 
@@ -77,6 +80,30 @@ enum Overlay {
         name: &'static str,
         tabs: usize,
     },
+    /// The New Profile dialog with this name typed, this colour and start; "Copy from" names
+    /// the source (`None`: Default). The scene's two profiles are listed (`Scene::profiles`).
+    ProfileNew {
+        name: &'static str,
+        color: ProfileColor,
+        start: Start,
+        copy_from: Option<&'static str>,
+    },
+}
+
+/// The profiles of the scenes that list some: `Work` (teal) and `Client` (orange), staged in
+/// memory only: no profile is ever made on disk by a dump.
+fn staged_profiles() -> Profiles {
+    let mut profiles = Profiles::default();
+    for (id, name, color) in [
+        ("w0rkk", "Work", ProfileColor::Teal),
+        ("clnt2", "Client", ProfileColor::Orange),
+    ] {
+        let id = ProfileId::parse(id).expect("a staged id");
+        profiles
+            .create(id, name, color, Share::default())
+            .expect("a staged profile");
+    }
+    profiles
 }
 
 /// One notice a scene's inbox receives, for the tab at this index (the real `Inbox` calls, so the
@@ -342,6 +369,8 @@ struct Scene {
     menu: MenuScene,
     /// The open groups a tab menu shows, and the index of the group of the menu's tab.
     menu_groups: (&'static [&'static str], Option<usize>),
+    /// The two staged profiles are listed (the New Profile dialog, the app menu's submenu).
+    profiles: bool,
     /// The terminal palette, by name.
     palette: &'static str,
     /// Input at the start of frame `.0`.
@@ -601,6 +630,7 @@ const BASE: Scene = Scene {
     page: None,
     menu: MenuScene::None,
     menu_groups: (&[], None),
+    profiles: false,
     palette: "One Dark",
     script: &[],
     selected: false,
@@ -651,6 +681,13 @@ const OPEN_SUBMENU: &[(usize, Input)] = &[
 /// The same on the last tab of a window of the least width, where the submenu has no room on the
 /// right of its row.
 const NARROW: u32 = 560;
+/// The app menu's `New Tab in Profile` row clicked once the menu is there.
+const OPEN_APP_PROFILES: &[(usize, Input)] = &[
+    (2, Input::Move(APP_PROFILES_ROW.0, APP_PROFILES_ROW.1)),
+    (3, Input::Click(APP_PROFILES_ROW.0, APP_PROFILES_ROW.1)),
+];
+/// Where the second row of the app menu is, in the top bar view at the window's first size.
+const APP_PROFILES_ROW: (f32, f32) = (900.0, 114.0);
 const OPEN_SUBMENU_FLIPPED: &[(usize, Input)] = &[
     (1, Input::Move(400.0, OVER_TAB.1)),
     (1, Input::SecondaryClick(400.0, OVER_TAB.1)),
@@ -1202,6 +1239,50 @@ const SCENES: &[Scene] = &[
             color: GroupColor::Blue,
             taken: &["api"],
         },
+        ..BASE
+    },
+    Scene {
+        name: "profile-new@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileNew {
+            name: "Personal",
+            color: ProfileColor::Teal,
+            start: Start::Share,
+            copy_from: None,
+        },
+        ..BASE
+    },
+    Scene {
+        name: "profile-new-copy@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileNew {
+            name: "Staging",
+            color: ProfileColor::Purple,
+            start: Start::Copy,
+            copy_from: None,
+        },
+        ..BASE
+    },
+    Scene {
+        name: "profile-new-invalid@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileNew {
+            name: "work",
+            color: ProfileColor::Blue,
+            start: Start::Share,
+            copy_from: None,
+        },
+        ..BASE
+    },
+    Scene {
+        name: "menu-app-profiles@2x.png",
+        tabs: FOUR,
+        menu: MenuScene::App,
+        profiles: true,
+        script: OPEN_APP_PROFILES,
         ..BASE
     },
     Scene {
@@ -1902,6 +1983,49 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             .map(|(i, n)| (GroupId(i as u64 + 1), (*n).to_owned()))
             .collect(),
     };
+    let staged = if scene.profiles {
+        staged_profiles()
+    } else {
+        Profiles::default()
+    };
+    let staged_menu = menus::MenuProfiles::of(&staged);
+    // The New Profile dialog's draft, as the app opens it, then the scene's state.
+    let mut draft = match scene.overlay {
+        Overlay::ProfileNew {
+            name,
+            color,
+            start,
+            copy_from,
+        } => {
+            let id = ProfileId::parse("p7k2m").expect("the staged id");
+            let sources: Vec<Choice> = std::iter::once(Choice::Default)
+                .chain(staged.list.iter().map(|p| Choice::Profile(p.id.clone())))
+                .collect();
+            let mut d = Draft::new(id, &staged, &sources);
+            d.name = name.to_owned();
+            d.color = color;
+            d.start = start;
+            if let Some(from) = copy_from {
+                d.copy_from = staged
+                    .list
+                    .iter()
+                    .find(|p| p.name == from)
+                    .map(|p| Choice::Profile(p.id.clone()))
+                    .unwrap_or(Choice::Default);
+            }
+            Some(d)
+        }
+        _ => None,
+    };
+    let profile_sources: Vec<(Choice, String)> =
+        std::iter::once((Choice::Default, strings.tr("profile.default").to_owned()))
+            .chain(
+                staged
+                    .list
+                    .iter()
+                    .map(|p| (Choice::Profile(p.id.clone()), p.name.clone())),
+            )
+            .collect();
     let page_settings = Settings::default().clamped();
     let mut edited = page_settings.clone();
     let mut page_state = scene.page.map(|p| {
@@ -2022,6 +2146,16 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                     focus: k == 1,
                 })
             }
+            Overlay::ProfileNew { .. } => draft.as_mut().map(|draft| {
+                Modal::NewProfile(ProfileForm {
+                    draft,
+                    profiles: &staged,
+                    sources: &profile_sources,
+                    os: Os::HOST,
+                    home: "~/.luneterm/profiles/p7k2m/home",
+                    focus: k == 1,
+                })
+            }),
             Overlay::Rename(text) => {
                 text.clone_into(&mut name);
                 Some(Modal::Rename {
@@ -2109,9 +2243,14 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             && let Some(row) = out.at.row
         {
             let beside = menus::submenu_place(out.at.panel, row, out.at.pad);
-            let groups = MenuModel::with_groups(
-                MenuKind::AddToGroup,
+            let kind = match m.kind {
+                MenuKind::App { .. } => MenuKind::NewTabInProfile,
+                _ => MenuKind::AddToGroup,
+            };
+            let groups = MenuModel::for_menu(
+                kind,
                 &open_groups,
+                &staged_menu,
                 &strings,
                 cfg!(target_os = "macos"),
             );

@@ -43,6 +43,7 @@ use lune_ui::window::{EDGE_BORDER, ResizeEdge, edge_at};
 use crate::groups::{self, GroupColor, NameProblem};
 use crate::notices::{self, Age, Inbox, NoticeKind};
 use crate::pane::{self, PaneEdge, PaneEvent, PaneList, PaneRects};
+use crate::profile_form::{self, ProfileForm};
 use crate::settings::Theme as LookTheme;
 
 /// The title band's height.
@@ -452,6 +453,8 @@ pub enum Modal<'a> {
         look: LookTheme,
         focus: bool,
     },
+    /// New Profile: the draft the dialog edits (step 9).
+    NewProfile(ProfileForm<'a>),
 }
 
 impl std::fmt::Debug for Modal<'_> {
@@ -461,6 +464,7 @@ impl std::fmt::Debug for Modal<'_> {
             Modal::Confirm { .. } => "Confirm",
             Modal::Rename { .. } => "Rename",
             Modal::GroupEditor { .. } => "GroupEditor",
+            Modal::NewProfile(_) => "NewProfile",
         })
     }
 }
@@ -1610,6 +1614,7 @@ fn draw_modal(ui: &mut Ui<'_>, modal: Modal<'_>) -> (ModalOut, Option<Rect>) {
                 ime,
             )
         }
+        Modal::NewProfile(form) => profile_form::draw(ui, form, &options, &glass),
         Modal::GroupEditor {
             editing,
             text,

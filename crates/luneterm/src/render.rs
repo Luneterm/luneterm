@@ -24,7 +24,9 @@ use lune_ui::strings::{DisplayFormat, StringTable};
 use lune_ui::text::{Spec, Style, TextCache, TextRendering};
 use lune_ui::theme::{AcrylicLevel, Theme};
 use lune_ui::ui::{FrameConfig, Sense, Ui, UiStore};
-use lune_ui::widgets::menu::{MenuOptions, MenuPlace, MenuResponse, MenuRow, menu_layout_at};
+use lune_ui::widgets::menu::{
+    MenuLine, MenuOptions, MenuPlace, MenuResponse, MenuRow, menu_layout_at,
+};
 use lune_ui::widgets::tab_strip::BusyCue;
 use lune_ui::widgets::toast::Toasts;
 use lune_ui::widgets::tone::Tone;
@@ -190,6 +192,9 @@ pub struct MenuDraw<'a> {
     /// it, and those repeats pick nothing.
     pub submenu: bool,
     pub rows: Vec<MenuRow<'a>>,
+    /// The same rows with the profiles' marks; drawn instead of `rows` when a row has one (the
+    /// layout is the same: a mark takes the icon's slot).
+    pub lines: Option<Vec<MenuLine<'a>>>,
     pub place: MenuPlace,
     pub name: &'a str,
 }
@@ -201,6 +206,7 @@ impl<'a> MenuDraw<'a> {
             key: model.overlay_key(),
             submenu: model.is_submenu(),
             rows: model.rows(),
+            lines: model.has_marks().then(|| model.lines()),
             place,
             name,
         }
@@ -309,7 +315,10 @@ fn draw_menu(ui: &mut Ui<'_>, menu: &MenuDraw<'_>) -> (MenuResponse, MenuGeometr
     };
     let held = menu.submenu && only_held_activation(&ui.input().events);
     let layout = menu_layout_at(ui.painter(), &menu.rows, &menu.place);
-    let mut response = ui.menu_with(menu.key, &menu.rows, &options);
+    let mut response = match &menu.lines {
+        Some(lines) => ui.menu_lines(menu.key, lines, &options),
+        None => ui.menu_with(menu.key, &menu.rows, &options),
+    };
     if held {
         response.picked = None;
     }

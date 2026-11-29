@@ -26,6 +26,7 @@ pub mod pacing;
 pub mod palettes;
 pub mod pane;
 pub mod persist;
+pub mod profile_form;
 pub mod profiles;
 mod raise;
 pub mod render;

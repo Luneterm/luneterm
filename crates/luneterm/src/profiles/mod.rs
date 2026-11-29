@@ -11,6 +11,7 @@
 //! [`home_dir`].
 
 pub mod blocks;
+pub mod create;
 pub mod home;
 
 use std::fmt;
@@ -18,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::persist::Json;
+use crate::spawn::Os;
 
 /// The characters of a generated id: no `i`, `l`, `o`, `u`, `0`, `1` (easy to misread).
 const ALPHABET: &[u8; 30] = b"abcdefghjkmnpqrstvwxyz23456789";
@@ -191,6 +193,64 @@ impl Share {
             cloud: false,
         }
     }
+}
+
+/// A sharing row the Profiles page and the New Profile dialog show (D22): which of the four flags it
+/// flips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRow {
+    Shell,
+    Powershell,
+    Git,
+    Cloud,
+}
+
+impl ShareRow {
+    /// The rows shown on `os`, in order: the shell startup files are macOS and Linux only (D22).
+    pub fn shown(os: Os) -> &'static [ShareRow] {
+        match os {
+            Os::Windows => &[ShareRow::Powershell, ShareRow::Git, ShareRow::Cloud],
+            Os::Macos | Os::Linux => &[
+                ShareRow::Shell,
+                ShareRow::Powershell,
+                ShareRow::Git,
+                ShareRow::Cloud,
+            ],
+        }
+    }
+}
+
+impl Share {
+    /// Whether `row`'s flag is on.
+    pub fn get(self, row: ShareRow) -> bool {
+        match row {
+            ShareRow::Shell => self.shell,
+            ShareRow::Powershell => self.powershell,
+            ShareRow::Git => self.git,
+            ShareRow::Cloud => self.cloud,
+        }
+    }
+
+    /// `row`'s flag set to `on`.
+    pub fn set(&mut self, row: ShareRow, on: bool) {
+        match row {
+            ShareRow::Shell => self.shell = on,
+            ShareRow::Powershell => self.powershell = on,
+            ShareRow::Git => self.git = on,
+            ShareRow::Cloud => self.cloud = on,
+        }
+    }
+}
+
+/// The ink of a profile's mark letter (D21).
+pub const MARK_INK: [u8; 3] = [0x0c, 0x0c, 0x0d];
+
+/// The letter of a profile's mark: the name's first letter or digit in upper case (D21); `None`
+/// when the name has neither.
+pub fn mark_letter(name: &str) -> Option<char> {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .and_then(|c| c.to_uppercase().next())
 }
 
 /// One profile.
