@@ -52,8 +52,9 @@ use crate::settings::{DEFAULT_PANE_WIDTH, MAX_PANE_WIDTH, MIN_PANE_WIDTH};
 use crate::settings::{Settings, Theme};
 use crate::settings_page::{PageState, PageView, ProfilesView, Section};
 use crate::shell::{
-    CLOSE_SESSION_TITLE, Chrome, HOST, InboxButton, InboxList, Layout, Modal, NoticeTexts,
-    ScrollView, StripTab, TAB_CLOSABLE, WINDOWS_CHROME, close_group_message, notice_toast,
+    BandProfile, CLOSE_SESSION_TITLE, Chrome, HOST, InboxButton, InboxList, Layout, Modal,
+    NoticeTexts, ScrollView, StripTab, TAB_CLOSABLE, WINDOWS_CHROME, close_group_message,
+    notice_toast,
 };
 use crate::spawn::{Os, Outcomes, SpawnFailure};
 use crate::tabs::{TabSet, confirm_message};
@@ -457,6 +458,9 @@ struct Scene {
     menu_groups: (&'static [&'static str], Option<usize>),
     /// The two staged profiles are listed (the New Profile dialog, the app menu's submenu).
     profiles: bool,
+    /// The tabs (by index) that run in a staged profile, by its name: their pane rows carry the
+    /// mark, and the band names the active one's (needs `profiles`).
+    tab_profiles: &'static [(usize, &'static str)],
     /// The terminal palette, by name.
     palette: &'static str,
     /// Input at the start of frame `.0`.
@@ -559,6 +563,30 @@ const MOCK: Scene = Scene {
     inbox: NOTICE_BELL,
     pane: PANE,
     list: Some(MOCK_GROUPS),
+    ..BASE
+};
+/// The tabs of the profile mark scenes: of two profiles and Default, inside and outside a group,
+/// the last with a title too long for its row.
+const PROFILE_TABS: &[&str] = &[
+    "zsh",
+    "deploy",
+    "k9s",
+    "cargo build",
+    "api-server",
+    "notes",
+    "tail -f /var/log/system-with-a-long-name.log",
+];
+const PROFILE_GROUPS: &[DumpGroup] = &[dump_group("release", GroupColor::Blue, false, 1, 3)];
+/// `deploy`, a profile's tab in the card, active; `api-server`, a loose one, unread.
+const PROFILE_MARKS: Scene = Scene {
+    tabs: PROFILE_TABS,
+    active: 1,
+    notices: &[SceneNotice::Bell(4)],
+    inbox: NOTICE_BELL,
+    pane: PANE,
+    list: Some(PROFILE_GROUPS),
+    profiles: true,
+    tab_profiles: &[(1, "Work"), (2, "Work"), (4, "Client"), (6, "Client")],
     ..BASE
 };
 /// Two loose tabs (the second's title 80 chars long), then one collapsed card of each colour, each
@@ -701,6 +729,12 @@ const D6: Scene = Scene {
     script: DRAG_OUT,
     ..MOCK
 };
+/// `k9s`, a profile's tab, held below its place in its card.
+const PROFILE_DRAG: Scene = Scene {
+    active: 2,
+    script: DRAG_WITHIN,
+    ..PROFILE_MARKS
+};
 
 const BASE: Scene = Scene {
     name: "",
@@ -717,6 +751,7 @@ const BASE: Scene = Scene {
     menu: MenuScene::None,
     menu_groups: (&[], None),
     profiles: false,
+    tab_profiles: &[],
     palette: "One Dark",
     script: &[],
     selected: false,
@@ -1836,6 +1871,20 @@ const SCENES: &[Scene] = &[
         look: Theme::Lunegit,
         ..MOCK
     },
+    // The side pane's profile marks: both looks, and a profile's row being dragged.
+    Scene {
+        name: "pane-profiles@2x.png",
+        ..PROFILE_MARKS
+    },
+    Scene {
+        name: "lunegit-pane-profiles@2x.png",
+        look: Theme::Lunegit,
+        ..PROFILE_MARKS
+    },
+    Scene {
+        name: "pane-profiles-drag@2x.png",
+        ..PROFILE_DRAG
+    },
     // The pane view with a running command in the active tab: the cue on the card's outline
     // (D37), the sweep and the breath, at the last frame's time.
     Scene {
@@ -2177,7 +2226,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         set.set_collapsed(id, group.collapsed);
     }
     set.activate(active as u64 + 1);
-    let rows = pane::rows(&set, &strip);
+    let mut rows = pane::rows(&set, &strip);
     // The toasts, through the app's path: the slots admit, `notice_toast` builds, the slots are told.
     let strings = crate::strings::english();
     let inbox_rows = crate::shell::inbox_rows(&inbox, INBOX_NOW, &strings, |id| {
@@ -2246,6 +2295,13 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         Profiles::default()
     };
     let staged_menu = menus::MenuProfiles::of(&staged);
+    // The profile of the tab at an index, as the app shows it.
+    let profile_of = |tab: usize| {
+        let (_, name) = scene.tab_profiles.iter().find(|(i, _)| *i == tab)?;
+        let profile = staged.list.iter().find(|p| p.name == *name)?;
+        Some(BandProfile::of(profile))
+    };
+    pane::set_profiles(&mut rows, |id| profile_of(id as usize - 1));
     // The New Profile dialog's draft, as the app opens it, then the scene's state.
     let mut draft = match scene.overlay {
         Overlay::ProfileNew {
@@ -2436,7 +2492,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         };
         let content = Content {
             title: label,
-            profile: None,
+            profile: profile_of(active),
             tabs: &strip,
             active_tab: Some(active as u64 + 1),
             new_tab_arrow: (!staged.list.is_empty()).then_some(picker),

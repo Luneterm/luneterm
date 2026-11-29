@@ -4093,11 +4093,16 @@ impl App {
                 attention: *attention,
             })
             .collect();
-        let pane_rows = if placed.layout.pane.is_some() {
+        let mut pane_rows = if placed.layout.pane.is_some() {
             pane::rows(&self.tabs, &strip)
         } else {
             Vec::new()
         };
+        // Each profile as listed now, so a rename or a recolour shows at this frame.
+        pane::set_profiles(&mut pane_rows, |id| {
+            let profile = self.tabs.get(id)?.profile()?;
+            self.profiles.get(profile).map(shell::BandProfile::of)
+        });
         if let Some(t) = &mut self.trace {
             t.frame.slot0 = active_tab;
         }
@@ -4327,13 +4332,7 @@ impl App {
         );
         let content = Content {
             title: label.as_deref(),
-            profile: profile.map(|p| shell::BandProfile {
-                name: &p.name,
-                color: {
-                    let [r, g, b] = p.color.rgb();
-                    [r, g, b, 0xff]
-                },
-            }),
+            profile: profile.map(shell::BandProfile::of),
             tabs: &strip,
             active_tab,
             new_tab_arrow: new_tab_arrow(

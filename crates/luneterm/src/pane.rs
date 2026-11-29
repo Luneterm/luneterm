@@ -5,8 +5,9 @@
 //! (D24): a tab's row, or a whole card by its header, dropped in a gap of the list. The window's
 //! drag regions, the footer's bell and `⋯` buttons and the terminal card, with its outline and
 //! running-command cue, are the shell's ([`crate::shell`]). A tab's progress report shines over
-//! its title.
+//! its title. A tab in a profile carries the profile's mark before its title.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use lune_ui::access::{Action, Node, Role, State};
@@ -26,13 +27,14 @@ use lune_ui::widgets::button::{
 use lune_ui::widgets::scroll_area::{Bars, Extent, Reveal, ScrollOptions, Target};
 use lune_ui::widgets::split_button::{self, SplitButton};
 use lune_ui::widgets::tone::Tone;
-use lune_ui::widgets::{scrollbar, shine};
+use lune_ui::widgets::{menu, scrollbar, shine, tab_strip};
 
 use crate::groups::{CARD_RING, CARD_TINT, GroupColor, GroupId};
+use crate::profiles::{MARK_INK, mark_letter};
 use crate::settings::{MAX_PANE_WIDTH, MIN_PANE_WIDTH, Theme as LookTheme};
 use crate::shell::{
-    CARD_MARGIN, Chrome, INBOX_GAP, NewTabArrow, OVERFLOW_SIZE, StripTab, TITLE_BAND, TabContext,
-    View,
+    BandProfile, CARD_MARGIN, Chrome, INBOX_GAP, NewTabArrow, OVERFLOW_SIZE, StripTab, TITLE_BAND,
+    TabContext, View,
 };
 use crate::tabs::{TabId, TabSet};
 
@@ -381,6 +383,8 @@ const DOT: f32 = 7.0;
 const TITLE_FONT: f32 = 13.0;
 const NAME_FONT: f32 = 12.0;
 const COUNT_FONT: f32 = 11.0;
+/// The letter of a profile's mark on a tab's row.
+const MARK_FONT: f32 = 10.0;
 /// The scroll area's key.
 const LIST_KEY: &str = "pane-list";
 /// The longest step an auto-scroll takes at once: a late frame does not jump the list.
@@ -406,6 +410,8 @@ pub struct TabRow<'a> {
     pub active: bool,
     /// The colour of the tab's group; `None` for a loose tab.
     pub group: Option<GroupColor>,
+    /// The profile the tab runs in, for the row's mark and name; `None` for a Default tab.
+    pub profile: Option<BandProfile<'a>>,
 }
 
 /// The header of a group's card.
@@ -484,10 +490,21 @@ pub fn rows<'a, T>(tabs: &TabSet<T>, strip: &[StripTab<'a>]) -> Vec<PaneRow<'a>>
                 unread: t.attention,
                 active: Some(t.id) == active,
                 group: color,
+                profile: None,
             })
         }));
     }
     rows
+}
+
+/// Gives each tab row of `rows` the profile its tab runs in, as `of` says it: [`rows`] knows
+/// the tabs' ids only, and leaves every row a Default tab's.
+pub fn set_profiles<'a>(rows: &mut [PaneRow<'a>], of: impl Fn(TabId) -> Option<BandProfile<'a>>) {
+    for row in rows {
+        if let PaneRow::Tab(tab) = row {
+            tab.profile = of(tab.id);
+        }
+    }
 }
 
 /// The row that shows the active tab: its own, or the header of the collapsed card holding it.
@@ -1294,8 +1311,8 @@ struct RowLook {
     close: Option<ButtonState>,
 }
 
-/// A tab's row: the unread dot in its column, the title after it (shining while the tab reports
-/// progress), and on the active or hovered row the close button (D33-D35, D38). A press activates
+/// A tab's row: the unread dot in its column, the title after it (with the profile's mark before
+/// it in a profile, and shining while the tab reports progress), and on the active or hovered row the close button (D33-D35, D38). A press activates
 /// the tab; a drag of the row moves it (D24) and activates nothing more.
 fn tab_row(
     ui: &mut Ui<'_>,
@@ -1359,9 +1376,10 @@ fn tab_row(
         ui.painter().pop_xform();
     }
 
-    let mut node = Node::new(id, Role::Tab, tab.title, rect);
+    let name = row_name(tab);
+    let mut node = Node::new(id, Role::Tab, &name, rect);
     if tab.unread {
-        node.description = Some(attention_text(ui, tab.title));
+        node.description = Some(attention_text(ui, &name));
     }
     if tab.active {
         node.states.insert(State::Selected);
@@ -1381,11 +1399,22 @@ fn tab_row(
     }
 }
 
+/// A tab row's accessible name: the title, and in a profile the profile's name after it.
+fn row_name<'a>(tab: &TabRow<'a>) -> Cow<'a, str> {
+    match tab.profile {
+        Some(profile) => Cow::Owned(format!("{}, {}", tab.title, profile.name)),
+        None => Cow::Borrowed(tab.title),
+    }
+}
+
 /// Where the parts of a tab's row stand across it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RowColumns {
     /// The unread dot's column.
     dot_x: f32,
+    /// Where the profile's mark stands, which is where a Default tab's title starts; `None` for a
+    /// Default tab.
+    mark_x: Option<f32>,
     /// Where the title starts, and the width it is elided to.
     title_x: f32,
     title_w: f32,
@@ -1400,11 +1429,15 @@ fn row_columns(tab: &TabRow<'_>, rect: Rect) -> RowColumns {
         LOOSE_INDENT
     };
     let dot_x = rect.x + indent;
-    let title_x = dot_x + DOT + DOT_GAP;
+    let start = dot_x + DOT + DOT_GAP;
+    let mark_x = tab.profile.map(|_| start);
+    // The mark and the strip's gap after it push the title right.
+    let title_x = mark_x.map_or(start, |x| x + menu::MARK + tab_strip::MARK_GAP);
     // The title stops short of the close glyph's left edge.
     let close_glyph_x = close_rect(rect).x + (CLOSE_SIZE - CLOSE_GLYPH) / 2.0;
     RowColumns {
         dot_x,
+        mark_x,
         title_x,
         title_w: (close_glyph_x - TITLE_GAP - title_x).max(0.0),
     }
@@ -1462,6 +1495,9 @@ fn paint_tab(ui: &mut Ui<'_>, theme: &Theme, tab: &TabRow<'_>, rect: Rect, look:
     if tab.unread {
         dot(p, theme, columns.dot_x, rect);
     }
+    if let (Some(profile), Some(x)) = (tab.profile, columns.mark_x) {
+        profile_mark(p, profile, x, rect);
+    }
     if let Some(state) = look.close {
         let button = IconButton {
             glyph: icon::CLOSE,
@@ -1472,6 +1508,19 @@ fn paint_tab(ui: &mut Ui<'_>, theme: &Theme, tab: &TabRow<'_>, rect: Rect, look:
         };
         let look = ButtonLook::of(theme, ButtonKind::Ghost, state);
         paint_icon(ui.painter(), close_rect, &button, &look);
+    }
+}
+
+/// A profile's mark, its left edge at `x`, centred on the line of `row`: a square in the
+/// profile's colour with its letter (D21).
+fn profile_mark(p: &mut Painter<'_, WidgetId>, profile: BandProfile<'_>, x: f32, row: Rect) {
+    let y = row.y + (row.h - menu::MARK) / 2.0;
+    let square = Rect::new(x, y, menu::MARK, menu::MARK);
+    p.fill(square, menu::MARK_RADIUS, profile.color);
+    if let Some(letter) = mark_letter(profile.name) {
+        let [r, g, b] = MARK_INK;
+        let style = Style::ui(MARK_FONT, [r, g, b, 0xFF]).medium();
+        p.text_centered(&Spec::plain(letter.to_string(), style), square);
     }
 }
 
@@ -1663,6 +1712,7 @@ mod tests {
     use lune_ui::input::{Event, Key, Modifiers, PointerButton, RawInput, ScrollDelta, keymap};
     use lune_ui::lunegit_dark::THEME;
     use lune_ui::motion::Cadence;
+    use lune_ui::scene::Scene;
     use lune_ui::shortcuts::Shortcuts;
     use lune_ui::strings::DisplayFormat;
     use lune_ui::text::TextCache;
@@ -2108,6 +2158,177 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------------------------- the profile marks
+
+    const WORK: BandProfile<'static> = BandProfile {
+        name: "Work",
+        color: [0x4f, 0xb8, 0xb0, 0xff],
+    };
+
+    #[test]
+    fn set_profiles_marks_the_tab_rows_it_names_and_nothing_else() {
+        let (set, strip) = tabs(MOCK);
+        let plain = rows(&set, &strip);
+        assert!(
+            plain
+                .iter()
+                .all(|r| !matches!(r, PaneRow::Tab(t) if t.profile.is_some()))
+        );
+        let [zsh, server] = [strip[0].id, strip[1].id];
+        let mut marked = plain.clone();
+        set_profiles(&mut marked, |id| {
+            (id == zsh || id == server).then_some(WORK)
+        });
+        for (was, is) in plain.iter().zip(&marked) {
+            match (was, is) {
+                (PaneRow::Tab(was), PaneRow::Tab(is)) => {
+                    let want = (is.id == zsh || is.id == server).then_some(WORK);
+                    assert_eq!(is.profile, want, "{}", is.title);
+                    assert_eq!(
+                        TabRow {
+                            profile: None,
+                            ..*is
+                        },
+                        *was
+                    );
+                }
+                _ => assert_eq!(was, is),
+            }
+        }
+        // A tab that lost its profile (a deleted one) loses the mark.
+        set_profiles(&mut marked, |_| None);
+        assert_eq!(marked, plain);
+    }
+
+    #[test]
+    fn a_profile_tabs_title_stands_after_its_mark_and_nothing_else_moves() {
+        let (set, strip) = tabs(MOCK);
+        let built = rows(&set, &strip);
+        for width in [200.0, 248.0, 420.0] {
+            let l = layout_list(&built, PaneRects::new(WINDOW, width).list);
+            for (row, rect) in built.iter().zip(&l.rows) {
+                let PaneRow::Tab(tab) = row else {
+                    continue;
+                };
+                let default = row_columns(tab, *rect);
+                let marked = TabRow {
+                    profile: Some(WORK),
+                    ..*tab
+                };
+                let marked = row_columns(&marked, *rect);
+                assert_eq!(default.mark_x, None, "{}", tab.title);
+                // The square starts where the title did; the title 16 + 6 further.
+                assert_eq!(marked.mark_x, Some(default.title_x), "{}", tab.title);
+                assert_eq!(marked.title_x, default.title_x + 22.0, "{}", tab.title);
+                assert_eq!(marked.dot_x, default.dot_x, "{}", tab.title);
+                // The title ends where it did, short of the close glyph.
+                assert_eq!(
+                    marked.title_x + marked.title_w,
+                    default.title_x + default.title_w,
+                    "{width} {}",
+                    tab.title
+                );
+            }
+            // A member's mark stands under its card's name.
+            let PaneRow::Tab(member) = &built[2] else {
+                panic!("a member under the header");
+            };
+            let member = TabRow {
+                profile: Some(WORK),
+                ..*member
+            };
+            let mark_x = row_columns(&member, l.rows[2]).mark_x;
+            assert_eq!(mark_x, Some(header_columns(l.rows[1]).name_x), "{width}");
+        }
+    }
+
+    /// The squares of the mark's size and radius that the last frame drew, at 1x: each one's rect
+    /// and alpha.
+    fn mark_squares(h: &Harness) -> Vec<([f32; 4], f32)> {
+        let scene = h.drawn.as_ref().expect("a frame");
+        scene
+            .in_order()
+            .iter()
+            .flat_map(|l| l.geometry.under.iter().chain(&l.geometry.over))
+            .filter(|s| s.rect[2..] == [16.0, 16.0] && s.radii == [4.0; 4])
+            .map(|s| (s.rect, s.color[3]))
+            .collect()
+    }
+
+    fn text_count(h: &Harness) -> usize {
+        let scene = h.drawn.as_ref().expect("a frame");
+        scene.in_order().iter().map(|l| l.texts.len()).sum()
+    }
+
+    #[test]
+    fn a_profile_row_draws_the_mark_and_ends_its_name_with_the_profile() {
+        let (set, mut strip) = tabs(MOCK);
+        strip[1].attention = true;
+        let plain = rows(&set, &strip);
+        let [zsh, server] = [strip[0].id, strip[1].id];
+        let mut marked = plain.clone();
+        set_profiles(&mut marked, |id| {
+            (id == zsh || id == server).then_some(WORK)
+        });
+
+        let mut h = Harness::new();
+        let (_, nodes) = h.frame(&plain, vec![]);
+        assert!(mark_squares(&h).is_empty());
+        let texts = text_count(&h);
+        node(&nodes, Role::Tab, "zsh");
+        let was = node(&nodes, Role::Tab, "server").description.clone();
+
+        let (_, nodes) = h.frame(&marked, vec![]);
+        let layout = list_layout(&marked, &PaneRects::new(WINDOW, 248.0));
+        let want: Vec<([f32; 4], f32)> = marked
+            .iter()
+            .zip(&layout.rows)
+            .filter_map(|(row, rect)| match row {
+                PaneRow::Tab(t) => row_columns(t, *rect)
+                    .mark_x
+                    .map(|x| ([x, rect.y + 8.0, 16.0, 16.0], 1.0)),
+                PaneRow::Group(_) => None,
+            })
+            .collect();
+        assert_eq!(want.len(), 2);
+        assert_eq!(mark_squares(&h), want);
+        // A letter in each square.
+        assert_eq!(text_count(&h), texts + 2);
+        node(&nodes, Role::Tab, "zsh, Work");
+        node(&nodes, Role::Tab, "logs");
+        // The unread notice's description follows the name.
+        let is = node(&nodes, Role::Tab, "server, Work").description.clone();
+        assert_eq!(is, was.map(|d| d.replace("server", "server, Work")));
+        assert!(is.is_some());
+    }
+
+    #[test]
+    fn a_dragged_profile_row_carries_its_mark() {
+        let (set, strip) = cards();
+        let mut list = rows(&set, &strip);
+        let logs = strip[2].id;
+        set_profiles(&mut list, |id| (id == logs).then_some(WORK));
+        let layout = list_layout(&list, &PaneRects::new(WINDOW, 248.0));
+        let at = list
+            .iter()
+            .position(|r| matches!(r, PaneRow::Tab(t) if t.id == logs))
+            .expect("the row");
+        let from = middle(layout.rows[at]);
+        let mut h = Harness::new();
+        start_drag(&mut h, &list, from, (from.0, from.1 + 60.0));
+        let (out, _) = h.frame(&list, vec![]);
+        assert_eq!(out.events, [PaneEvent::Dragging]);
+        // The row's own place, dimmed, and the lifted copy.
+        let squares = mark_squares(&h);
+        let [(rest, dim), (lifted, full)] = squares[..] else {
+            panic!("two squares: {squares:?}");
+        };
+        assert_eq!(rest[1], layout.rows[at].y + 8.0);
+        assert!(dim < 1.0, "{dim}");
+        assert!(lifted[1] > rest[1], "{lifted:?}");
+        assert_eq!((lifted[0], full), (rest[0], 1.0));
+    }
+
     // ------------------------------------------------------------------- the list, in frames
 
     /// The list alone in a 1040x660 window at a pane 248 wide: what a frame reported and its
@@ -2124,6 +2345,8 @@ mod tests {
         focused: bool,
         /// A profile exists: a card's `+` offers the picker.
         group_picker: bool,
+        /// What the last frame of the list drew.
+        drawn: Option<Scene>,
     }
 
     impl Harness {
@@ -2137,6 +2360,7 @@ mod tests {
                 tier: MotionTier::Off,
                 focused: true,
                 group_picker: false,
+                drawn: None,
             }
         }
 
@@ -2168,7 +2392,8 @@ mod tests {
             };
             let mut ui = Ui::begin(&mut self.store, &input, config, &mut self.text);
             let out = list(&mut ui, &rects, &view, self.group_picker);
-            let (_, frame) = ui.finish();
+            let (scene, frame) = ui.finish();
+            self.drawn = Some(scene);
             (out, frame.tree.nodes)
         }
 

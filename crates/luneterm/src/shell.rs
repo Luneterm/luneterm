@@ -44,6 +44,7 @@ use crate::groups::{self, GroupColor, NameProblem};
 use crate::notices::{self, Age, Inbox, NoticeKind};
 use crate::pane::{self, PaneEdge, PaneEvent, PaneList, PaneRects};
 use crate::profile_form::{self, ProfileForm};
+use crate::profiles::Profile;
 use crate::settings::Theme as LookTheme;
 
 /// The title band's height.
@@ -903,12 +904,24 @@ pub fn band_command(
     }
 }
 
-/// The profile the active tab runs in, as the band shows it (D24).
+/// The profile a tab runs in, as the window shows it: in the band's title for the active tab
+/// (D24), and as the mark on the tab's pane row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BandProfile<'a> {
     pub name: &'a str,
     /// The profile's colour, opaque.
     pub color: Rgba,
+}
+
+impl<'a> BandProfile<'a> {
+    /// `profile`'s name and colour.
+    pub fn of(profile: &'a Profile) -> BandProfile<'a> {
+        let [r, g, b] = profile.color.rgb();
+        BandProfile {
+            name: &profile.name,
+            color: [r, g, b, 0xFF],
+        }
+    }
 }
 
 /// The band's title: `<tab>  ·  Luneterm` in two runs when the tab has a label of its own, the
@@ -2726,6 +2739,7 @@ mod tests {
             unread: false,
             active: false,
             group: None,
+            profile: None,
         }),
         PaneRow::Tab(TabRow {
             id: 8,
@@ -2734,6 +2748,7 @@ mod tests {
             unread: false,
             active: false,
             group: None,
+            profile: None,
         }),
     ];
 
@@ -2877,6 +2892,7 @@ mod tests {
         unread: false,
         active: false,
         group: None,
+        profile: None,
     })];
 
     /// The tab list is the pane view's: in it a row reports itself, over the settings page too
