@@ -48,7 +48,7 @@ fn a_file_with_no_marker_gets_the_block_first_and_its_bytes_unchanged() {
         b"no final newline",
         b"crlf\r\nlines\r\n",
         b"",
-        b"\xff\xfe binary \x00 \n",
+        b"\xfe binary \xff\xfe \x00 \n",
         // The marker words inside a longer line, or indented, are not a marker line.
         b"echo '# >>> luneterm profile: shared from your home >>>'\n",
         b"  # >>> luneterm profile: shared from your home >>>\n",
@@ -140,6 +140,50 @@ fn an_end_line_with_no_line_end_is_replaced_without_adding_one() {
     assert_eq!(ed(Some(file.as_bytes()), Some("old\n")), Edit::Keep);
 }
 
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+#[test]
+fn a_utf8_bom_stays_at_byte_zero_and_the_block_goes_after_it() {
+    // No marker: the block after the BOM, the user's first line unchanged after the block.
+    let file = [BOM, b"Set-Alias zz Get-Date\r\n"].concat();
+    let written = write_of(ed(Some(&file), Some("a\n")));
+    assert_eq!(
+        written,
+        [BOM, blk("a\n").as_bytes(), b"Set-Alias zz Get-Date\r\n"].concat()
+    );
+    assert_eq!(ed(Some(&written), Some("a\n")), Edit::Keep, "BEGIN matched after the BOM");
+    assert_eq!(ed(Some(&written), None), Edit::Write(file.clone()));
+    assert_eq!(ed(Some(&file), None), Edit::Keep);
+    // A managed file re-saved with a BOM: its block is found, replaced and removed.
+    let resaved = [BOM, blk("a\n").as_bytes(), b"mine\n"].concat();
+    assert_eq!(
+        ed(Some(&resaved), Some("b\n")),
+        Edit::Write([BOM, blk("b\n").as_bytes(), b"mine\n"].concat())
+    );
+    assert_eq!(ed(Some(&resaved), None), Edit::Write([BOM, b"mine\n"].concat()));
+    // Only a block after the BOM: the file goes, as one with only the block does.
+    let only = [BOM, blk("a\n").as_bytes(), b"\r\n"].concat();
+    assert_eq!(ed(Some(&only), None), Edit::Delete);
+    // A BOM anywhere but byte 0 is the user's bytes.
+    let later = [b"x\n", BOM].concat();
+    assert_eq!(
+        write_of(ed(Some(&later), Some("a\n"))),
+        [blk("a\n").as_bytes(), later.as_slice()].concat()
+    );
+}
+
+#[test]
+fn a_utf16_file_gets_no_block() {
+    for file in [
+        &b"\xff\xfeS\x00e\x00t\x00\r\x00\n\x00"[..],
+        b"\xfe\xff\x00S\x00e\x00t\x00\n",
+        b"\xff\xfe",
+    ] {
+        assert_eq!(ed(Some(file), Some("a\n")), Edit::Damaged, "{file:?}");
+        assert_eq!(ed(Some(file), None), Edit::Keep, "{file:?}");
+    }
+}
+
 #[test]
 fn damaged_markers_are_never_repaired() {
     let b = format!("{B}\n");
@@ -185,6 +229,7 @@ impl Rng {
 }
 
 fn has_marker_line(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
     let (b, e) = (begin("#"), end("#"));
     lines(bytes).iter().any(|l| {
         let t = comparable(&bytes[l.start..l.end]);
@@ -193,9 +238,11 @@ fn has_marker_line(bytes: &[u8]) -> bool {
 }
 
 /// Random bytes with no marker line: line ends of both kinds, spaces, the marker's own words in
-/// pieces, invalid UTF-8, NUL.
+/// pieces, invalid UTF-8, NUL, a UTF-8 BOM (at the start too); never a UTF-16 BOM first, which
+/// gets no block.
 fn random_file(rng: &mut Rng) -> Vec<u8> {
-    const PIECES: [&[u8]; 16] = [
+    const PIECES: [&[u8]; 17] = [
+        b"\xEF\xBB\xBF",
         b"a",
         b"export X=1",
         b"\n",
@@ -218,13 +265,22 @@ fn random_file(rng: &mut Rng) -> Vec<u8> {
         for _ in 0..rng.below(24) {
             out.extend_from_slice(PIECES[rng.below(PIECES.len())]);
         }
-        if !has_marker_line(&out) {
+        if !has_marker_line(&out) && !out.starts_with(b"\xff\xfe") {
             return out;
         }
     }
 }
 
 const DEFAULT_SEEDS: u64 = 300;
+
+/// Only ASCII white space after a UTF-8 BOM, if any: what is left is deleted.
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(BOM)
+        .unwrap_or(bytes)
+        .iter()
+        .all(u8::is_ascii_whitespace)
+}
 
 #[test]
 fn insert_then_remove_gives_the_bytes_back_and_inserting_twice_changes_nothing() {
@@ -240,7 +296,7 @@ fn insert_then_remove_gives_the_bytes_back_and_inserting_twice_changes_nothing()
         } else {
             "line one\n\tline two\n"
         };
-        let blank = orig.iter().all(u8::is_ascii_whitespace);
+        let blank = is_blank(&orig);
         let written = write_of(ed(Some(&orig), Some(text)));
         assert_eq!(
             ed(Some(&written), Some(text)),
@@ -287,7 +343,13 @@ fn insert_then_remove_gives_the_bytes_back_and_inserting_twice_changes_nothing()
             "seed {seed}: middle"
         );
         let joined = [head.as_slice(), tail.as_slice()].concat();
-        let want = if joined.iter().all(u8::is_ascii_whitespace) {
+        // A BOM is skipped only at byte 0 of the file, that is at the start of `head`.
+        let left_blank = if head.starts_with(BOM) {
+            is_blank(&joined)
+        } else {
+            joined.iter().all(u8::is_ascii_whitespace)
+        };
+        let want = if left_blank {
             Edit::Delete
         } else {
             Edit::Write(joined)

@@ -63,7 +63,9 @@ pub enum Edit {
     Write(Vec<u8>),
     /// The file held nothing but the block (and white space): remove it.
     Delete,
-    /// The markers are not one BEGIN followed by one END. Nothing is changed, whatever is wanted.
+    /// The markers are not one BEGIN followed by one END, or a block is wanted in a UTF-16 file
+    /// (a BOM `FF FE` or `FE FF` first), which ASCII lines would make unreadable. Nothing is
+    /// changed, whatever is wanted.
     Damaged,
 }
 
@@ -121,8 +123,14 @@ fn comparable(line: &[u8]) -> &[u8] {
 /// - one BEGIN followed later by one END: a wanted block replaces the lines from BEGIN to END
 ///   (the line end after END stays), or nothing when they are equal; without `want` those lines
 ///   and the one line break after END are removed, and the file is deleted when only ASCII white
-///   space is left;
+///   space (after a UTF-8 BOM, if any) is left;
 /// - anything else (two BEGINs, an END first, a BEGIN with no END): [`Edit::Damaged`].
+///
+/// A UTF-8 BOM at byte 0 is outside the block: the rules apply to the bytes after it, and it
+/// stays first in a written file (so the BOM never lands at the start of the user's first line,
+/// and a file re-saved with a BOM still has its BEGIN matched). A file that starts with a UTF-16
+/// BOM gets no block ([`Edit::Damaged`] when one is wanted; it cannot hold a marker line, so
+/// without `want` it is kept).
 pub fn edit(existing: Option<&[u8]>, want: Option<&str>, prefix: &str) -> Edit {
     let new_block = want.map(|text| block(prefix, text));
     let Some(bytes) = existing else {
@@ -131,6 +139,26 @@ pub fn edit(existing: Option<&[u8]>, want: Option<&str>, prefix: &str) -> Edit {
             None => Edit::Keep,
         };
     };
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return match new_block {
+            Some(_) => Edit::Damaged,
+            None => Edit::Keep,
+        };
+    }
+    if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
+        return match edit_text(rest, new_block, prefix) {
+            Edit::Write(after) => Edit::Write([UTF8_BOM, after.as_slice()].concat()),
+            other => other,
+        };
+    }
+    edit_text(bytes, new_block, prefix)
+}
+
+/// The byte order mark of UTF-8.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// [`edit`] over a file's bytes after any BOM, with the block already built.
+fn edit_text(bytes: &[u8], new_block: Option<String>, prefix: &str) -> Edit {
     let (begin, end) = (begin(prefix), end(prefix));
     let mut begins = Vec::new();
     let mut ends = Vec::new();
