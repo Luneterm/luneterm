@@ -28,6 +28,7 @@ use lune_ui::widgets::button::{IconButton, IconButtonExtras};
 use lune_ui::widgets::caption::{CaptionButton, CaptionOptions};
 use lune_ui::widgets::dialog::{Cancel, Dialog, DialogGlass, DialogOptions};
 use lune_ui::widgets::field::FieldOptions;
+use lune_ui::widgets::menu::MenuMark;
 use lune_ui::widgets::message_list::{self, HEADER_HEIGHT, MessageListOptions, MessageRow};
 use lune_ui::widgets::popover::{PlaceAlign, PopoverOptions, Side};
 use lune_ui::widgets::scrollbar::{self, ThumbGeometry, thumb_geometry};
@@ -41,10 +42,11 @@ use lune_ui::widgets::tone::Tone;
 use lune_ui::window::{EDGE_BORDER, ResizeEdge, edge_at};
 
 use crate::groups::{self, GroupColor, NameProblem};
+use crate::menus;
 use crate::notices::{self, Age, Inbox, NoticeKind};
 use crate::pane::{self, PaneEdge, PaneEvent, PaneList, PaneRects};
 use crate::profile_form::{self, ProfileForm};
-use crate::profiles::Profile;
+use crate::profiles::{Profile, mark_letter};
 use crate::settings::Theme as LookTheme;
 
 /// The title band's height.
@@ -425,6 +427,9 @@ pub struct StripTab<'a> {
     /// The tab has an unread notice and is not the active one: luneui draws its attention cue (a
     /// dot before the title, a bright title). Independent of `progress`: a tab may have both.
     pub attention: bool,
+    /// The profile the tab runs in: the strip draws its mark before the title (after the dot);
+    /// `None` for a Default tab, which has no mark.
+    pub profile: Option<BandProfile<'a>>,
 }
 
 /// The arrow beside a New Tab button (the strip's `+`, the pane footer's New Tab) that opens the
@@ -812,7 +817,8 @@ pub struct ShellOut {
     pub inbox_clicked: bool,
     /// A tab asked for its context menu (a right-click or the assistive "show menu" action).
     pub tab_context: Option<TabContext>,
-    /// The strip's arrow asked for the New Tab picker, to open at this rect (the arrow's).
+    /// The strip asked for the New Tab picker, to open at this rect: its arrow (the arrow's
+    /// rect), or a right-click on the `+` or the arrow (the whole button's).
     pub strip_menu: Option<Rect>,
     /// What the toasts reported: the button pressed (the toast leaves with it).
     pub toast: ToastResponse,
@@ -905,7 +911,7 @@ pub fn band_command(
 }
 
 /// The profile a tab runs in, as the window shows it: in the band's title for the active tab
-/// (D24), and as the mark on the tab's pane row.
+/// (D24), and as the mark on the tab's pane row or on its tab in the top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BandProfile<'a> {
     pub name: &'a str,
@@ -1276,16 +1282,35 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
             .filter(|t| t.attention)
             .map(|t| TabKey(t.id))
             .collect();
-        let mut extras = TabStripExtras::new().with_attention(&attention);
+        // The marked tabs and their letters, which the toolkit's marks borrow.
+        let marked: Vec<(TabKey, Rgba, String)> = view
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let profile = t.profile?;
+                let letter = mark_letter(profile.name)
+                    .map(String::from)
+                    .unwrap_or_default();
+                Some((TabKey(t.id), profile.color, letter))
+            })
+            .collect();
+        let marks: Vec<(TabKey, MenuMark<'_>)> = marked
+            .iter()
+            .map(|(key, color, letter)| (*key, menus::swatch_mark(*color, letter)))
+            .collect();
+        let mut extras = TabStripExtras::new()
+            .with_attention(&attention)
+            .with_marks(&marks);
         if let Some(arrow) = view.new_tab_arrow {
             extras = extras
                 .with_new_menu(arrow.name)
                 .with_new_menu_open(arrow.open);
         }
-        // A click on the `+` is `TabEvent::New`, a plain new tab; an activation of the arrow is
-        // `new_menu`. A right-click on the `+` is not taken here.
+        // A click on the `+` is `TabEvent::New`, a plain new tab. An activation of the arrow
+        // (`new_menu`) and a right-click on the `+` or the arrow (`new_context`, also while no
+        // profile exists) ask for the picker.
         let report = ui.tab_strip_report("strip", layout.strip, &tabs, &opts, &extras);
-        strip_menu = report.new_menu;
+        strip_menu = report.new_menu.or(report.new_context);
         let strip = report.response;
         tab_events = strip.events;
         tab_context = strip.context.map(|(key, rect)| TabContext {
@@ -2128,12 +2153,14 @@ mod tests {
         title: "zsh",
         progress: None,
         attention: false,
+        profile: None,
     };
     const TAB_B: StripTab<'static> = StripTab {
         id: 2,
         title: "cargo build",
         progress: None,
         attention: false,
+        profile: None,
     };
 
     fn frame_with(
@@ -2804,6 +2831,107 @@ mod tests {
         let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
         let (down, up) = bar(false).press(&mut store, &mut text, arrow);
         assert_eq!((down.strip_menu, up.strip_menu), (None, None));
+    }
+
+    /// A right-click on the strip's `+` asks for the picker at the whole button, with or without a
+    /// profile, and opens no tab; with one the arrow's right-click asks for the same (15.3).
+    #[test]
+    fn a_right_click_on_the_strips_plus_or_arrow_asks_for_the_picker() {
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
+        let bar = |arrow| PaneShell {
+            view: View::Bar,
+            inbox: false,
+            arrow,
+            ..PaneShell::pane(LINUX_CHROME)
+        };
+        let plus = (layout.strip.x + 227.0 + 10.0, 50.0);
+        let arrow = (layout.strip.x + 227.0 + 27.0, 50.0);
+        let ask = |with, at| {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let mut run = |events| bar(with).run(&mut store, &mut text, events);
+            run(vec![]);
+            run(vec![Event::PointerMoved { pos: at }]);
+            run(vec![]);
+            let frames = [true, false].map(|pressed| {
+                run(vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                }])
+            });
+            assert!(frames.iter().all(|f| f.tab_events.is_empty()), "{with}");
+            let asked: Vec<Rect> = frames.iter().filter_map(|f| f.strip_menu).collect();
+            asked
+        };
+        let bare = ask(false, plus);
+        let [bare] = bare[..] else {
+            panic!("{bare:?}");
+        };
+        assert!(bare.contains(plus) && bare.w == 20.0, "{bare:?}");
+        for at in [plus, arrow] {
+            let asked = ask(true, at);
+            let [whole] = asked[..] else {
+                panic!("{at:?}: {asked:?}");
+            };
+            assert_eq!((whole.x, whole.w), (bare.x, bare.w + 14.0), "{at:?}");
+        }
+        // Without a profile nothing stands where the arrow would.
+        assert!(ask(false, arrow).is_empty());
+    }
+
+    /// A profile tab is given its mark: its tab is the mark and its gap wider, so the `+` stands
+    /// 22 further right; a Default tab's strip is the one without profiles (15.2).
+    #[test]
+    fn a_profile_tab_in_the_strip_has_room_for_its_mark() {
+        // Wide enough that the mark is not hidden by a tab's smallest width.
+        const LONG: StripTab<'static> = StripTab {
+            title: "cargo build --release --locked",
+            ..TAB_B
+        };
+        let marked = StripTab {
+            profile: Some(BandProfile {
+                name: "Work",
+                color: [0x4f, 0xb8, 0xb0, 0xFF],
+            }),
+            ..LONG
+        };
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
+        // Where the `+` stands: the first spot along the strip's row that answers a right-click.
+        let plus_left = |second: StripTab<'static>| {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let mut run = |events| {
+                frame_with(
+                    &mut store,
+                    &mut text,
+                    events,
+                    LINUX_CHROME,
+                    false,
+                    &[TAB_A, second],
+                )
+            };
+            run(vec![]);
+            let mut x = layout.strip.x;
+            while x < layout.strip.right() {
+                let at = (x, 50.0);
+                run(vec![Event::PointerMoved { pos: at }]);
+                let secondary = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                };
+                let down = run(vec![secondary(true)]).strip_menu;
+                let up = run(vec![secondary(false)]).strip_menu;
+                if let Some(rect) = down.or(up) {
+                    return rect.x;
+                }
+                x += 4.0;
+            }
+            panic!("no `+` on the strip");
+        };
+        let moved = plus_left(marked) - plus_left(LONG);
+        assert!((moved - 22.0).abs() < 0.01, "{moved}");
     }
 
     /// The pane footer's picker asks reach the app: a secondary click on the button with or

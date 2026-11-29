@@ -237,6 +237,7 @@ fn draw(
             title: t,
             progress: None,
             attention: false,
+            profile: None,
         })
         .collect();
     let mut grid = None;

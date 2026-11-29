@@ -2042,12 +2042,14 @@ mod switch_harness {
                 title: "a",
                 progress: None,
                 attention: false,
+                profile: None,
             },
             StripTab {
                 id: 1,
                 title: "b",
                 progress: None,
                 attention: false,
+                profile: None,
             },
         ];
         let [a, b] = tabs;

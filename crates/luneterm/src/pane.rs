@@ -1903,6 +1903,7 @@ mod tests {
             title,
             progress: None,
             attention: false,
+            profile: None,
         }
     }
 

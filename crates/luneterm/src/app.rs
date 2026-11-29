@@ -4084,6 +4084,11 @@ impl App {
                 (id, t.strip_title().to_owned(), t.progress_tone(), attention)
             })
             .collect();
+        // Each profile as listed now, so a rename or a recolour shows at this frame.
+        let profile_of = |id: TabId| {
+            let profile = self.tabs.get(id)?.profile()?;
+            self.profiles.get(profile).map(shell::BandProfile::of)
+        };
         let strip: Vec<StripTab<'_>> = titles
             .iter()
             .map(|(id, title, progress, attention)| StripTab {
@@ -4091,6 +4096,7 @@ impl App {
                 title,
                 progress: *progress,
                 attention: *attention,
+                profile: profile_of(*id),
             })
             .collect();
         let mut pane_rows = if placed.layout.pane.is_some() {
@@ -4098,11 +4104,7 @@ impl App {
         } else {
             Vec::new()
         };
-        // Each profile as listed now, so a rename or a recolour shows at this frame.
-        pane::set_profiles(&mut pane_rows, |id| {
-            let profile = self.tabs.get(id)?.profile()?;
-            self.profiles.get(profile).map(shell::BandProfile::of)
-        });
+        pane::set_profiles(&mut pane_rows, profile_of);
         if let Some(t) = &mut self.trace {
             t.frame.slot0 = active_tab;
         }

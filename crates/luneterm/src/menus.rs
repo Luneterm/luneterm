@@ -7,6 +7,7 @@
 //! menu, which stays open, beside it ([`submenu_place`]). What a frame's reports of the two come
 //! to is [`menu_step`].
 
+use lune_ui::color::Rgba;
 use lune_ui::icon;
 use lune_ui::paint::Rect;
 use lune_ui::strings::StringTable;
@@ -369,6 +370,15 @@ pub struct EntryMark {
     pub letter: String,
 }
 
+/// A profile's filled mark as the toolkit draws it, on a menu row and on a tab of the top bar
+/// (D21): `fill` with `letter` in [`MARK_INK`].
+pub fn swatch_mark(fill: Rgba, letter: &str) -> MenuMark<'_> {
+    let [r, g, b] = MARK_INK;
+    MenuMark::swatch(fill)
+        .with_ink([r, g, b, 0xFF])
+        .with_letter(letter)
+}
+
 /// The profiles a menu about them offers, as they were when it opened.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct MenuProfiles {
@@ -681,21 +691,17 @@ impl MenuModel {
     /// The toolkit's lines, one per entry in the same order: the rows, with the section label and
     /// the profiles' marks on those that have one. A pick's index is an index into `entries` too.
     pub fn lines(&self) -> Vec<MenuLine<'_>> {
-        let ink = [MARK_INK[0], MARK_INK[1], MARK_INK[2], 0xFF];
         self.rows()
             .into_iter()
             .zip(&self.entries)
             .map(|(row, entry)| match (row, &entry.mark) {
                 _ if entry.section => MenuLine::Section(&entry.text),
                 (MenuRow::Entry(item), Some(mark)) => {
-                    let base = match mark.fill {
-                        Some([r, g, b]) => MenuMark::swatch([r, g, b, 0xFF]).with_ink(ink),
-                        None => MenuMark::empty(),
+                    let drawn = match mark.fill {
+                        Some([r, g, b]) => swatch_mark([r, g, b, 0xFF], &mark.letter),
+                        None => MenuMark::empty().with_letter(&mark.letter),
                     };
-                    MenuLine::Entry(
-                        item,
-                        MenuItemExtras::new().with_mark(base.with_letter(&mark.letter)),
-                    )
+                    MenuLine::Entry(item, MenuItemExtras::new().with_mark(drawn))
                 }
                 (row, _) => MenuLine::Row(row),
             })

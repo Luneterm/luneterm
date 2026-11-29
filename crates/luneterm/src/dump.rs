@@ -458,8 +458,8 @@ struct Scene {
     menu_groups: (&'static [&'static str], Option<usize>),
     /// The two staged profiles are listed (the New Profile dialog, the app menu's submenu).
     profiles: bool,
-    /// The tabs (by index) that run in a staged profile, by its name: their pane rows carry the
-    /// mark, and the band names the active one's (needs `profiles`).
+    /// The tabs (by index) that run in a staged profile, by its name: their pane rows and top-bar
+    /// tabs carry the mark, and the band names the active one's (needs `profiles`).
     tab_profiles: &'static [(usize, &'static str)],
     /// The terminal palette, by name.
     palette: &'static str,
@@ -587,6 +587,17 @@ const PROFILE_MARKS: Scene = Scene {
     list: Some(PROFILE_GROUPS),
     profiles: true,
     tab_profiles: &[(1, "Work"), (2, "Work"), (4, "Client"), (6, "Client")],
+    ..BASE
+};
+/// The top bar's profile marks (15.4): `deploy`, a Work tab, active; `api-server`, a Client tab,
+/// unread; `zsh`, Default.
+const STRIP_PROFILES: Scene = Scene {
+    tabs: &["zsh", "deploy", "api-server"],
+    active: 1,
+    notices: &[SceneNotice::Bell(2)],
+    inbox: NOTICE_BELL,
+    profiles: true,
+    tab_profiles: &[(1, "Work"), (2, "Client")],
     ..BASE
 };
 /// Two loose tabs (the second's title 80 chars long), then one collapsed card of each colour, each
@@ -1526,6 +1537,16 @@ const SCENES: &[Scene] = &[
         script: OPEN_STRIP_PICKER,
         ..BASE
     },
+    // The top bar's profile marks, on both looks.
+    Scene {
+        name: "strip-profiles@2x.png",
+        ..STRIP_PROFILES
+    },
+    Scene {
+        name: "lunegit-strip-profiles@2x.png",
+        look: Theme::Lunegit,
+        ..STRIP_PROFILES
+    },
     Scene {
         name: "pane-footer-split@2x.png",
         tabs: FOUR,
@@ -2195,6 +2216,17 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     if let Some(i) = scene.inbox {
         (i.fill)(&mut inbox);
     }
+    let staged = if scene.profiles {
+        staged_profiles()
+    } else {
+        Profiles::default()
+    };
+    // The profile of the tab at an index, as the app shows it.
+    let profile_of = |tab: usize| {
+        let (_, name) = scene.tab_profiles.iter().find(|(i, _)| *i == tab)?;
+        let profile = staged.list.iter().find(|p| p.name == *name)?;
+        Some(BandProfile::of(profile))
+    };
     let strip: Vec<StripTab<'_>> = titles
         .iter()
         .enumerate()
@@ -2207,6 +2239,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 .find(|(tab, _)| *tab == i)
                 .map(|(_, tone)| *tone),
             attention: inbox.tab_unread(i as u64 + 1) > 0 && i != active,
+            profile: profile_of(i),
         })
         .collect();
     // The pane list's rows, through the app's own set and row builder: the set gives the same
@@ -2289,18 +2322,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             .map(|(i, n)| (GroupId(i as u64 + 1), (*n).to_owned()))
             .collect(),
     };
-    let staged = if scene.profiles {
-        staged_profiles()
-    } else {
-        Profiles::default()
-    };
     let staged_menu = menus::MenuProfiles::of(&staged);
-    // The profile of the tab at an index, as the app shows it.
-    let profile_of = |tab: usize| {
-        let (_, name) = scene.tab_profiles.iter().find(|(i, _)| *i == tab)?;
-        let profile = staged.list.iter().find(|p| p.name == *name)?;
-        Some(BandProfile::of(profile))
-    };
     pane::set_profiles(&mut rows, |id| profile_of(id as usize - 1));
     // The New Profile dialog's draft, as the app opens it, then the scene's state.
     let mut draft = match scene.overlay {
