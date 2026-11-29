@@ -46,7 +46,10 @@ impl World {
         let home = root.join("real o'home");
         fs::create_dir_all(&home).expect("real home");
         let cfg = root.join("cfg");
-        let real = RealPaths::detect(&cfg, Some(home), None, None).expect("real paths");
+        // On Windows the app reads the real Documents folder from the system; without one the
+        // PowerShell item is unavailable there.
+        let documents = cfg!(windows).then(|| home.join("Documents"));
+        let real = RealPaths::detect(&cfg, Some(home), None, documents).expect("real paths");
         let id = ProfileId::parse("p7k2m").expect("id");
         let profile = prepare(&cfg, &id).expect("prepare");
         let world = World {

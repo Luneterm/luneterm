@@ -42,10 +42,13 @@ fn id(text: &str) -> ProfileId {
 }
 
 /// The real paths for the scratch's `real` folder, with the config directory `cfg` beside it.
+/// On Windows the real Documents folder is `real/Documents` (the app reads it from the system;
+/// without one the PowerShell row is unavailable there).
 fn real_of(s: &Scratch) -> RealPaths {
     let home = s.path("real");
     fs::create_dir_all(&home).expect("real home");
-    RealPaths::detect(&s.path("cfg"), Some(home), None, None).expect("real paths")
+    let documents = cfg!(windows).then(|| home.join("Documents"));
+    RealPaths::detect(&s.path("cfg"), Some(home), None, documents).expect("real paths")
 }
 
 fn draft(text: &str, name: &str, start: Start) -> Draft {
