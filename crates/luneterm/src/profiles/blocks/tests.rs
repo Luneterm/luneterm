@@ -151,7 +151,11 @@ fn a_utf8_bom_stays_at_byte_zero_and_the_block_goes_after_it() {
         written,
         [BOM, blk("a\n").as_bytes(), b"Set-Alias zz Get-Date\r\n"].concat()
     );
-    assert_eq!(ed(Some(&written), Some("a\n")), Edit::Keep, "BEGIN matched after the BOM");
+    assert_eq!(
+        ed(Some(&written), Some("a\n")),
+        Edit::Keep,
+        "BEGIN matched after the BOM"
+    );
     assert_eq!(ed(Some(&written), None), Edit::Write(file.clone()));
     assert_eq!(ed(Some(&file), None), Edit::Keep);
     // A managed file re-saved with a BOM: its block is found, replaced and removed.
@@ -160,7 +164,10 @@ fn a_utf8_bom_stays_at_byte_zero_and_the_block_goes_after_it() {
         ed(Some(&resaved), Some("b\n")),
         Edit::Write([BOM, blk("b\n").as_bytes(), b"mine\n"].concat())
     );
-    assert_eq!(ed(Some(&resaved), None), Edit::Write([BOM, b"mine\n"].concat()));
+    assert_eq!(
+        ed(Some(&resaved), None),
+        Edit::Write([BOM, b"mine\n"].concat())
+    );
     // Only a block after the BOM: the file goes, as one with only the block does.
     let only = [BOM, blk("a\n").as_bytes(), b"\r\n"].concat();
     assert_eq!(ed(Some(&only), None), Edit::Delete);
