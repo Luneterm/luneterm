@@ -1203,6 +1203,7 @@ fn group_menu<T>(tabs: &TabSet<T>, g: GroupId, at: (f32, f32)) -> Option<OpenMen
         groups: menu_groups(tabs, Some(g)),
         profiles: MenuProfiles::default(),
         sub: None,
+        at_end: false,
     })
 }
 
@@ -1229,7 +1230,19 @@ fn picker_menu<T>(
         },
         profiles: MenuProfiles::of(profiles),
         sub: None,
+        at_end: false,
     })
+}
+
+/// Where a pick of a profile in a picker opens its tab: at the end in no group for the pane
+/// footer's picker (`at_end`, as the footer's own button), else after `active` (the strip's `+`,
+/// the shortcut's picker, the app menu).
+fn picker_pick_place(at_end: bool, active: Option<TabId>) -> NewTabPlace {
+    if at_end {
+        NewTabPlace::From(None)
+    } else {
+        NewTabPlace::From(active)
+    }
 }
 
 /// The arrow beside the New Tab button of the view (`pane_view`: the side pane's footer, else the
@@ -1318,6 +1331,9 @@ struct OpenMenu {
     /// Where a tab menu's submenu of groups stands while it is open beside it. It is about this
     /// menu's tab and `groups`, and there is none without this menu.
     sub: Option<MenuPlace>,
+    /// A picker opened from the side pane's footer: a pick opens the tab where the footer's own
+    /// button does (the end, in no group), not after the active tab ([`picker_pick_place`]).
+    at_end: bool,
 }
 
 impl OpenMenu {
@@ -2763,14 +2779,21 @@ impl App {
     /// A tab in the profile at `position` (1 is Default, the list follows), where a plain new tab
     /// would go. A position with no profile does nothing.
     fn new_tab_in_position(&mut self, position: usize) {
+        self.new_tab_in_position_at(position, false);
+    }
+
+    /// [`Self::new_tab_in_position`], at the end in no group when `at_end` (the pane footer's
+    /// picker), else after the active tab.
+    fn new_tab_in_position_at(&mut self, position: usize, at_end: bool) {
         if let Some(profile) = profile_at_position(&self.profiles, position) {
-            self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
+            self.new_tab_request_at(picker_pick_place(at_end, self.tabs.active()), profile);
         }
     }
 
-    /// Opens the New Tab picker ([`picker_menu`]).
-    fn open_picker(&mut self, pane: bool, place: MenuPlace, group: Option<GroupId>) {
-        if let Some(menu) = picker_menu(&self.tabs, &self.profiles, pane, place, group) {
+    /// Opens the New Tab picker ([`picker_menu`]); `at_end`: see [`OpenMenu::at_end`].
+    fn open_picker(&mut self, pane: bool, place: MenuPlace, group: Option<GroupId>, at_end: bool) {
+        if let Some(mut menu) = picker_menu(&self.tabs, &self.profiles, pane, place, group) {
+            menu.at_end = at_end;
             self.menu = Some(menu);
             self.request_redraw();
         }
@@ -3402,11 +3425,12 @@ impl App {
                     self.menu = Some(menu);
                 }
             }
+            // The footer's picker places a pick as the footer's button does.
             PaneEvent::ProfileMenu(at) => {
-                self.open_picker(true, split_button::menu_place(at, true), None);
+                self.open_picker(true, split_button::menu_place(at, true), None, true);
             }
             PaneEvent::GroupProfileMenu { id, at } => {
-                self.open_picker(true, MenuPlace::At(at), Some(id));
+                self.open_picker(true, MenuPlace::At(at), Some(id), false);
             }
             // Reported by every frame of a drag: `redraw` reads it, and it asks for no frame.
             PaneEvent::Dragging => return,
@@ -3491,7 +3515,7 @@ impl App {
             // At the New Tab button of the view, as the last frame drew it.
             AppCommand::ProfileMenu => {
                 if let Some((pane, at)) = self.new_tab_button {
-                    self.open_picker(pane, split_button::menu_place(at, pane), None);
+                    self.open_picker(pane, split_button::menu_place(at, pane), None, false);
                 }
             }
             AppCommand::CloseTab => {
@@ -4536,7 +4560,12 @@ impl App {
                         match (own.and_then(|g| menus::group_op(action, g)), open.tab) {
                             (Some(op), _) => self.run_group_op(op),
                             (None, Some(tab)) => self.run_tab_menu_action(action, tab, event_loop),
-                            (None, None) => self.run_menu_action(action, event_loop),
+                            (None, None) => match action {
+                                MenuAction::NewTabIn(n) if open.at_end => {
+                                    self.new_tab_in_position_at(n, true);
+                                }
+                                _ => self.run_menu_action(action, event_loop),
+                            },
                         }
                     }
                 }
@@ -4566,11 +4595,12 @@ impl App {
                 groups: menu_groups(&self.tabs, self.tabs.group_of(ctx.id)),
                 profiles: MenuProfiles::default(),
                 sub: None,
+                at_end: false,
             });
             self.request_redraw();
         }
         if let Some(at) = strip_menu {
-            self.open_picker(false, split_button::menu_place(at, false), None);
+            self.open_picker(false, split_button::menu_place(at, false), None, false);
         }
         if let Some(rect) = overflow {
             // From the strip's `⋯` it hangs below; from the pane's footer it opens upward (D28).
@@ -4593,6 +4623,7 @@ impl App {
                 groups: MenuGroups::default(),
                 profiles: MenuProfiles::of(&self.profiles),
                 sub: None,
+                at_end: false,
             });
             self.request_redraw();
         }
@@ -4924,6 +4955,7 @@ impl App {
                 groups: MenuGroups::default(),
                 profiles: MenuProfiles::default(),
                 sub: None,
+                at_end: false,
             });
             self.request_redraw();
             return;
@@ -7031,6 +7063,33 @@ mod tests {
         assert!(s.group(a).is_some_and(|g| g.collapsed));
     }
 
+    /// A pick in the pane footer's picker lands where the footer's own button puts a tab (the end,
+    /// in no group); the strip's and the shortcut's pickers keep "after the active tab".
+    #[test]
+    fn the_footer_pickers_pick_goes_where_the_footer_button_puts_a_tab() {
+        for at_end in [true, false] {
+            let (mut s, ids) = tab_set(".aa.");
+            s.activate(ids[1]);
+            let place = picker_pick_place(at_end, s.active());
+            let new = place_new_tab(&mut s, (), &place);
+            if at_end {
+                assert_eq!(picture(&s), ".aa..");
+                assert_eq!(s.group_of(new), None);
+            } else {
+                assert_eq!(picture(&s), ".aaa.");
+                assert_eq!(s.group_of(new), Some(group(&s, "a")));
+            }
+        }
+        // Only the footer's picker is marked so.
+        let (s, _) = tab_set(".a");
+        let profiles = Profiles::default();
+        let menu = picker_menu(&s, &profiles, true, MenuPlace::At((0.0, 0.0)), None).expect("menu");
+        assert!(
+            !menu.at_end,
+            "a picker is after the active tab unless the footer opened it"
+        );
+    }
+
     /// The pane's header menu is the group's: its rows follow the collapsed state, its entries
     /// act on that group, and a group that is gone opens none.
     #[test]
@@ -7206,6 +7265,7 @@ mod tests {
             groups: menu_groups(&s, Some(a)),
             profiles: MenuProfiles::default(),
             sub: None,
+            at_end: false,
         };
         assert!(menu.submenu(&strings, true).is_none());
         let panel = Rect::new(10.0, 20.0, 220.0, 219.0);
@@ -7246,6 +7306,7 @@ mod tests {
             groups: menu_groups(&s, own),
             profiles: MenuProfiles::default(),
             sub: None,
+            at_end: false,
         };
         let tab_menu = menu(MenuKind::Tab { closable: true }, Some(ids[0]), None);
         let a_menu = menu(MenuKind::Group { collapsed: false }, None, Some(a));
