@@ -423,10 +423,7 @@ pub fn launch_in_profile(
     config_dir: &Path,
     tab: &[(String, String)],
     start: &ProfileStart<'_>,
-) -> (
-    Result<(Box<dyn Pty>, String), SpawnFailure>,
-    Option<Outcomes>,
-) {
+) -> (Launched, Option<Outcomes>) {
     match prepare_profile(config_dir, start, Os::HOST) {
         Err(failure) => (Err(failure), None),
         Ok((profile, outcomes)) => {
@@ -485,6 +482,9 @@ pub fn first_spawned<T>(
     }
     Err(failure)
 }
+
+/// What a launch gives: the PTY and the name of the program that started, or why none did.
+pub type Launched = Result<(Box<dyn Pty>, String), SpawnFailure>;
 
 /// Spawns the shell the settings ask for on `backend`, at `size`, with the app's environment.
 /// Returns the PTY and the name of the program that started.
