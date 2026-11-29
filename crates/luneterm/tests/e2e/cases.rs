@@ -1237,6 +1237,7 @@ fn draw_png(r: &mut Renderer, grid: &mut Grid, cursor: &ViewportCursor) -> Resul
     for _ in 0..2 {
         let content = Content {
             title: None,
+            profile: None,
             tabs: &[],
             active_tab: None,
             pane_list: None,

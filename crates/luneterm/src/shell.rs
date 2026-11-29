@@ -680,6 +680,8 @@ impl<'a> NoticeTexts<'a> {
 pub struct ShellView<'a> {
     /// The active tab's own label (name or program title); `None` shows the app's name alone.
     pub title: Option<&'a str>,
+    /// The profile the active tab runs in, for the band's title; `None` for a Default tab.
+    pub profile: Option<BandProfile<'a>>,
     pub maximized: bool,
     /// The window has keyboard focus (inactive caption glyphs are dimmer).
     pub focused: bool,
@@ -881,24 +883,50 @@ pub fn band_command(
     }
 }
 
+/// The profile the active tab runs in, as the band shows it (D24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandProfile<'a> {
+    pub name: &'a str,
+    /// The profile's colour, opaque.
+    pub color: Rgba,
+}
+
 /// The band's title: `<tab>  ·  Luneterm` in two runs when the tab has a label of its own, the
-/// app's name alone otherwise.
-fn band_title(label: Option<&str>, theme: &lune_ui::theme::Theme) -> Spec {
-    match label {
-        Some(name) => Spec {
+/// app's name alone otherwise. In a profile (D24) the profile's name, in its colour, follows the
+/// label: `<tab>  ·  <profile>  ·  Luneterm` in four runs; with no label of its own
+/// `<profile>  ·  Luneterm` in two.
+fn band_title(
+    label: Option<&str>,
+    profile: Option<BandProfile<'_>>,
+    theme: &lune_ui::theme::Theme,
+) -> Spec {
+    let label_style = Style::ui(12.0, theme.fg_secondary).medium();
+    let dim = Style::ui(12.0, theme.fg_tertiary);
+    match (label, profile) {
+        (Some(name), None) => Spec {
             runs: vec![
-                (
-                    name.to_owned(),
-                    Style::ui(12.0, theme.fg_secondary).medium(),
-                ),
-                (
-                    "  \u{b7}  Luneterm".to_owned(),
-                    Style::ui(12.0, theme.fg_tertiary),
-                ),
+                (name.to_owned(), label_style),
+                ("  \u{b7}  Luneterm".to_owned(), dim),
             ],
             wrap: None,
         },
-        None => Spec::plain("Luneterm", Style::ui(12.0, theme.fg_secondary).medium()),
+        (None, None) => Spec::plain("Luneterm", label_style),
+        (Some(name), Some(p)) => Spec {
+            runs: vec![
+                (name.to_owned(), label_style),
+                ("  \u{b7}  ".to_owned(), dim),
+                (p.name.to_owned(), Style::ui(12.0, p.color)),
+                ("  \u{b7}  Luneterm".to_owned(), dim),
+            ],
+            wrap: None,
+        },
+        (None, Some(p)) => Spec {
+            runs: vec![
+                (p.name.to_owned(), Style::ui(12.0, p.color)),
+                ("  \u{b7}  Luneterm".to_owned(), dim),
+            ],
+            wrap: None,
+        },
     }
 }
 
@@ -1044,7 +1072,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
                 (clip, Rect::new(0.0, 0.0, win.w, TITLE_BAND))
             }
         };
-        let spec = band_title(view.title, &theme);
+        let spec = band_title(view.title, view.profile, &theme);
         p.set_clip(Some(clip));
         // Optically centred: the line box's centre is 2 pt above the cap block's (room for
         // descenders), so the box moves down 2 pt. Measured on a 2x screenshot: caps 9 pt from
@@ -2098,6 +2126,7 @@ mod tests {
         };
         let view = ShellView {
             title: None,
+            profile: None,
             maximized,
             focused: true,
             scroll: None,
@@ -2152,6 +2181,7 @@ mod tests {
         let tabs = [TAB_A, TAB_B];
         let view = ShellView {
             title: None,
+            profile: None,
             maximized: false,
             focused: true,
             scroll: None,
@@ -2517,6 +2547,7 @@ mod tests {
             let tabs = [TAB_A, TAB_B];
             let view = ShellView {
                 title: None,
+                profile: None,
                 maximized: self.maximized,
                 focused: true,
                 scroll: None,
@@ -3295,12 +3326,47 @@ mod tests {
     #[test]
     fn the_band_shows_the_app_name_alone_or_after_the_tab_label() {
         let theme = THEME;
-        assert_eq!(band_title(None, &theme).runs.len(), 1);
-        assert_eq!(band_title(None, &theme).runs[0].0, "Luneterm");
-        let two = band_title(Some("zsh"), &theme);
+        assert_eq!(band_title(None, None, &theme).runs.len(), 1);
+        assert_eq!(band_title(None, None, &theme).runs[0].0, "Luneterm");
+        let two = band_title(Some("zsh"), None, &theme);
         assert_eq!(two.runs.len(), 2);
         assert_eq!(two.runs[0].0, "zsh");
         assert_eq!(two.runs[1].0, "  \u{b7}  Luneterm");
+    }
+
+    #[test]
+    fn a_profile_tabs_band_names_the_profile_in_its_colour_between_the_label_and_the_app() {
+        let theme = THEME;
+        let blue = [0x7a, 0xa2, 0xf7, 0xff];
+        let profile = Some(BandProfile {
+            name: "Work",
+            color: blue,
+        });
+        let four = band_title(Some("zsh"), profile, &theme);
+        let texts: Vec<&str> = four.runs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(texts, ["zsh", "  \u{b7}  ", "Work", "  \u{b7}  Luneterm"]);
+        let colours: Vec<_> = four.runs.iter().map(|r| r.1.color).collect();
+        assert_eq!(
+            colours,
+            [
+                theme.fg_secondary,
+                theme.fg_tertiary,
+                blue,
+                theme.fg_tertiary
+            ]
+        );
+        // The label keeps its medium weight, as in a Default tab.
+        assert_eq!(
+            four.runs[0].1,
+            band_title(Some("zsh"), None, &theme).runs[0].1
+        );
+        // With no label of its own the profile leads.
+        let two = band_title(None, profile, &theme);
+        let texts: Vec<&str> = two.runs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(texts, ["Work", "  \u{b7}  Luneterm"]);
+        assert_eq!(two.runs[0].1.color, blue);
+        // A Default tab is exactly today's.
+        assert_eq!(band_title(Some("zsh"), None, &theme).runs.len(), 2);
     }
 
     // -------------------------------------------------------------------------- the inbox
@@ -3532,6 +3598,7 @@ mod tests {
         let tabs = [TAB_A, TAB_B];
         let view = ShellView {
             title: None,
+            profile: None,
             maximized: false,
             focused: true,
             scroll: None,
@@ -3787,6 +3854,7 @@ mod tests {
         let tabs = [TAB_A];
         let view = ShellView {
             title: None,
+            profile: None,
             maximized: false,
             focused: true,
             scroll: None,

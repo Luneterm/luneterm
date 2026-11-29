@@ -31,6 +31,11 @@ pub enum AppCommand {
     Settings,
     /// Show or hide the side pane (D30: Cmd+B on macOS, Ctrl+Shift+B elsewhere).
     TogglePane,
+    /// Open a tab in the profile at this position (D14: Default is 1, the list follows). Matched
+    /// by the physical number-row key ([`AppShortcuts::position`]), not by a chord.
+    NewTabInProfile(usize),
+    /// Open the new-tab picker (D14: Option+Cmd+T on macOS, Ctrl+Shift+Space elsewhere).
+    ProfileMenu,
 }
 
 impl AppCommand {
@@ -45,6 +50,8 @@ impl AppCommand {
                 | AppCommand::CloseTab
                 | AppCommand::Settings
                 | AppCommand::TogglePane
+                | AppCommand::NewTabInProfile(_)
+                | AppCommand::ProfileMenu
         )
     }
 }
@@ -53,6 +60,11 @@ impl AppCommand {
 #[derive(Debug, Clone)]
 pub struct AppShortcuts {
     entries: Vec<(Chord, AppCommand)>,
+    /// Which table this is (the position keys' modifiers and the picker's chord differ).
+    macos: bool,
+    /// How many profile positions are bound, Default included (D14): 0 when no profile exists,
+    /// else the profiles and Default, at most 9.
+    positions: usize,
 }
 
 impl AppShortcuts {
@@ -119,7 +131,44 @@ impl AppShortcuts {
                 entries.push((ch(&n.to_string()).alt(), AppCommand::SelectTab(n - 1)));
             }
         }
-        AppShortcuts { entries }
+        AppShortcuts {
+            entries,
+            macos,
+            positions: 0,
+        }
+    }
+
+    /// This table with the profile shortcuts of D14 for `count` profiles. With none nothing is
+    /// added: Ctrl+Shift+1..9 and Ctrl+Shift+Space reach a terminal program today, and stay its
+    /// own until a profile exists. Otherwise the position keys 1 to `min(9, count + 1)` are bound
+    /// (matched by [`AppShortcuts::position`], on the physical key) and so is the picker's chord.
+    pub fn with_profiles(mut self, count: usize) -> AppShortcuts {
+        self.entries.retain(|(_, c)| *c != AppCommand::ProfileMenu);
+        self.positions = 0;
+        if count > 0 {
+            self.positions = (count + 1).min(9);
+            let chord = if self.macos {
+                Chord::key(Key::Character("t".into())).logo().alt()
+            } else {
+                Chord::key(Key::Named(NamedKey::Space)).ctrl().shift()
+            };
+            self.entries.push((chord, AppCommand::ProfileMenu));
+        }
+        self
+    }
+
+    /// The position key `digit` (1 to 9, the number row's physical key) pressed with `held`: the
+    /// command when it is a bound position and exactly Ctrl+Cmd (macOS) or Ctrl+Shift
+    /// (elsewhere) is held. Judged on the key's position because with Shift held the text is the
+    /// shifted character (`!` on a US layout, `1` on AZERTY), which a chord cannot match.
+    pub fn position(&self, digit: u8, held: Modifiers) -> Option<AppCommand> {
+        let exact = if self.macos {
+            held.control && held.logo && !held.shift && !held.alt
+        } else {
+            held.control && held.shift && !held.alt && !held.logo
+        };
+        let n = usize::from(digit);
+        (exact && (1..=self.positions).contains(&n)).then_some(AppCommand::NewTabInProfile(n))
     }
 
     /// The same table without Copy: what a Copy chord means when nothing is selected.
@@ -131,12 +180,17 @@ impl AppShortcuts {
                 .filter(|(_, cmd)| *cmd != AppCommand::Copy)
                 .cloned()
                 .collect(),
+            macos: self.macos,
+            positions: self.positions,
         }
     }
 
     /// Whether some chord is bound to `cmd`.
     pub fn binds(&self, cmd: AppCommand) -> bool {
-        self.entries.iter().any(|(_, c)| *c == cmd)
+        match cmd {
+            AppCommand::NewTabInProfile(n) => (1..=self.positions).contains(&n),
+            _ => self.entries.iter().any(|(_, c)| *c == cmd),
+        }
     }
 
     /// The command of the first chord that matches a press of `key` with `held` modifiers.

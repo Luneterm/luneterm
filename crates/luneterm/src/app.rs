@@ -81,7 +81,7 @@ use crate::persist::{
     snapshot,
 };
 use crate::profiles::home::RealPaths;
-use crate::profiles::{ProfileId, Profiles};
+use crate::profiles::{Choice, ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
     Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
@@ -855,6 +855,79 @@ impl ReconcileBatch {
     }
 }
 
+/// The two shortcut tables (with and without Copy) for `count` profiles (D14): the position keys
+/// and the picker's chord are bound only while a profile exists.
+fn shortcut_tables(macos: bool, count: usize) -> (AppShortcuts, AppShortcuts) {
+    let with_copy = AppShortcuts::standard(macos).with_profiles(count);
+    let without_copy = with_copy.without_copy();
+    (with_copy, without_copy)
+}
+
+/// The OS window title: the active tab's label (the app's name when it has none), and for a tab in
+/// a profile ` \u{b7} <profile name>` after it (D24).
+fn os_title_of(label: Option<&str>, profile: Option<&str>) -> String {
+    let label = label.unwrap_or(DEFAULT_TITLE);
+    match profile {
+        Some(name) => format!("{label} \u{b7} {name}"),
+        None => label.to_owned(),
+    }
+}
+
+/// Who asked for a new tab (D15): the profile it runs in follows from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewTabSource {
+    /// The app menu's and the terminal menu's New Tab.
+    Menu,
+    /// The New Tab shortcut.
+    Shortcut,
+    /// The tab strip's +.
+    Strip,
+    /// A group header's + in the side pane.
+    GroupHeader,
+    /// The group editor's confirm for a new group.
+    GroupEditor,
+    /// The side pane's footer button.
+    PaneFooter,
+    /// The restart after an update.
+    UpdateRestart,
+    /// Duplicate Tab.
+    Duplicate,
+}
+
+#[cfg(test)]
+impl NewTabSource {
+    const ALL: [NewTabSource; 8] = [
+        NewTabSource::Menu,
+        NewTabSource::Shortcut,
+        NewTabSource::Strip,
+        NewTabSource::GroupHeader,
+        NewTabSource::GroupEditor,
+        NewTabSource::PaneFooter,
+        NewTabSource::UpdateRestart,
+        NewTabSource::Duplicate,
+    ];
+}
+
+/// The profile a tab asked for by `source` runs in (D15): Duplicate keeps the active tab's
+/// (`active`); every plain new tab takes the profile marked "Use for new tabs" while it is still
+/// listed, else Default (`None`). A tab never changes profile, and a restored tab keeps its own.
+fn profile_for_new_tab(
+    source: NewTabSource,
+    profiles: &Profiles,
+    active: Option<&ProfileId>,
+) -> Option<ProfileId> {
+    match source {
+        NewTabSource::Duplicate => active.cloned(),
+        NewTabSource::Menu
+        | NewTabSource::Shortcut
+        | NewTabSource::Strip
+        | NewTabSource::GroupHeader
+        | NewTabSource::GroupEditor
+        | NewTabSource::PaneFooter
+        | NewTabSource::UpdateRestart => profiles.new_tab_profile(),
+    }
+}
+
 /// Where a tab the user asked for goes (D22).
 #[derive(Clone, PartialEq, Eq)]
 enum NewTabPlace {
@@ -1333,6 +1406,7 @@ impl App {
         config_dir: Option<PathBuf>,
     ) -> App {
         let efficiency = Controller::new(HostOs::default(), settings.efficiency_mode);
+        let profile_count = profiles.list.len();
         let real = config_dir
             .as_deref()
             .and_then(|dir| RealPaths::from_env(dir).ok());
@@ -1369,8 +1443,8 @@ impl App {
             preedit: None,
             paste: PasteState::default(),
             clipboard_write: None,
-            shortcuts: AppShortcuts::standard(cfg!(target_os = "macos")),
-            shortcuts_no_copy: AppShortcuts::standard(cfg!(target_os = "macos")).without_copy(),
+            shortcuts: shortcut_tables(cfg!(target_os = "macos"), profile_count).0,
+            shortcuts_no_copy: shortcut_tables(cfg!(target_os = "macos"), profile_count).1,
             mods: ModifiersState::empty(),
             pointer: Pointer::default(),
             tip_hidden: false,
@@ -1973,7 +2047,8 @@ impl App {
             self.close_page();
         }
         match action {
-            MenuAction::NewTab => self.new_tab_request(),
+            MenuAction::NewTab => self.new_tab_request(NewTabSource::Menu),
+            MenuAction::NewTabIn(n) => self.new_tab_in_position(n),
             MenuAction::Close => {
                 if let Some(id) = self.tabs.active() {
                     self.request_close(vec![id], event_loop);
@@ -1997,7 +2072,7 @@ impl App {
                 }
             }
             // A duplicate starts where the source tab is now (a new tab already does).
-            MenuAction::Duplicate => self.duplicate_request(),
+            MenuAction::Duplicate => self.new_tab_request(NewTabSource::Duplicate),
             MenuAction::CopyCwd => self.copy_cwd(),
             MenuAction::Settings => self.open_page(Section::General),
             MenuAction::About => self.open_page(Section::About),
@@ -2090,7 +2165,10 @@ impl App {
                 if self.tabs.group(g).is_some() {
                     // The new tab is what the user wants to see (D31).
                     self.close_page();
-                    self.new_tab_request_at(NewTabPlace::InGroup(g), None);
+                    self.new_tab_request_at(
+                        NewTabPlace::InGroup(g),
+                        profile_for_new_tab(NewTabSource::GroupHeader, &self.profiles, None),
+                    );
                 }
             }
             GroupOp::SetCollapsed(g, collapsed) => {
@@ -2114,7 +2192,8 @@ impl App {
     fn apply_group_editor(&mut self, target: GroupTarget, name: String, color: GroupColor) {
         match target {
             GroupTarget::NewTab => {
-                self.new_tab_request_at(NewTabPlace::NewGroup { name, color }, None);
+                let profile = profile_for_new_tab(NewTabSource::GroupEditor, &self.profiles, None);
+                self.new_tab_request_at(NewTabPlace::NewGroup { name, color }, profile);
             }
             GroupTarget::Tab(id) => {
                 if self.tabs.get(id).is_some() {
@@ -2148,15 +2227,34 @@ impl App {
 
     // ------------------------------------------------------------------------------- the tabs
 
-    /// A new tab was asked for, from the active tab ([`NewTabPlace::From`]), in Default.
-    fn new_tab_request(&mut self) {
-        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), None);
+    /// The list of profiles changed (created, deleted): the shortcut tables follow its length. The
+    /// band and the OS title read the list at every frame, so a rename or a recolour shows at the
+    /// next one.
+    #[allow(dead_code)] // the dialog and the page that change the list call it (steps 9 and 11)
+    fn profiles_changed(&mut self) {
+        let (with_copy, without_copy) =
+            shortcut_tables(cfg!(target_os = "macos"), self.profiles.list.len());
+        self.shortcuts = with_copy;
+        self.shortcuts_no_copy = without_copy;
+        self.request_redraw();
     }
 
-    /// Duplicate: a new tab in the active tab's directory and profile (D15: a tab never changes
-    /// profile, and a duplicate of one is in the same).
-    fn duplicate_request(&mut self) {
-        let profile = self.tabs.active_item().and_then(|t| t.profile().cloned());
+    /// A new tab was asked for by `source`, from the active tab ([`NewTabPlace::From`]); its
+    /// profile follows from the source ([`profile_for_new_tab`]).
+    fn new_tab_request(&mut self, source: NewTabSource) {
+        let active = self.tabs.active_item().and_then(|t| t.profile());
+        let profile = profile_for_new_tab(source, &self.profiles, active);
+        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
+    }
+
+    /// A tab in the profile at `position` (1 is Default, the list follows), where a plain new tab
+    /// would go. A position with no profile does nothing.
+    fn new_tab_in_position(&mut self, position: usize) {
+        let profile = match self.profiles.at_position(position) {
+            None => return,
+            Some(Choice::Default) => None,
+            Some(Choice::Profile(id)) => Some(id),
+        };
         self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
     }
 
@@ -2743,7 +2841,7 @@ impl App {
                 self.workspace_changed(true);
             }
             TabEvent::Close(key) => self.request_close(vec![key.0], event_loop),
-            TabEvent::New => self.new_tab_request(),
+            TabEvent::New => self.new_tab_request(NewTabSource::Strip),
             TabEvent::Reorder { from, to } => {
                 self.tabs.reorder_bar(from, to);
                 self.workspace_changed(true);
@@ -2777,7 +2875,8 @@ impl App {
             PaneEvent::NewTabIn(g) => self.run_group_op(GroupOp::NewTab(g)),
             PaneEvent::NewTab => {
                 self.close_page();
-                self.new_tab_request_at(NewTabPlace::From(None), None);
+                let profile = profile_for_new_tab(NewTabSource::PaneFooter, &self.profiles, None);
+                self.new_tab_request_at(NewTabPlace::From(None), profile);
             }
             PaneEvent::GroupMenu { id, at } => {
                 if let Some(menu) = group_menu(&self.tabs, id, at) {
@@ -2862,7 +2961,11 @@ impl App {
                 }
             }
             AppCommand::Scroll(scroll) => self.send(Command::Scroll(scroll)),
-            AppCommand::NewTab => self.new_tab_request(),
+            AppCommand::NewTab => self.new_tab_request(NewTabSource::Shortcut),
+            AppCommand::NewTabInProfile(n) => self.new_tab_in_position(n),
+            // The picker itself comes with the split buttons (step 12); until then the chord is
+            // bound (it is only while a profile exists) and does nothing.
+            AppCommand::ProfileMenu => {}
             AppCommand::CloseTab => {
                 if let Some(id) = self.tabs.active() {
                     self.request_close(vec![id], event_loop);
@@ -3462,10 +3565,16 @@ impl App {
             .active_item()
             .and_then(|t| t.label())
             .map(str::to_owned);
-        let os_title = label.as_deref().unwrap_or(DEFAULT_TITLE);
+        // The active tab's profile as listed now, so a rename or a recolour shows at this frame.
+        let profile = self
+            .tabs
+            .active_item()
+            .and_then(|t| t.profile())
+            .and_then(|id| self.profiles.get(id));
+        let os_title = os_title_of(label.as_deref(), profile.map(|p| p.name.as_str()));
         if self.window_title != os_title {
-            self.window_title = os_title.to_owned();
-            win.window.set_title(os_title);
+            self.window_title.clone_from(&os_title);
+            win.window.set_title(&os_title);
         }
         let group_taken = match &self.modal {
             Some(ModalState::GroupEditor { target, .. }) => {
@@ -3620,6 +3729,13 @@ impl App {
         );
         let content = Content {
             title: label.as_deref(),
+            profile: profile.map(|p| shell::BandProfile {
+                name: &p.name,
+                color: {
+                    let [r, g, b] = p.color.rgb();
+                    [r, g, b, 0xff]
+                },
+            }),
             tabs: &strip,
             active_tab,
             pane_list: placed.layout.pane.map(|_| PaneList {
@@ -3768,7 +3884,7 @@ impl App {
                 self.close_page();
             } else if out.restart_action {
                 self.close_page();
-                self.new_tab_request();
+                self.new_tab_request(NewTabSource::UpdateRestart);
             }
         }
         // After the page's edits, which were made from the settings as the frame began.
@@ -5136,6 +5252,91 @@ mod tests {
     use super::*;
     use crate::groups::{Group, GroupColor};
     use lune_vt::TerminalMouseEventType;
+
+    fn listed(names: &[(&str, &str)]) -> Profiles {
+        let mut profiles = Profiles::default();
+        for (id, name) in names {
+            profiles
+                .create(
+                    ProfileId::parse(id).expect("id"),
+                    name,
+                    crate::profiles::ProfileColor::Blue,
+                    crate::profiles::Share::recommended(),
+                )
+                .expect("create");
+        }
+        profiles
+    }
+
+    /// 8.1: every way of asking for a plain new tab goes through [`profile_for_new_tab`], which
+    /// gives the "Use for new tabs" profile while it is listed; Duplicate keeps the source tab's.
+    #[test]
+    fn every_caller_of_a_new_tab_gets_the_new_tab_profile_and_duplicate_keeps_its_own() {
+        let work = ProfileId::parse("p7k2m").expect("id");
+        let play = ProfileId::parse("q8r3n").expect("id");
+        let mut profiles = listed(&[("p7k2m", "Work"), ("q8r3n", "Play")]);
+        // None marked: Default for every caller; Duplicate of a profile tab stays in it.
+        for source in NewTabSource::ALL {
+            let got = profile_for_new_tab(source, &profiles, Some(&play));
+            let want = (source == NewTabSource::Duplicate).then(|| play.clone());
+            assert_eq!(got, want, "{source:?}, none marked");
+        }
+        assert!(profiles.set_new_tab(Some(&work)));
+        for source in NewTabSource::ALL {
+            let got = profile_for_new_tab(source, &profiles, Some(&play));
+            let want = if source == NewTabSource::Duplicate {
+                &play
+            } else {
+                &work
+            };
+            assert_eq!(got.as_ref(), Some(want), "{source:?}, Work marked");
+            // A Default tab duplicates to Default, whatever is marked.
+            let from_default = profile_for_new_tab(source, &profiles, None);
+            assert_eq!(
+                from_default,
+                (source != NewTabSource::Duplicate).then(|| work.clone()),
+                "{source:?} from a Default tab"
+            );
+        }
+        // A mark that is no longer listed is Default, not the stale id.
+        profiles.new_tab = Some(ProfileId::parse("zzzzz").expect("id"));
+        for source in NewTabSource::ALL {
+            assert_eq!(
+                profile_for_new_tab(source, &profiles, None),
+                None,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_os_title_names_the_profile_after_the_label() {
+        assert_eq!(os_title_of(Some("zsh"), None), "zsh");
+        assert_eq!(os_title_of(None, None), DEFAULT_TITLE);
+        assert_eq!(os_title_of(Some("zsh"), Some("Work")), "zsh \u{b7} Work");
+        assert_eq!(
+            os_title_of(None, Some("Work")),
+            format!("{DEFAULT_TITLE} \u{b7} Work")
+        );
+    }
+
+    #[test]
+    fn the_tables_bind_the_profile_keys_only_while_a_profile_exists() {
+        for macos in [true, false] {
+            let (none, none_no_copy) = shortcut_tables(macos, 0);
+            let (two, two_no_copy) = shortcut_tables(macos, 2);
+            for table in [&none, &none_no_copy] {
+                assert!(!table.binds(AppCommand::ProfileMenu));
+                assert!(!table.binds(AppCommand::NewTabInProfile(1)));
+            }
+            for table in [&two, &two_no_copy] {
+                assert!(table.binds(AppCommand::ProfileMenu));
+                assert!(table.binds(AppCommand::NewTabInProfile(3)));
+                assert!(!table.binds(AppCommand::NewTabInProfile(4)));
+            }
+            assert!(two.binds(AppCommand::Copy) && !two_no_copy.binds(AppCommand::Copy));
+        }
+    }
 
     #[test]
     fn a_restore_of_three_tabs_of_one_profile_reconciles_it_once() {

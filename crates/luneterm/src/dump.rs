@@ -2033,6 +2033,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         };
         let content = Content {
             title: label,
+            profile: None,
             tabs: &strip,
             active_tab: Some(active as u64 + 1),
             pane_list: scene.list.map(|_| PaneList {

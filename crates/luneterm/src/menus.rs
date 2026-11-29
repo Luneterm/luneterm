@@ -42,6 +42,8 @@ pub enum MenuAction {
     /// Close every tab of the menu's group, after asking.
     CloseGroup,
     NewTabInGroup,
+    /// A new tab in the profile at this position (1 is Default, the list follows; D14, D15).
+    NewTabIn(usize),
     CollapseGroup,
     ExpandGroup,
     /// Drop the group and keep its tabs.
@@ -69,6 +71,7 @@ impl MenuAction {
             MenuAction::ShowSidePane | MenuAction::HideSidePane => Some(AppCommand::TogglePane),
             MenuAction::Copy => Some(AppCommand::Copy),
             MenuAction::Paste => Some(AppCommand::Paste),
+            MenuAction::NewTabIn(n) => Some(AppCommand::NewTabInProfile(n)),
             _ => None,
         }
     }
@@ -80,7 +83,7 @@ impl MenuAction {
             MenuAction::NewTabGroup => "menu.newTabGroup",
             MenuAction::AddToGroupMenu => "menu.addToGroupMenu",
             MenuAction::AddToNewGroup => "menu.newGroup",
-            MenuAction::AddToGroup(_) => return None,
+            MenuAction::AddToGroup(_) | MenuAction::NewTabIn(_) => return None,
             MenuAction::RemoveFromGroup => "menu.removeFromGroup",
             MenuAction::EditGroup => "menu.editGroup",
             MenuAction::CloseGroup => "menu.closeGroup",
@@ -114,7 +117,7 @@ impl MenuAction {
             MenuAction::NewTabGroup | MenuAction::AddToGroupMenu | MenuAction::AddToNewGroup => {
                 Some(ICON_GROUP)
             }
-            MenuAction::AddToGroup(_) => None,
+            MenuAction::AddToGroup(_) | MenuAction::NewTabIn(_) => None,
             MenuAction::RemoveFromGroup | MenuAction::Ungroup => Some(ICON_UNGROUP),
             MenuAction::EditGroup => Some(ICON_SYMBOL_COLOR),
             MenuAction::CloseGroup => Some(ICON_TRASH),
@@ -240,6 +243,34 @@ pub fn hint(action: MenuAction, macos: bool) -> &'static str {
         (Copy, false) => "Ctrl+Shift+C",
         (Paste, false) => "Ctrl+Shift+V",
         _ => "",
+    }
+}
+
+/// The hint of a new tab in the profile at position `n`: Ctrl+Cmd+n on macOS, Ctrl+Shift+n
+/// elsewhere (D14). Written by hand as [`hint`] is: `Chord::hint` would print the matched
+/// character, which with Shift held is not the digit.
+pub fn position_hint(n: usize, macos: bool) -> String {
+    if macos {
+        format!("\u{2303}\u{2318}{n}")
+    } else {
+        format!("Ctrl+Shift+{n}")
+    }
+}
+
+/// The hint of the new-tab picker: Option+Cmd+T on macOS, Ctrl+Shift+Space elsewhere (D14).
+pub fn profile_menu_hint(macos: bool) -> &'static str {
+    if macos {
+        "\u{2325}\u{2318}T"
+    } else {
+        "Ctrl+Shift+Space"
+    }
+}
+
+/// The shortcut text a row of `action` shows: [`hint`], or the position key's for a profile row.
+fn shortcut_text(action: MenuAction, macos: bool) -> String {
+    match action {
+        MenuAction::NewTabIn(n) => position_hint(n, macos),
+        _ => hint(action, macos).to_owned(),
     }
 }
 
@@ -437,7 +468,7 @@ impl MenuModel {
                             .map_or_else(String::new, |k| strings.tr(k).to_owned()),
                     },
                     shortcut: if hinted {
-                        hint(a, macos).to_owned()
+                        shortcut_text(a, macos)
                     } else {
                         String::new()
                     },
@@ -725,6 +756,68 @@ mod tests {
         assert_eq!(m.entries[0].shortcut, "\u{2318}T");
         assert_eq!(m.entries[4].text, "Close Others");
         assert_eq!(m.entries[4].shortcut, "", "Close Others has no shortcut");
+    }
+
+    /// The profile hints are shown only for what a table built for the profile count binds.
+    #[test]
+    fn the_profile_hints_are_the_chords_and_each_is_bound_for_its_count() {
+        use crate::input::AppCommand;
+        use lune_ui::input::Modifiers;
+        assert_eq!(position_hint(1, true), "\u{2303}\u{2318}1");
+        assert_eq!(position_hint(9, true), "\u{2303}\u{2318}9");
+        assert_eq!(position_hint(3, false), "Ctrl+Shift+3");
+        assert_eq!(profile_menu_hint(true), "\u{2325}\u{2318}T");
+        assert_eq!(profile_menu_hint(false), "Ctrl+Shift+Space");
+        for macos in [true, false] {
+            // The modifiers the hint names: Ctrl+Cmd on macOS, Ctrl+Shift elsewhere.
+            let held = Modifiers {
+                shift: !macos,
+                control: true,
+                alt: false,
+                logo: macos,
+            };
+            for count in [0usize, 1, 9] {
+                let table = AppShortcuts::standard(macos).with_profiles(count);
+                let positions = if count == 0 { 0 } else { (count + 1).min(9) };
+                for n in 1..=9usize {
+                    let row = MenuAction::NewTabIn(n);
+                    assert_eq!(
+                        hint_is_bound(row, &table),
+                        n <= positions,
+                        "position {n}, {count} profiles, macos={macos}"
+                    );
+                    // The hint advertises the key `position` really answers to.
+                    assert_eq!(
+                        table.position(n as u8, held),
+                        (n <= positions).then_some(AppCommand::NewTabInProfile(n)),
+                        "position {n}, {count} profiles, macos={macos}"
+                    );
+                }
+                assert_eq!(
+                    table.binds(AppCommand::ProfileMenu),
+                    count > 0,
+                    "the picker, {count} profiles, macos={macos}"
+                );
+            }
+        }
+    }
+
+    /// A row for a position shows that position's key.
+    #[test]
+    fn a_profile_row_shows_its_position_key() {
+        assert_eq!(
+            shortcut_text(MenuAction::NewTabIn(2), true),
+            "\u{2303}\u{2318}2"
+        );
+        assert_eq!(
+            shortcut_text(MenuAction::NewTabIn(2), false),
+            "Ctrl+Shift+2"
+        );
+        assert_eq!(shortcut_text(MenuAction::NewTab, false), "Ctrl+Shift+T");
+        assert_eq!(
+            MenuAction::NewTabIn(2).shortcut(),
+            Some(AppCommand::NewTabInProfile(2))
+        );
     }
 
     /// Open groups `api` (1) and `orch: shop` (2), the menu's tab or group being `own`.

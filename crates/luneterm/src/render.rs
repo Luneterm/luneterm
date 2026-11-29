@@ -102,6 +102,8 @@ pub fn header_tint(look: LookTheme) -> [u8; 4] {
 pub struct Content<'a> {
     /// The active tab's own label for the title band; `None` shows the app's name alone.
     pub title: Option<&'a str>,
+    /// The profile the active tab runs in, for the band's title; `None` for a Default tab.
+    pub profile: Option<crate::shell::BandProfile<'a>>,
     pub tabs: &'a [StripTab<'a>],
     pub active_tab: Option<u64>,
     /// The side pane's tab list; drawn only in the pane view.
@@ -803,6 +805,7 @@ impl Renderer {
             show_pane_button: pane::offers_show_button(shown_view, input.size.0, self.pane_width),
             pane_button_name: self.strings.tr(pane_button),
             title: content.title,
+            profile: content.profile,
             maximized: content.maximized,
             focused: input.focused,
             scroll: content.scroll,
@@ -1755,6 +1758,7 @@ mod text_tests {
             assert_eq!(r.frame_params((SIZE.0, SIZE.1), 1.0).text, text);
             let content = Content {
                 title: None,
+                profile: None,
                 tabs: &[],
                 active_tab: None,
                 pane_list: None,
@@ -1953,6 +1957,7 @@ mod switch_harness {
             .collect();
         let content = Content {
             title: None,
+            profile: None,
             tabs: &strip,
             active_tab: Some(active as TabId),
             pane_list: None,

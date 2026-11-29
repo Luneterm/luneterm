@@ -356,6 +356,15 @@ impl Profiles {
         }
     }
 
+    /// The profile a plain new tab opens in (D15, 8.1): the one marked "Use for new tabs" while it
+    /// is still listed, else `None` (Default).
+    pub fn new_tab_profile(&self) -> Option<ProfileId> {
+        self.new_tab
+            .as_ref()
+            .filter(|id| self.get(id).is_some())
+            .cloned()
+    }
+
     /// Where a profile is in the pickers and for the position keys: Default is 1, the list
     /// follows.
     pub fn position(&self, id: &ProfileId) -> Option<usize> {

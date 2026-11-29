@@ -258,6 +258,7 @@ fn draw(
     }
     let content = Content {
         title: None,
+        profile: None,
         tabs: &strip,
         active_tab: Some(active as TabId),
         pane_list: None,
