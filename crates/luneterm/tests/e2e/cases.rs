@@ -1920,7 +1920,7 @@ fn program_through(shell: &Path, name: &str) -> Result<(), String> {
         cwd: work.clone(),
         argv: program_argv("lt-e2e-prog"),
     };
-    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env)
+    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env, None)
         .map_err(|e| format!("{name}: refused: {e:?}"))?;
     ensure(options.program.as_deref() == Some(shell), || {
         format!("{name}: not started through the shell")
@@ -1932,7 +1932,7 @@ fn program_through(shell: &Path, name: &str) -> Result<(), String> {
         cwd: work.join("gone"),
         ..spec
     };
-    let mut options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &gone, &env)
+    let mut options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &gone, &env, None)
         .map_err(|e| format!("{name}: refused: {e:?}"))?;
     // The backend would refuse the missing directory itself; the shell starts in the home.
     options.cwd = Some(home.clone());
@@ -2002,7 +2002,7 @@ fn windows_program_tabs() -> CaseResult {
         cwd: work.clone(),
         argv: program_argv(&exe().display().to_string()),
     };
-    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env)
+    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env, None)
         .map_err(|e| format!("refused: {e:?}"))?;
     let mark = lookup(ARGV_VARS[0]).unwrap_or_else(|| "<unset>".to_owned());
     check_report("windows", &argv_report(&options)?, &work, &mark)?;
@@ -2023,6 +2023,7 @@ fn windows_program_tabs() -> CaseResult {
             pty_size(),
             &spec,
             &tab,
+            None,
         );
         ensure(
             matches!(

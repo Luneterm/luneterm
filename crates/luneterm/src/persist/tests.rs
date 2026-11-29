@@ -344,6 +344,7 @@ fn info(started: bool, dir: &str) -> TabInfo {
         title: None,
         program: false,
         group: None,
+        profile: None,
     }
 }
 
@@ -370,6 +371,7 @@ fn restore(
                 title: t.manual_title.clone(),
                 program: false,
                 group: None,
+                profile: t.profile.clone(),
             }
         })
         .collect()
@@ -419,6 +421,23 @@ fn tabs_that_fail_to_start_never_shrink_the_saved_workspace() {
         ["/a", "/c"]
     );
     assert_eq!(ws.active, 1);
+}
+
+#[test]
+fn a_snapshot_saves_a_tabs_profile_only_when_it_has_one() {
+    let guard = SaveGuard::new();
+    let mut in_profile = info(true, "/b");
+    in_profile.profile = Some("p7k2m".to_owned());
+    let tabs = [info(true, "/a"), in_profile];
+    let ws = snapshot(&tabs, 0, &guard, &[]).expect("snapshot");
+    assert_eq!(ws.tabs[0].profile, None);
+    assert_eq!(ws.tabs[1].profile.as_deref(), Some("p7k2m"));
+    let text = render_workspace(&ws).expect("text");
+    assert_eq!(
+        text.matches("\"profile\"").count(),
+        1,
+        "Default tabs write no key"
+    );
 }
 
 #[test]
@@ -479,6 +498,7 @@ fn restored(saved: &Workspace) -> (TabSet<TabInfo>, Vec<Option<TabId>>) {
                 title: t.manual_title.clone(),
                 program: false,
                 group: None,
+                profile: t.profile.clone(),
             }))
         })
         .collect();

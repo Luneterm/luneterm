@@ -378,6 +378,8 @@ pub struct TabInfo {
     pub program: bool,
     /// The group it is in, as it is now.
     pub group: Option<Group>,
+    /// The profile it runs in; `None` for a Default tab.
+    pub profile: Option<String>,
 }
 
 /// The workspace to save for `tabs` (in order) with the tab at `active` active, or `None` when the
@@ -412,8 +414,7 @@ pub fn snapshot(
                 current_directory: t.live_dir.clone(),
                 manual_title: t.title.clone(),
                 group: t.group.as_ref().map(|g| g.name.clone()),
-                // The app does not know a tab's profile yet (it has none); a profile tab saves it.
-                profile: None,
+                profile: t.profile.clone(),
             })
             .collect(),
         active,

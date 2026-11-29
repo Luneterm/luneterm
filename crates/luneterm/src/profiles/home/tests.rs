@@ -777,3 +777,50 @@ fn the_block_of_a_shared_file_is_what_the_editor_makes() {
         Edit::Write(fs::read(home.join(".bashrc")).expect("read"))
     );
 }
+
+/// 6.4a: what `prepare` + `reconcile` cost on the UI thread for a profile that is already in
+/// line (the common spawn): every target present, every block current. Run in release:
+/// `cargo test -p luneterm --release --lib --locked profile_prepare_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement; run in release with --nocapture"]
+fn profile_prepare_cost() {
+    use std::time::Instant;
+    let s = Scratch::new("cost");
+    let real = real_of(&s);
+    let cfg = s.dir("cfg");
+    let id = id("p7k2m");
+    // Every target present, with some of the user's own text below the block.
+    let first = prepare(&cfg, &id).expect("prepare");
+    for (target, _) in reconcile(&first, all_on(), Some(&real), Os::HOST) {
+        let path = target.rel.iter().fold(first.clone(), |p, c| p.join(c));
+        if !path.exists() {
+            s.file(
+                path.strip_prefix(&s.0)
+                    .expect("under")
+                    .to_str()
+                    .expect("utf-8"),
+                b"",
+            );
+        }
+    }
+    reconcile(&first, all_on(), Some(&real), Os::HOST);
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let t = Instant::now();
+        let home = prepare(&cfg, &id).expect("prepare");
+        let outcomes = reconcile(&home, all_on(), Some(&real), Os::HOST);
+        times.push(t.elapsed());
+        assert!(
+            outcomes.iter().all(|(_, o)| *o == Outcome::Unchanged),
+            "the blocks are current: nothing is written"
+        );
+    }
+    times.sort();
+    println!(
+        "profile_prepare_cost: median {:?}, max {:?} over {} runs ({} targets)",
+        times[times.len() / 2],
+        times[times.len() - 1],
+        times.len(),
+        reconcile(&first, all_on(), Some(&real), Os::HOST).len()
+    );
+}

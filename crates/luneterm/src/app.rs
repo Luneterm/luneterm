@@ -17,6 +17,7 @@
 //! (D1, D2).
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -79,7 +80,8 @@ use crate::persist::{
     Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restore_dirs, restore_layout,
     snapshot,
 };
-use crate::profiles::Profiles;
+use crate::profiles::home::RealPaths;
+use crate::profiles::{ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
     Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
@@ -95,7 +97,9 @@ use crate::shell::{
     self, HOST, InboxButton, InboxList, Modal, ModalOut, ScrollView, StripTab, TAB_CLOSABLE,
     ThumbDrag,
 };
-use crate::spawn::{self, ProgramFailure, ProgramSpec, Refused, SpawnFailure};
+use crate::spawn::{
+    self, Outcomes, ProfileStart, ProgramFailure, ProgramSpec, Refused, SpawnFailure,
+};
 use crate::tabs::{
     ClosePlan, CwdCheck, CwdState, Message, Origin, PasteState, Tab, TabId, TabSet,
     confirm_message, plan_close,
@@ -663,6 +667,7 @@ fn tab_infos(tabs: &TabSet<Tab>) -> Vec<TabInfo> {
             title: t.manual_name().map(str::to_owned),
             program: t.program,
             group: tabs.group_of(id).and_then(|g| tabs.group(g)).cloned(),
+            profile: t.profile().map(|p| p.as_str().to_owned()),
         })
         .collect()
 }
@@ -823,6 +828,31 @@ enum GroupTarget {
     Tab(TabId),
     /// This open group: its name on Save, its colour as soon as it is picked.
     Edit(GroupId),
+}
+
+/// The profiles a restore batch has reconciled already (6.4a): restoring many tabs of one profile
+/// brings its dotfiles in line once. Outside a batch every call is needed.
+#[derive(Debug, Default)]
+struct ReconcileBatch {
+    seen: Option<HashSet<ProfileId>>,
+}
+
+impl ReconcileBatch {
+    fn begin(&mut self) {
+        self.seen = Some(HashSet::new());
+    }
+
+    fn end(&mut self) {
+        self.seen = None;
+    }
+
+    /// Whether `id` is to be reconciled now: the first time in a batch, always outside one.
+    fn needed(&mut self, id: &ProfileId) -> bool {
+        match &mut self.seen {
+            Some(seen) => seen.insert(id.clone()),
+            None => true,
+        }
+    }
 }
 
 /// Where a tab the user asked for goes (D22).
@@ -1145,7 +1175,7 @@ struct App {
     /// Sessions of tabs closed as the app leaves: closed with a wait in `shutdown`.
     leaving: Vec<Session>,
     /// A new tab waiting for the check of the directory it should start in, and where it goes.
-    pending_new: Option<(CwdCheck, NewTabPlace)>,
+    pending_new: Option<(CwdCheck, NewTabPlace, Option<ProfileId>)>,
     modal: Option<ModalState>,
     /// The settings page, covering the card while it is open.
     page: Option<PageState>,
@@ -1164,9 +1194,15 @@ struct App {
     instance: String,
     /// The tabs of the last run, restored when the window exists.
     startup_workspace: Option<Workspace>,
-    /// The profiles `profiles.json` holds. Loaded and kept; the profile tabs read it (later steps).
-    #[allow(dead_code)]
+    /// The profiles `profiles.json` holds.
     profiles: Profiles,
+    /// The real home and config directory (D23), found once at start; `None` when they could not
+    /// be (a profile tab still starts, and never in the real home).
+    real: Option<RealPaths>,
+    /// What the last `reconcile` did to each target of a profile's dotfiles (the Profiles page).
+    profile_outcomes: HashMap<ProfileId, Outcomes>,
+    /// The profiles reconciled during the restore batch that is running (6.4a).
+    batch: ReconcileBatch,
     /// What the files had wrong, shown once the first frame can show it.
     startup_notices: Vec<String>,
     guard: SaveGuard,
@@ -1297,7 +1333,13 @@ impl App {
         config_dir: Option<PathBuf>,
     ) -> App {
         let efficiency = Controller::new(HostOs::default(), settings.efficiency_mode);
+        let real = config_dir
+            .as_deref()
+            .and_then(|dir| RealPaths::from_env(dir).ok());
         App {
+            real,
+            profile_outcomes: HashMap::new(),
+            batch: ReconcileBatch::default(),
             config_dir,
             bin: spawn::own_binary(),
             instance: ctl::token::new().unwrap_or_default(),
@@ -1955,7 +1997,7 @@ impl App {
                 }
             }
             // A duplicate starts where the source tab is now (a new tab already does).
-            MenuAction::Duplicate => self.new_tab_request(),
+            MenuAction::Duplicate => self.duplicate_request(),
             MenuAction::CopyCwd => self.copy_cwd(),
             MenuAction::Settings => self.open_page(Section::General),
             MenuAction::About => self.open_page(Section::About),
@@ -2048,7 +2090,7 @@ impl App {
                 if self.tabs.group(g).is_some() {
                     // The new tab is what the user wants to see (D31).
                     self.close_page();
-                    self.new_tab_request_at(NewTabPlace::InGroup(g));
+                    self.new_tab_request_at(NewTabPlace::InGroup(g), None);
                 }
             }
             GroupOp::SetCollapsed(g, collapsed) => {
@@ -2072,7 +2114,7 @@ impl App {
     fn apply_group_editor(&mut self, target: GroupTarget, name: String, color: GroupColor) {
         match target {
             GroupTarget::NewTab => {
-                self.new_tab_request_at(NewTabPlace::NewGroup { name, color });
+                self.new_tab_request_at(NewTabPlace::NewGroup { name, color }, None);
             }
             GroupTarget::Tab(id) => {
                 if self.tabs.get(id).is_some() {
@@ -2106,14 +2148,21 @@ impl App {
 
     // ------------------------------------------------------------------------------- the tabs
 
-    /// A new tab was asked for, from the active tab ([`NewTabPlace::From`]).
+    /// A new tab was asked for, from the active tab ([`NewTabPlace::From`]), in Default.
     fn new_tab_request(&mut self) {
-        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()));
+        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), None);
+    }
+
+    /// Duplicate: a new tab in the active tab's directory and profile (D15: a tab never changes
+    /// profile, and a duplicate of one is in the same).
+    fn duplicate_request(&mut self) {
+        let profile = self.tabs.active_item().and_then(|t| t.profile().cloned());
+        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
     }
 
     /// A new tab was asked for, to go to `place`: in the active tab's directory when the shell
     /// reported one that checks out (off the UI thread, [`CwdCheck`]), else in the default one.
-    fn new_tab_request_at(&mut self, place: NewTabPlace) {
+    fn new_tab_request_at(&mut self, place: NewTabPlace, profile: Option<ProfileId>) {
         if self.pending_new.is_some() || self.win.is_none() {
             return;
         }
@@ -2133,14 +2182,14 @@ impl App {
         });
         match check {
             Some(check) => {
-                self.pending_new = Some((check, place));
+                self.pending_new = Some((check, place, profile));
                 // The check's timeout reaches the event loop only through a frame's
                 // `pending_flow`: every new-tab path (the strip, the menu and the shortcut) asks
                 // for one, or a worker hung in `stat` would wake nothing.
                 self.request_redraw();
             }
             None => {
-                self.open_tab(None, None, &place);
+                self.open_tab(None, None, &place, profile);
                 self.workspace_changed(true);
             }
         }
@@ -2150,15 +2199,17 @@ impl App {
     /// end, a new one where `place` says (D22). On failure the tab's grid tells why (D12) and it
     /// can be closed.
     /// `restored` is the saved tab this one comes back as: its launch directory and its name.
-    /// The tab's id, or `None` when none was made (no window yet).
+    /// The tab's id, or `None` when none was made (no window yet). `profile` is the profile it
+    /// runs in (`None`: Default); a restored tab's is its own.
     fn open_tab(
         &mut self,
         dir: Option<PathBuf>,
         restored: Option<&TabState>,
         place: &NewTabPlace,
+        profile: Option<ProfileId>,
     ) -> Option<TabId> {
         // A shell is never refused (only a program is).
-        let Some(Ok(tab)) = self.new_tab(dir, restored, None) else {
+        let Some(Ok(tab)) = self.new_tab(dir, restored, None, profile) else {
             return None;
         };
         let failed = tab.failure.is_some();
@@ -2177,7 +2228,8 @@ impl App {
     }
 
     /// A tab with its child started at the window's grid size, not yet in the list: the user's
-    /// shell, or `program` (a control tab's). `None` without a window; a refused program starts
+    /// shell, or `program` (a control tab's). `profile` is where a shell runs (`None`: Default; a
+    /// program tab never has one, D16). `None` without a window; a refused program starts
     /// nothing. A child that fails to start leaves the tab with its failure (D12). The child is
     /// told the id [`TabSet::next_id`] gives, so the caller adds the tab before any other.
     fn new_tab(
@@ -2185,6 +2237,7 @@ impl App {
         dir: Option<PathBuf>,
         restored: Option<&TabState>,
         program: Option<&ProgramSpec>,
+        profile: Option<ProfileId>,
     ) -> Option<Result<Tab, Refused>> {
         let (Some(win), Some(stack)) = (&self.win, &mut self.stack) else {
             return None;
@@ -2195,7 +2248,8 @@ impl App {
         let geometry = stack.renderer.place(logical, scale).geometry();
         let adapter = stack.renderer.gpu.adapter.get_info();
 
-        let mut tab = Tab::empty(palettes::theme_of(&self.settings.palette));
+        let profile = profile.filter(|_| program.is_none());
+        let mut tab = Tab::empty_in(palettes::theme_of(&self.settings.palette), profile.clone());
         tab.focused = self.focused;
         tab.launch_dir = match restored {
             Some(saved) => saved.working_directory.clone(),
@@ -2215,26 +2269,67 @@ impl App {
         }
         // The shell (and conhost on Windows) is created unthrottled: the idle class is inherited.
         let tab_env = spawn::tab_env(&self.bin, &self.instance, self.tabs.next_id());
+        // `prepare` and `reconcile` run here on the UI thread, beside the spawn (6.4a): a restore
+        // batch brings one profile in line once.
+        let reconcile = profile.as_ref().is_some_and(|id| self.batch.needed(id));
+        let listed = profile.as_ref().map(|id| self.profiles.get(id));
+        let real = self.real.as_ref();
         let settings = &self.settings;
         let config_dir = self.config_dir.as_deref();
-        let launched = self.efficiency.lifted(Instant::now(), || match program {
-            None => spawn::launch_with(
-                &PortablePtyBackend,
-                settings,
-                geometry.pty_size(),
-                dir.as_deref(),
-                config_dir,
-                &tab_env,
-            )
-            .map_err(ProgramFailure::Spawn),
-            Some(spec) => spawn::launch_program(
-                &PortablePtyBackend,
-                settings,
-                geometry.pty_size(),
-                spec,
-                &tab_env,
+        let (launched, outcomes) = self.efficiency.lifted(Instant::now(), || match program {
+            None => match (listed, config_dir) {
+                (None, _) => (
+                    spawn::launch_with(
+                        &PortablePtyBackend,
+                        settings,
+                        geometry.pty_size(),
+                        dir.as_deref(),
+                        config_dir,
+                        &tab_env,
+                        None,
+                    )
+                    .map_err(ProgramFailure::Spawn),
+                    None,
+                ),
+                (Some(Some(profile)), Some(config)) => {
+                    let start = ProfileStart {
+                        profile,
+                        real,
+                        reconcile,
+                    };
+                    let (launched, outcomes) = spawn::launch_in_profile(
+                        &PortablePtyBackend,
+                        settings,
+                        geometry.pty_size(),
+                        dir.as_deref(),
+                        config,
+                        &tab_env,
+                        &start,
+                    );
+                    (launched.map_err(ProgramFailure::Spawn), outcomes)
+                }
+                // Fail closed (D20): a profile that is not listed (deleted since), or no config
+                // directory to keep a home in, is no spawn.
+                (Some(_), _) => (
+                    Err(ProgramFailure::Spawn(spawn::profile_unavailable())),
+                    None,
+                ),
+            },
+            Some(spec) => (
+                spawn::launch_program(
+                    &PortablePtyBackend,
+                    settings,
+                    geometry.pty_size(),
+                    spec,
+                    &tab_env,
+                    None,
+                ),
+                None,
             ),
         });
+        if let (Some(id), Some(outcomes)) = (&profile, outcomes) {
+            self.profile_outcomes.insert(id.clone(), outcomes);
+        }
         match launched {
             Err(ProgramFailure::Refused(refused)) => return Some(Err(refused)),
             Err(ProgramFailure::Spawn(failure)) => {
@@ -2307,9 +2402,10 @@ impl App {
     /// restore, one tab.
     fn start_tabs(&mut self) {
         let Some(workspace) = self.startup_workspace.take() else {
-            self.open_tab(None, None, &NewTabPlace::From(None));
+            self.open_tab(None, None, &NewTabPlace::From(None), None);
             return;
         };
+        // A tab of a profile that is not listed is already gone from it (`Persist::load`, D7).
         let saved = workspace.tabs.clone();
         let (tx, rx) = mpsc::channel();
         let checked = saved.clone();
@@ -2324,11 +2420,16 @@ impl App {
             .unwrap_or_else(|| vec![None; saved.len()]);
         // Restoring a workspace is a batch of programmatic switches: none of them fades.
         self.restoring = true;
+        self.batch.begin();
         let ids: Vec<Option<TabId>> = saved
             .iter()
             .zip(dirs)
-            .map(|(state, dir)| self.open_tab(dir, Some(state), &NewTabPlace::From(None)))
+            .map(|(state, dir)| {
+                let profile = state.profile.as_deref().and_then(ProfileId::parse);
+                self.open_tab(dir, Some(state), &NewTabPlace::From(None), profile)
+            })
             .collect();
+        self.batch.end();
         let before = self.tabs.active();
         restore_layout(&mut self.tabs, &ids, &workspace);
         self.active_changed(before);
@@ -2594,7 +2695,7 @@ impl App {
             argv: spec.argv.clone(),
         });
         let refused = |code: Code, reason: &str| Err(Reply::new(code, reason));
-        match self.new_tab(Some(spec.cwd.clone()), None, program.as_ref()) {
+        match self.new_tab(Some(spec.cwd.clone()), None, program.as_ref(), None) {
             None => refused(Code::Failed, "Luneterm is starting"),
             Some(Err(Refused::BatchFile)) => refused(
                 Code::Usage,
@@ -2676,7 +2777,7 @@ impl App {
             PaneEvent::NewTabIn(g) => self.run_group_op(GroupOp::NewTab(g)),
             PaneEvent::NewTab => {
                 self.close_page();
-                self.new_tab_request_at(NewTabPlace::From(None));
+                self.new_tab_request_at(NewTabPlace::From(None), None);
             }
             PaneEvent::GroupMenu { id, at } => {
                 if let Some(menu) = group_menu(&self.tabs, id, at) {
@@ -2930,11 +3031,11 @@ impl App {
         let done = self
             .pending_new
             .as_ref()
-            .map(|(c, _)| c.poll(Instant::now()));
+            .map(|(c, _, _)| c.poll(Instant::now()));
         if let Some(CwdState::Done(dir)) = done
-            && let Some((_, place)) = self.pending_new.take()
+            && let Some((_, place, profile)) = self.pending_new.take()
         {
-            self.open_tab(dir, None, &place);
+            self.open_tab(dir, None, &place, profile);
             self.workspace_changed(true);
             worth_a_frame = true;
         }
@@ -3177,7 +3278,7 @@ impl App {
         let check = self
             .pending_new
             .as_ref()
-            .map_or(ControlFlow::Wait, |(c, _)| {
+            .map_or(ControlFlow::Wait, |(c, _, _)| {
                 ControlFlow::WaitUntil(c.deadline())
             });
         // The workspace write waits for its debounce.
@@ -5035,6 +5136,22 @@ mod tests {
     use super::*;
     use crate::groups::{Group, GroupColor};
     use lune_vt::TerminalMouseEventType;
+
+    #[test]
+    fn a_restore_of_three_tabs_of_one_profile_reconciles_it_once() {
+        let a = ProfileId::parse("p7k2m").expect("id");
+        let b = ProfileId::parse("q8r3n").expect("id");
+        let mut batch = ReconcileBatch::default();
+        // Outside a batch (an interactive tab, a toggle) it is needed every time.
+        assert!(batch.needed(&a) && batch.needed(&a));
+        batch.begin();
+        let restored = [&a, &a, &b, &a];
+        let reconciled = restored.iter().filter(|id| batch.needed(id)).count();
+        assert_eq!(reconciled, 2, "once per profile, not once per tab");
+        batch.end();
+        // The batch is over: the next tab reconciles again.
+        assert!(batch.needed(&a));
+    }
 
     /// One frame of the app's loop as the trace sees it: begun, its input taken, drawn with
     /// `slot0` active, presented, done.
