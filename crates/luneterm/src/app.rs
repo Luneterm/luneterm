@@ -1208,14 +1208,15 @@ fn group_menu<T>(tabs: &TabSet<T>, g: GroupId, at: (f32, f32)) -> Option<OpenMen
 }
 
 /// The New Tab picker at `place`: `pane` is the side pane's variant (opened from the footer or
-/// from a card's `+`), `group` the card whose `+` asked, in whose group a pick opens the tab.
-/// `None` when that group is gone.
+/// from a card's `+`), `group` the card whose `+` asked, in whose group a pick opens the tab;
+/// `at_end`: see [`OpenMenu::at_end`]. `None` when that group is gone.
 fn picker_menu<T>(
     tabs: &TabSet<T>,
     profiles: &Profiles,
     pane: bool,
     place: MenuPlace,
     group: Option<GroupId>,
+    at_end: bool,
 ) -> Option<OpenMenu> {
     if let Some(g) = group {
         tabs.group(g)?;
@@ -1230,8 +1231,53 @@ fn picker_menu<T>(
         },
         profiles: MenuProfiles::of(profiles),
         sub: None,
-        at_end: false,
+        at_end,
     })
+}
+
+/// What a pick in an open menu runs. Every menu's picks go through here, so a row that opens a
+/// tab leaves the settings page wherever its menu was opened (review F13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuPick {
+    /// A group entry ([`menus::group_op`]): a group's menu, a card's picker.
+    Group(GroupOp),
+    /// A row of a tab's menu, about that tab.
+    Tab(MenuAction, TabId),
+    /// A row of the app menu or of a picker with no group: `App::run_menu_action`, which leaves
+    /// the settings page first when [`menu_action_leaves_page`] says so. `at_end` is the menu's
+    /// [`OpenMenu::at_end`].
+    App { action: MenuAction, at_end: bool },
+}
+
+/// The routing of a pick of `action` in `open`.
+fn menu_pick(open: &OpenMenu, action: MenuAction) -> MenuPick {
+    match (
+        open.groups.own.and_then(|g| menus::group_op(action, g)),
+        open.tab,
+    ) {
+        (Some(op), _) => MenuPick::Group(op),
+        (None, Some(tab)) => MenuPick::Tab(action, tab),
+        (None, None) => MenuPick::App {
+            action,
+            at_end: open.at_end,
+        },
+    }
+}
+
+/// Whether a pick of `action` from the app menu or a picker leaves the settings page first, as a
+/// press on a tab row does (D31): every row but the ones that open a page or the New Profile
+/// dialog, or only show or hide the pane. Only the pane view opens a menu over the page, so this
+/// is a row picked from the pane's footer while the page covers the card.
+fn menu_action_leaves_page(action: MenuAction) -> bool {
+    !matches!(
+        action,
+        MenuAction::Settings
+            | MenuAction::About
+            | MenuAction::ShowSidePane
+            | MenuAction::HideSidePane
+            | MenuAction::NewProfile
+            | MenuAction::ManageProfiles
+    )
 }
 
 /// Where a pick of a profile in a picker opens its tab: at the end in no group for the pane
@@ -2285,25 +2331,17 @@ impl App {
         self.request_redraw();
     }
 
-    /// A menu row was picked.
-    fn run_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
-        // A row picked from the pane's footer while the settings page covers the card (only the
-        // pane view opens a menu over it) leaves the page first, as a press on a tab row does
-        // (D31).
-        if !matches!(
-            action,
-            MenuAction::Settings
-                | MenuAction::About
-                | MenuAction::ShowSidePane
-                | MenuAction::HideSidePane
-                | MenuAction::NewProfile
-                | MenuAction::ManageProfiles
-        ) {
+    /// A menu row was picked; `at_end`: the menu's [`OpenMenu::at_end`] (only a picker's
+    /// `NewTabIn` reads it).
+    fn run_menu_action(&mut self, action: MenuAction, at_end: bool, event_loop: &ActiveEventLoop) {
+        // The one place the rule of [`menu_action_leaves_page`] is applied (it also saves a
+        // profile name still being typed).
+        if menu_action_leaves_page(action) {
             self.close_page();
         }
         match action {
             MenuAction::NewTab => self.new_tab_request(NewTabSource::Menu),
-            MenuAction::NewTabIn(n) => self.new_tab_in_position(n),
+            MenuAction::NewTabIn(n) => self.new_tab_in_position_at(n, at_end),
             MenuAction::NewProfile => self.open_profile_dialog(),
             MenuAction::Close => {
                 if let Some(id) = self.tabs.active() {
@@ -2792,8 +2830,7 @@ impl App {
 
     /// Opens the New Tab picker ([`picker_menu`]); `at_end`: see [`OpenMenu::at_end`].
     fn open_picker(&mut self, pane: bool, place: MenuPlace, group: Option<GroupId>, at_end: bool) {
-        if let Some(mut menu) = picker_menu(&self.tabs, &self.profiles, pane, place, group) {
-            menu.at_end = at_end;
+        if let Some(menu) = picker_menu(&self.tabs, &self.profiles, pane, place, group, at_end) {
             self.menu = Some(menu);
             self.request_redraw();
         }
@@ -3473,7 +3510,7 @@ impl App {
             Some(TabOp::ActivateThen(id, action)) => {
                 self.tabs.activate(id);
                 self.active_changed(before);
-                self.run_menu_action(action, event_loop);
+                self.run_menu_action(action, false, event_loop);
             }
             Some(TabOp::AddToNewGroup(id)) => self.open_group_editor(GroupTarget::Tab(id)),
             Some(TabOp::AddToGroup(id, g)) => {
@@ -4556,16 +4593,14 @@ impl App {
                 MenuStep::Close(action) => {
                     self.menu = None;
                     if let Some(action) = action {
-                        let own = open.groups.own;
-                        match (own.and_then(|g| menus::group_op(action, g)), open.tab) {
-                            (Some(op), _) => self.run_group_op(op),
-                            (None, Some(tab)) => self.run_tab_menu_action(action, tab, event_loop),
-                            (None, None) => match action {
-                                MenuAction::NewTabIn(n) if open.at_end => {
-                                    self.new_tab_in_position_at(n, true);
-                                }
-                                _ => self.run_menu_action(action, event_loop),
-                            },
+                        match menu_pick(open, action) {
+                            MenuPick::Group(op) => self.run_group_op(op),
+                            MenuPick::Tab(action, tab) => {
+                                self.run_tab_menu_action(action, tab, event_loop);
+                            }
+                            MenuPick::App { action, at_end } => {
+                                self.run_menu_action(action, at_end, event_loop);
+                            }
                         }
                     }
                 }
@@ -7082,14 +7117,74 @@ mod tests {
                 assert_eq!(s.group_of(new), Some(group(&s, "a")));
             }
         }
-        // Only the footer's picker is marked so.
+        // Only a picker opened so is marked so.
         let (s, _) = tab_set(".a");
         let profiles = Profiles::default();
-        let menu = picker_menu(&s, &profiles, true, MenuPlace::At((0.0, 0.0)), None).expect("menu");
-        assert!(
-            !menu.at_end,
-            "a picker is after the active tab unless the footer opened it"
-        );
+        let place = MenuPlace::At((0.0, 0.0));
+        let menu = picker_menu(&s, &profiles, true, place, None, false).expect("menu");
+        assert!(!menu.at_end);
+        let footer = picker_menu(&s, &profiles, true, place, None, true).expect("menu");
+        assert!(footer.at_end);
+    }
+
+    /// F13: a pick in the pane footer's picker (the arrow and the right-click) runs as an app
+    /// menu row, through `run_menu_action`, which leaves the settings page and saves a name
+    /// still being typed before the tab opens; the place of the footer's button goes with it. A
+    /// card's picker runs the group's entry, whose own arm leaves the page.
+    #[test]
+    fn every_pick_of_a_tab_from_a_picker_runs_where_the_settings_page_is_left() {
+        let (s, _) = tab_set(".ab");
+        let a = group(&s, "a");
+        let (profiles, ..) = two_for_the_picker();
+        let place = MenuPlace::At((0.0, 0.0));
+        let footer = picker_menu(&s, &profiles, true, place, None, true).expect("footer");
+        let strip = picker_menu(&s, &profiles, false, place, None, false).expect("strip");
+        let card = picker_menu(&s, &profiles, true, place, Some(a), false).expect("card");
+        for n in 1..=3 {
+            let action = MenuAction::NewTabIn(n);
+            assert!(menu_action_leaves_page(action), "{action:?}");
+            assert_eq!(
+                menu_pick(&footer, action),
+                MenuPick::App {
+                    action,
+                    at_end: true
+                },
+                "the footer's picker"
+            );
+            assert_eq!(
+                menu_pick(&strip, action),
+                MenuPick::App {
+                    action,
+                    at_end: false
+                },
+                "the strip's picker"
+            );
+            assert_eq!(
+                menu_pick(&card, action),
+                MenuPick::Group(GroupOp::NewTabIn(a, n)),
+                "a card's picker"
+            );
+        }
+        // The plain New Tab row leaves the page too; the rows that open a page or the dialog,
+        // or only show or hide the pane, keep it.
+        assert!(menu_action_leaves_page(MenuAction::NewTab));
+        for keeps in [
+            MenuAction::NewProfile,
+            MenuAction::ManageProfiles,
+            MenuAction::Settings,
+            MenuAction::About,
+            MenuAction::ShowSidePane,
+            MenuAction::HideSidePane,
+        ] {
+            assert!(!menu_action_leaves_page(keeps), "{keeps:?}");
+            assert_eq!(
+                menu_pick(&footer, keeps),
+                MenuPick::App {
+                    action: keeps,
+                    at_end: true
+                }
+            );
+        }
     }
 
     /// The pane's header menu is the group's: its rows follow the collapsed state, its entries
@@ -7363,12 +7458,12 @@ mod tests {
         let a = group(&s, "a");
         let (profiles, ..) = two_for_the_picker();
         let place = MenuPlace::At((3.0, 4.0));
-        let strip = picker_menu(&s, &profiles, false, place, None).expect("the strip's");
+        let strip = picker_menu(&s, &profiles, false, place, None, false).expect("the strip's");
         assert_eq!(strip.kind, MenuKind::NewTabPicker { pane: false });
         assert_eq!((strip.place, strip.tab, strip.sub), (place, None, None));
         assert_eq!(strip.groups.own, None);
         assert_eq!(strip.profiles, MenuProfiles::of(&profiles));
-        let card = picker_menu(&s, &profiles, true, place, Some(a)).expect("the card's");
+        let card = picker_menu(&s, &profiles, true, place, Some(a), false).expect("the card's");
         assert_eq!(card.kind, MenuKind::NewTabPicker { pane: true });
         assert_eq!(card.groups.own, Some(a));
         let rows = MenuModel::for_menu(card.kind, &card.groups, &card.profiles, &strings, false);
@@ -7392,7 +7487,7 @@ mod tests {
         );
         assert!(menu_is_moot(&s, &card), "the group is gone");
         assert!(!menu_is_moot(&s, &strip));
-        assert!(picker_menu(&s, &profiles, true, place, Some(a)).is_none());
+        assert!(picker_menu(&s, &profiles, true, place, Some(a), false).is_none());
     }
 
     #[test]
@@ -7401,10 +7496,11 @@ mod tests {
         let a = group(&s, "a");
         let (profiles, ..) = two_for_the_picker();
         let place = MenuPlace::At((0.0, 0.0));
-        let picker = |pane, group| picker_menu(&s, &profiles, pane, place, group).expect("menu");
+        let picker =
+            |pane, group| picker_menu(&s, &profiles, pane, place, group, false).expect("menu");
         assert_eq!(new_tab_arrow(None, &Profiles::default(), false), None);
         // The footer's right-click opens a picker with no profile: still no arrow.
-        let bare = picker_menu(&s, &Profiles::default(), true, place, None).expect("menu");
+        let bare = picker_menu(&s, &Profiles::default(), true, place, None, true).expect("menu");
         assert_eq!(new_tab_arrow(Some(&bare), &Profiles::default(), true), None);
         assert_eq!(new_tab_arrow(None, &profiles, false), Some(false));
         for pane_view in [false, true] {
