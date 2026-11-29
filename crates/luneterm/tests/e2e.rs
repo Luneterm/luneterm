@@ -1,7 +1,7 @@
 //! End-to-end harness (plan M9 step 8, D19): the real session on real PTY children, headless.
 //!
 //! A custom runner (`harness = false`). With `--child <mode> ...` this binary is the PTY child
-//! (see `e2e/child.rs`); otherwise it runs the cases E1-E9 in order, or those whose id or name
+//! (see `e2e/child.rs`); otherwise it runs the cases E1-E17 in order, or those whose id or name
 //! contains the first non-flag argument (`cargo test -p luneterm --test e2e -- E5`). It prints
 //! `ok` / `FAILED` / `SKIPPED` per case and exits non-zero on any failure. `LUNE_REQUIRE_GPU=1`
 //! turns E8's missing adapter into a failure.

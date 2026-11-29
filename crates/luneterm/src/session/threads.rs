@@ -396,7 +396,12 @@ pub(crate) fn reader_loop(mut reader: Box<dyn Read + Send>, shared: Arc<Shared>)
             }
         }
         if inbox.shutdown {
-            return;
+            // Keep reading, and drop what comes, until EOF: a shell's exit waits for the tty's
+            // output to drain, so a reader that stops here leaves the closed tab's processes
+            // stuck in exit, the child unreaped and the PTY master open (docs/architecture.md, lune-pty
+            // "Teardown").
+            drop(inbox);
+            continue;
         }
         inbox
             .chunks
