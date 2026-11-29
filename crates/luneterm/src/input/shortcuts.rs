@@ -138,15 +138,18 @@ impl AppShortcuts {
         }
     }
 
-    /// This table with the profile shortcuts of D14 for `count` profiles. With none nothing is
-    /// added: Ctrl+Shift+1..9 and Ctrl+Shift+Space reach a terminal program today, and stay its
-    /// own until a profile exists. Otherwise the position keys 1 to `min(9, count + 1)` are bound
-    /// (matched by [`AppShortcuts::position`], on the physical key) and so is the picker's chord.
+    /// This table with the profile shortcuts of D14 for `count` profiles. The position keys 1 to
+    /// `min(9, count + 1)` are bound (matched by [`AppShortcuts::position`], on the physical key)
+    /// only while a profile exists. The picker's chord is always bound on macOS, where Option+Cmd+T
+    /// is nobody's; elsewhere it too waits for a profile, because Ctrl+Shift+1..9 and
+    /// Ctrl+Shift+Space reach a terminal program today and stay its own until then.
     pub fn with_profiles(mut self, count: usize) -> AppShortcuts {
         self.entries.retain(|(_, c)| *c != AppCommand::ProfileMenu);
         self.positions = 0;
         if count > 0 {
             self.positions = (count + 1).min(9);
+        }
+        if self.macos || count > 0 {
             let chord = if self.macos {
                 Chord::key(Key::Character("t".into())).logo().alt()
             } else {

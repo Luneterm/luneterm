@@ -1189,7 +1189,7 @@ mod tests {
             ),
             KeyRoute::Shortcut(AppCommand::ProfileMenu)
         );
-        // With no profile it is nobody's, as before.
+        // With no profile the position keys are nobody's, as before.
         let none = AppShortcuts::standard(true).with_profiles(0);
         assert_eq!(
             route(
@@ -1199,14 +1199,28 @@ mod tests {
             ),
             KeyRoute::Ignore
         );
-        assert_eq!(
-            route(
-                true,
-                &none,
-                &press(ch("t"), KeyCode::KeyT, None, ALT | SUPER)
-            ),
-            KeyRoute::Ignore
-        );
+    }
+
+    /// The picker's chord on macOS is always bound (with no profile and with some), whether
+    /// Option is Meta or not; Cmd+T stays New Tab.
+    #[test]
+    fn on_macos_option_cmd_t_opens_the_picker_and_cmd_t_is_still_a_new_tab() {
+        for count in [0, 2] {
+            let table = AppShortcuts::standard(true).with_profiles(count);
+            for option_as_meta in [true, false] {
+                let ctx = ctx(true, option_as_meta, &table);
+                assert_eq!(
+                    route_key(&press(ch("t"), KeyCode::KeyT, None, ALT | SUPER), &ctx),
+                    KeyRoute::Shortcut(AppCommand::ProfileMenu),
+                    "{count} profiles, option as meta {option_as_meta}"
+                );
+                assert_eq!(
+                    route_key(&press(ch("t"), KeyCode::KeyT, None, SUPER), &ctx),
+                    KeyRoute::Shortcut(AppCommand::NewTab),
+                    "{count} profiles, option as meta {option_as_meta}"
+                );
+            }
+        }
     }
 
     #[test]

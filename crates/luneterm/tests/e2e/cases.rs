@@ -1245,6 +1245,7 @@ fn draw_png(r: &mut Renderer, grid: &mut Grid, cursor: &ViewportCursor) -> Resul
             profile: None,
             tabs: &[],
             active_tab: None,
+            new_tab_arrow: None,
             pane_list: None,
             modal: None,
             maximized: false,

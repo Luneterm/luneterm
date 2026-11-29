@@ -45,6 +45,7 @@ use lune_ui::strings::{DisplayFormat, StringTable};
 use lune_ui::surface::{Acquired, SurfaceOptions, WindowSurface};
 use lune_ui::widgets::menu::MenuPlace;
 use lune_ui::widgets::popover::{PlaceAlign, Side};
+use lune_ui::widgets::split_button;
 use lune_ui::widgets::tab_strip::{TabEvent, TabKey};
 use lune_ui::widgets::toast::{ToastId, ToastKind, ToastSpec, Toasts};
 use lune_ui::widgets::tone::Tone;
@@ -1166,6 +1167,9 @@ fn menu_is_moot<T>(tabs: &TabSet<T>, menu: &OpenMenu) -> bool {
     match (menu.tab, menu.kind) {
         (Some(id), _) => tabs.get(id).is_none(),
         (None, MenuKind::Group { .. }) => menu.groups.own.is_none_or(|g| tabs.group(g).is_none()),
+        (None, MenuKind::NewTabPicker { .. }) => {
+            menu.groups.own.is_some_and(|g| tabs.group(g).is_none())
+        }
         _ => false,
     }
 }
@@ -1200,6 +1204,58 @@ fn group_menu<T>(tabs: &TabSet<T>, g: GroupId, at: (f32, f32)) -> Option<OpenMen
         profiles: MenuProfiles::default(),
         sub: None,
     })
+}
+
+/// The New Tab picker at `place`: `pane` is the side pane's variant (opened from the footer or
+/// from a card's `+`), `group` the card whose `+` asked, in whose group a pick opens the tab.
+/// `None` when that group is gone.
+fn picker_menu<T>(
+    tabs: &TabSet<T>,
+    profiles: &Profiles,
+    pane: bool,
+    place: MenuPlace,
+    group: Option<GroupId>,
+) -> Option<OpenMenu> {
+    if let Some(g) = group {
+        tabs.group(g)?;
+    }
+    Some(OpenMenu {
+        kind: MenuKind::NewTabPicker { pane },
+        place,
+        tab: None,
+        groups: MenuGroups {
+            own: group,
+            open: Vec::new(),
+        },
+        profiles: MenuProfiles::of(profiles),
+        sub: None,
+    })
+}
+
+/// The arrow beside the New Tab button of the view (`pane_view`: the side pane's footer, else the
+/// strip's `+`): `None` while no profile exists, else whether the picker open now hangs from it
+/// (a card's picker hangs from the card).
+fn new_tab_arrow(menu: Option<&OpenMenu>, profiles: &Profiles, pane_view: bool) -> Option<bool> {
+    (!profiles.list.is_empty()).then(|| {
+        menu.is_some_and(|m| {
+            m.kind == (MenuKind::NewTabPicker { pane: pane_view }) && m.groups.own.is_none()
+        })
+    })
+}
+
+/// Whether a menu of `kind` shows the profiles, or opens a submenu that does: it is stale once
+/// the list changes (its rows carry positions).
+fn lists_profiles(kind: MenuKind) -> bool {
+    matches!(kind, MenuKind::App { .. } | MenuKind::NewTabPicker { .. })
+}
+
+/// The profile at position `n` of the pickers and the position keys (1 is Default, `Some(None)`);
+/// `None` when no profile is there.
+fn profile_at_position(profiles: &Profiles, n: usize) -> Option<Option<ProfileId>> {
+    match profiles.at_position(n)? {
+        Choice::Default => Some(None),
+        Choice::Profile(id) => Some(Some(id)),
+    }
 }
 
 /// The editor as it opens for `target`: the group's own name and colour, or for a new group the
@@ -1498,6 +1554,9 @@ struct App {
     pane_reveal: bool,
     /// The last frame drew a drag of the pane's list: Escape ends it.
     pane_dragging: bool,
+    /// The view's New Tab button as the last frame drew it ([`crate::render::Drawn`]) and whether
+    /// that was the side pane's: where the picker's shortcut opens the picker.
+    new_tab_button: Option<(bool, Rect)>,
     /// The Escape key now held was pressed during such a drag.
     drag_escape: bool,
     bell: BellLimiter,
@@ -1640,6 +1699,7 @@ impl App {
             pane_drag: None,
             pane_reveal: false,
             pane_dragging: false,
+            new_tab_button: None,
             drag_escape: false,
             bell: BellLimiter::default(),
             inbox: Inbox::new(),
@@ -2353,6 +2413,15 @@ impl App {
                     );
                 }
             }
+            GroupOp::NewTabIn(g, position) => {
+                if self.tabs.group(g).is_some()
+                    && let Some(profile) = profile_at_position(&self.profiles, position)
+                {
+                    // The new tab is what the user wants to see (D31).
+                    self.close_page();
+                    self.new_tab_request_at(NewTabPlace::InGroup(g), profile);
+                }
+            }
             GroupOp::SetCollapsed(g, collapsed) => {
                 if self.tabs.group(g).is_some() {
                     self.tabs.set_collapsed(g, collapsed);
@@ -2474,6 +2543,9 @@ impl App {
             shortcut_tables(cfg!(target_os = "macos"), self.profiles.list.len());
         self.shortcuts = with_copy;
         self.shortcuts_no_copy = without_copy;
+        if self.menu.as_ref().is_some_and(|m| lists_profiles(m.kind)) {
+            self.menu = None;
+        }
         self.request_redraw();
     }
 
@@ -2691,12 +2763,17 @@ impl App {
     /// A tab in the profile at `position` (1 is Default, the list follows), where a plain new tab
     /// would go. A position with no profile does nothing.
     fn new_tab_in_position(&mut self, position: usize) {
-        let profile = match self.profiles.at_position(position) {
-            None => return,
-            Some(Choice::Default) => None,
-            Some(Choice::Profile(id)) => Some(id),
-        };
-        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
+        if let Some(profile) = profile_at_position(&self.profiles, position) {
+            self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
+        }
+    }
+
+    /// Opens the New Tab picker ([`picker_menu`]).
+    fn open_picker(&mut self, pane: bool, place: MenuPlace, group: Option<GroupId>) {
+        if let Some(menu) = picker_menu(&self.tabs, &self.profiles, pane, place, group) {
+            self.menu = Some(menu);
+            self.request_redraw();
+        }
     }
 
     /// A new tab was asked for, to go to `place`: in the active tab's directory when the shell
@@ -3325,6 +3402,12 @@ impl App {
                     self.menu = Some(menu);
                 }
             }
+            PaneEvent::ProfileMenu(at) => {
+                self.open_picker(true, split_button::menu_place(at, true), None);
+            }
+            PaneEvent::GroupProfileMenu { id, at } => {
+                self.open_picker(true, MenuPlace::At(at), Some(id));
+            }
             // Reported by every frame of a drag: `redraw` reads it, and it asks for no frame.
             PaneEvent::Dragging => return,
             PaneEvent::Drop { item, index, group } => {
@@ -3405,9 +3488,12 @@ impl App {
             AppCommand::Scroll(scroll) => self.send(Command::Scroll(scroll)),
             AppCommand::NewTab => self.new_tab_request(NewTabSource::Shortcut),
             AppCommand::NewTabInProfile(n) => self.new_tab_in_position(n),
-            // The picker itself comes with the split buttons (step 12); until then the chord is
-            // bound (it is only while a profile exists) and does nothing.
-            AppCommand::ProfileMenu => {}
+            // At the New Tab button of the view, as the last frame drew it.
+            AppCommand::ProfileMenu => {
+                if let Some((pane, at)) = self.new_tab_button {
+                    self.open_picker(pane, split_button::menu_place(at, pane), None);
+                }
+            }
             AppCommand::CloseTab => {
                 if let Some(id) = self.tabs.active() {
                     self.request_close(vec![id], event_loop);
@@ -4250,6 +4336,11 @@ impl App {
             }),
             tabs: &strip,
             active_tab,
+            new_tab_arrow: new_tab_arrow(
+                self.menu.as_ref(),
+                &self.profiles,
+                placed.layout.pane.is_some(),
+            ),
             pane_list: placed.layout.pane.map(|_| PaneList {
                 rows: &pane_rows,
                 look,
@@ -4329,6 +4420,10 @@ impl App {
         let (page_out, menus_out, overflow) = (drawn.page, drawn.menus, drawn.overflow);
         let (inbox_clicked, inbox_out) = (drawn.inbox_clicked, drawn.inbox);
         let tab_context = drawn.tab_context;
+        let strip_menu = drawn.strip_menu;
+        self.new_tab_button = drawn
+            .new_tab_button
+            .map(|at| (placed.layout.pane.is_some(), at));
         let (pane_toggle, pane_edge) = (drawn.pane_toggle, drawn.pane_edge);
         let pane_events = drawn.pane_events;
         self.pane_dragging = pane_events.contains(&PaneEvent::Dragging);
@@ -4472,6 +4567,9 @@ impl App {
                 sub: None,
             });
             self.request_redraw();
+        }
+        if let Some(at) = strip_menu {
+            self.open_picker(false, split_button::menu_place(at, false), None);
         }
         if let Some(rect) = overflow {
             // From the strip's `⋯` it hangs below; from the pane's footer it opens upward (D28).
@@ -5853,7 +5951,8 @@ mod tests {
             let (none, none_no_copy) = shortcut_tables(macos, 0);
             let (two, two_no_copy) = shortcut_tables(macos, 2);
             for table in [&none, &none_no_copy] {
-                assert!(!table.binds(AppCommand::ProfileMenu));
+                // The picker's chord alone does not wait for a profile on macOS.
+                assert_eq!(table.binds(AppCommand::ProfileMenu), macos);
                 assert!(!table.binds(AppCommand::NewTabInProfile(1)));
             }
             for table in [&two, &two_no_copy] {
@@ -7171,6 +7270,121 @@ mod tests {
         ] {
             assert_eq!(menu_is_moot(&s, menu), moot, "{:?}", menu.kind);
         }
+    }
+
+    /// Work and play.
+    fn two_for_the_picker() -> (Profiles, ProfileId, ProfileId) {
+        let mut profiles = Profiles::default();
+        let (work, play) = (
+            ProfileId::parse("p7k2m").expect("id"),
+            ProfileId::parse("q3vz8").expect("id"),
+        );
+        for (id, name) in [(&work, "Work"), (&play, "Play")] {
+            profiles
+                .create(
+                    id.clone(),
+                    name,
+                    crate::profiles::ProfileColor::Teal,
+                    crate::profiles::Share::default(),
+                )
+                .expect("a profile");
+        }
+        (profiles, work, play)
+    }
+
+    #[test]
+    fn the_picker_lists_the_profiles_where_it_was_asked_for_and_a_gone_group_gets_none() {
+        let strings = crate::strings::english();
+        let (mut s, _) = tab_set(".ab");
+        let a = group(&s, "a");
+        let (profiles, ..) = two_for_the_picker();
+        let place = MenuPlace::At((3.0, 4.0));
+        let strip = picker_menu(&s, &profiles, false, place, None).expect("the strip's");
+        assert_eq!(strip.kind, MenuKind::NewTabPicker { pane: false });
+        assert_eq!((strip.place, strip.tab, strip.sub), (place, None, None));
+        assert_eq!(strip.groups.own, None);
+        assert_eq!(strip.profiles, MenuProfiles::of(&profiles));
+        let card = picker_menu(&s, &profiles, true, place, Some(a)).expect("the card's");
+        assert_eq!(card.kind, MenuKind::NewTabPicker { pane: true });
+        assert_eq!(card.groups.own, Some(a));
+        let rows = MenuModel::for_menu(card.kind, &card.groups, &card.profiles, &strings, false);
+        assert_eq!(
+            rows.entries.len(),
+            6,
+            "section, 3 places, separator, manage"
+        );
+        // A pick of a place goes to the card's group, its other rows run as the app menu's.
+        let pick = MenuAction::NewTabIn(3);
+        assert_eq!(
+            card.groups.own.and_then(|g| menus::group_op(pick, g)),
+            Some(GroupOp::NewTabIn(a, 3))
+        );
+        assert!(!menu_is_moot(&s, &card) && !menu_is_moot(&s, &strip));
+        s.ungroup(
+            *s.ids()
+                .iter()
+                .find(|id| s.group_of(**id) == Some(a))
+                .expect("a's tab"),
+        );
+        assert!(menu_is_moot(&s, &card), "the group is gone");
+        assert!(!menu_is_moot(&s, &strip));
+        assert!(picker_menu(&s, &profiles, true, place, Some(a)).is_none());
+    }
+
+    #[test]
+    fn the_arrow_is_there_with_a_profile_and_lit_for_its_own_picker() {
+        let (s, _) = tab_set(".ab");
+        let a = group(&s, "a");
+        let (profiles, ..) = two_for_the_picker();
+        let place = MenuPlace::At((0.0, 0.0));
+        let picker = |pane, group| picker_menu(&s, &profiles, pane, place, group).expect("menu");
+        assert_eq!(new_tab_arrow(None, &Profiles::default(), false), None);
+        // The footer's right-click opens a picker with no profile: still no arrow.
+        let bare = picker_menu(&s, &Profiles::default(), true, place, None).expect("menu");
+        assert_eq!(new_tab_arrow(Some(&bare), &Profiles::default(), true), None);
+        assert_eq!(new_tab_arrow(None, &profiles, false), Some(false));
+        for pane_view in [false, true] {
+            let own = picker(pane_view, None);
+            assert_eq!(
+                new_tab_arrow(Some(&own), &profiles, pane_view),
+                Some(true),
+                "{pane_view}"
+            );
+            // The other view's button, and a card's picker, are not this arrow's.
+            assert_eq!(
+                new_tab_arrow(Some(&own), &profiles, !pane_view),
+                Some(false)
+            );
+            let card = picker(pane_view, Some(a));
+            assert_eq!(
+                new_tab_arrow(Some(&card), &profiles, pane_view),
+                Some(false)
+            );
+        }
+        let app_menu = OpenMenu {
+            kind: MenuKind::App { pane: false },
+            ..picker(false, None)
+        };
+        assert_eq!(
+            new_tab_arrow(Some(&app_menu), &profiles, false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_position_names_its_profile_and_the_menus_that_show_them_go_stale() {
+        let (mut profiles, work, play) = two_for_the_picker();
+        assert_eq!(profile_at_position(&profiles, 1), Some(None));
+        assert_eq!(profile_at_position(&profiles, 2), Some(Some(work.clone())));
+        assert_eq!(profile_at_position(&profiles, 3), Some(Some(play)));
+        assert_eq!(profile_at_position(&profiles, 4), None);
+        assert_eq!(profile_at_position(&profiles, 0), None);
+        assert!(profiles.mark_deleting(&work));
+        assert_eq!(profile_at_position(&profiles, 2), None);
+        assert!(lists_profiles(MenuKind::App { pane: true }));
+        assert!(lists_profiles(MenuKind::NewTabPicker { pane: false }));
+        assert!(!lists_profiles(MenuKind::Terminal { selection: false }));
+        assert!(!lists_profiles(MenuKind::Group { collapsed: true }));
     }
 
     /// Step 11, 11.4: every ask of the Profiles page against a scratch config directory and a

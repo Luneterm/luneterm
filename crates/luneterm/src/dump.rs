@@ -28,6 +28,7 @@ use lune_ui::paint::Rect;
 use lune_ui::text::TextRendering;
 use lune_ui::widgets::menu::MenuPlace;
 use lune_ui::widgets::popover::{PlaceAlign, Side};
+use lune_ui::widgets::split_button;
 use lune_ui::widgets::tab_strip::BusyCue;
 use lune_ui::widgets::toast::Toasts;
 use lune_ui::widgets::tone::Tone;
@@ -811,6 +812,26 @@ const OPEN_APP_PROFILES: &[(usize, Input)] = &[
 ];
 /// Where the second row of the app menu is, in the top bar view at the window's first size.
 const APP_PROFILES_ROW: (f32, f32) = (900.0, 114.0);
+/// The picker's scenes: the pointer on the strip's `+` and its arrow, and on the pane footer's
+/// button and its arrow, in the dump's window with the profiles staged.
+const OVER_STRIP_PLUS: (f32, f32) = (473.0, 50.0);
+const OVER_STRIP_ARROW: (f32, f32) = (490.0, 50.0);
+const OVER_FOOTER_MAIN: (f32, f32) = (60.0, 638.0);
+const OVER_FOOTER_ARROW: (f32, f32) = (122.0, 638.0);
+const HOVER_STRIP_PLUS: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_STRIP_PLUS.0, OVER_STRIP_PLUS.1))];
+const HOVER_FOOTER_MAIN: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_FOOTER_MAIN.0, OVER_FOOTER_MAIN.1))];
+const HOVER_FOOTER_ARROW: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1))];
+const OPEN_STRIP_PICKER: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_STRIP_ARROW.0, OVER_STRIP_ARROW.1)),
+    (2, Input::Click(OVER_STRIP_ARROW.0, OVER_STRIP_ARROW.1)),
+];
+const OPEN_FOOTER_PICKER: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1)),
+    (2, Input::Click(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1)),
+];
 const OPEN_SUBMENU_FLIPPED: &[(usize, Input)] = &[
     (1, Input::Move(400.0, OVER_TAB.1)),
     (1, Input::SecondaryClick(400.0, OVER_TAB.1)),
@@ -1447,6 +1468,58 @@ const SCENES: &[Scene] = &[
         menu: MenuScene::App,
         profiles: true,
         script: OPEN_APP_PROFILES,
+        ..BASE
+    },
+    // The split New Tab buttons and the picker (the profiles staged).
+    Scene {
+        name: "strip-split@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        ..BASE
+    },
+    Scene {
+        name: "strip-split-hover@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        script: HOVER_STRIP_PLUS,
+        ..BASE
+    },
+    Scene {
+        name: "menu-new-tab-in@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        script: OPEN_STRIP_PICKER,
+        ..BASE
+    },
+    Scene {
+        name: "pane-footer-split@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        ..BASE
+    },
+    Scene {
+        name: "pane-footer-split-hover@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        script: HOVER_FOOTER_MAIN,
+        ..BASE
+    },
+    Scene {
+        name: "pane-footer-split-arrow@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        script: HOVER_FOOTER_ARROW,
+        ..BASE
+    },
+    Scene {
+        name: "pane-new-tab-in@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        script: OPEN_FOOTER_PICKER,
         ..BASE
     },
     Scene {
@@ -2267,7 +2340,9 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     } else {
         &FRAME_TIMES_MS
     };
-    // The groups of the menu that is open, for the submenu opened from it, and that submenu.
+    // The groups of the menu that is open, for the submenu opened from it, and that submenu; and
+    // whether the menu open now is the New Tab picker.
+    let mut picker = false;
     let mut open_groups = MenuGroups::default();
     let mut submenu: Option<(MenuModel, MenuPlace)> = None;
     for (k, ms) in frames.iter().enumerate() {
@@ -2364,6 +2439,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             profile: None,
             tabs: &strip,
             active_tab: Some(active as u64 + 1),
+            new_tab_arrow: (!staged.list.is_empty()).then_some(picker),
             pane_list: scene.list.map(|_| PaneList {
                 rows: &rows,
                 look: scene.look,
@@ -2473,12 +2549,36 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 ctx.at,
             ));
         }
+        // As the app: the strip's arrow, or the pane footer's button, opens the New Tab picker.
+        let mut opened = drawn
+            .strip_menu
+            .map(|at| (false, split_button::menu_place(at, false)));
         for event in &drawn.pane_events {
+            match *event {
+                PaneEvent::ProfileMenu(at) => {
+                    opened = Some((true, split_button::menu_place(at, true)));
+                }
+                PaneEvent::GroupProfileMenu { at, .. } => {
+                    opened = Some((true, MenuPlace::At(at)));
+                }
+                _ => {}
+            }
             if let PaneEvent::GroupMenu { id, at } = *event {
                 let collapsed = set.group(id).is_some_and(|g| g.collapsed);
                 let kind = MenuKind::Group { collapsed };
                 asked = Some((kind, set_groups(&set, Some(id)), at));
             }
+        }
+        if let Some((pane, at)) = opened {
+            model = Some(MenuModel::for_menu(
+                MenuKind::NewTabPicker { pane },
+                &MenuGroups::default(),
+                &staged_menu,
+                &strings,
+                cfg!(target_os = "macos"),
+            ));
+            place = at;
+            picker = true;
         }
         if let Some((kind, groups, at)) = asked {
             model = Some(MenuModel::with_groups(
@@ -2497,8 +2597,8 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         r.gpu.end_frame(&mut r.text);
     }
     // A click that missed its row would leave a picture of something else.
-    if clicks && submenu.is_none() {
-        return Err("the scene's click opened no submenu".to_owned());
+    if clicks && submenu.is_none() && !picker {
+        return Err("the scene's click opened no submenu or picker".to_owned());
     }
     let rgba = read_rgba(&r.gpu.device, &r.gpu.queue, &texture)?;
     let min_alpha = rgba.chunks_exact(4).map(|px| px[3]).min().unwrap_or(0);
@@ -2755,6 +2855,22 @@ mod tests {
             } else {
                 assert_ne!(named(host), named(windows), "{host}");
             }
+        }
+        // The split buttons: the arrow, the two hover levels and the open picker are each their
+        // own picture, in the strip and in the pane's footer.
+        assert_ne!(named("strip-split@2x.png"), tabs);
+        for (a, b) in [
+            ("strip-split@2x.png", "strip-split-hover@2x.png"),
+            ("strip-split@2x.png", "menu-new-tab-in@2x.png"),
+            ("pane@2x.png", "pane-footer-split@2x.png"),
+            ("pane-footer-split@2x.png", "pane-footer-split-hover@2x.png"),
+            (
+                "pane-footer-split-hover@2x.png",
+                "pane-footer-split-arrow@2x.png",
+            ),
+            ("pane-footer-split-arrow@2x.png", "pane-new-tab-in@2x.png"),
+        ] {
+            assert_ne!(named(a), named(b), "{a} and {b}");
         }
         // The tooltip is not there at the first dwell and is there after the delay.
         assert_ne!(named("link-hover@2x.png"), named("link-tip@2x.png"));

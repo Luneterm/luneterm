@@ -261,6 +261,7 @@ fn draw(
         profile: None,
         tabs: &strip,
         active_tab: Some(active as TabId),
+        new_tab_arrow: None,
         pane_list: None,
         modal: None,
         maximized: false,

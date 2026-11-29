@@ -24,13 +24,15 @@ use lune_ui::widgets::button::{
     ButtonKind, ButtonLook, ButtonState, IconButton, IconButtonExtras, paint_icon,
 };
 use lune_ui::widgets::scroll_area::{Bars, Extent, Reveal, ScrollOptions, Target};
+use lune_ui::widgets::split_button::{self, SplitButton};
 use lune_ui::widgets::tone::Tone;
 use lune_ui::widgets::{scrollbar, shine};
 
 use crate::groups::{CARD_RING, CARD_TINT, GroupColor, GroupId};
 use crate::settings::{MAX_PANE_WIDTH, MIN_PANE_WIDTH, Theme as LookTheme};
 use crate::shell::{
-    CARD_MARGIN, Chrome, INBOX_GAP, OVERFLOW_SIZE, StripTab, TITLE_BAND, TabContext, View,
+    CARD_MARGIN, Chrome, INBOX_GAP, NewTabArrow, OVERFLOW_SIZE, StripTab, TITLE_BAND, TabContext,
+    View,
 };
 use crate::tabs::{TabId, TabSet};
 
@@ -44,9 +46,6 @@ pub const FOOTER_INSET: f32 = 4.0;
 pub const FOOTER_GAP: f32 = 8.0;
 /// The New Tab button ends this far short of the footer's right-hand buttons.
 const NEW_TAB_CLEAR: f32 = 8.0;
-/// The New Tab button's padding before its glyph and after its label, and the gap between them.
-const NEW_TAB_PAD: (f32, f32) = (4.0, 8.0);
-const NEW_TAB_GAP: f32 = 6.0;
 /// The width of the zone at the pane's right edge that drags its width.
 pub const EDGE_ZONE: f32 = 6.0;
 /// The codicon `layout-sidebar-left`: the hide button, the show button and their menu row.
@@ -364,8 +363,6 @@ pub const LOOSE_INDENT: f32 = 8.0;
 pub const MEMBER_INDENT: f32 = HEADER_PAD + CHEVRON + HEADER_GAP;
 /// Between the dot column and the text after it.
 const DOT_GAP: f32 = 7.0;
-/// The size of the footer's New Tab glyph.
-const GLYPH: f32 = 16.0;
 /// Between a title and what follows it, and between the dot and the close glyph's column.
 const TITLE_GAP: f32 = 10.0;
 /// A row's close button, how far its right edge stays inside the row's, and its glyph.
@@ -596,6 +593,11 @@ pub enum PaneEvent {
     NewTabIn(GroupId),
     /// The footer's New Tab button: a tab in no group, at the end.
     NewTab,
+    /// The footer's button asked for the New Tab picker, to open upward from this rect: its arrow,
+    /// or for a secondary click the whole button.
+    ProfileMenu(Rect),
+    /// A secondary click on a card's `+` asked for the picker for that group, to open at `at`.
+    GroupProfileMenu { id: GroupId, at: (f32, f32) },
     /// A card's header menu, to open at `at`.
     GroupMenu { id: GroupId, at: (f32, f32) },
     /// A drag is under way (reported by every frame it lasts): Escape is the list's.
@@ -1114,8 +1116,14 @@ fn viewport(rects: &PaneRects) -> Rect {
 /// Draws the list between the pane's header and footer, scrolled vertically (D32), and returns
 /// what the user asked of it. A drag of a row or a card (D24) leaves it in place, dimmed, and
 /// draws a copy at the pointer; Escape, the window losing the keyboard or a release outside the
-/// pane ends it with nothing moved.
-pub fn list(ui: &mut Ui<'_>, rects: &PaneRects, list: &PaneList<'_>) -> ListOut {
+/// pane ends it with nothing moved. With `group_picker` (a profile exists) a secondary click on a
+/// card's `+` asks for the New Tab picker, not the card's menu.
+pub fn list(
+    ui: &mut Ui<'_>,
+    rects: &PaneRects,
+    list: &PaneList<'_>,
+    group_picker: bool,
+) -> ListOut {
     let view = viewport(rects);
     let mut out = ListOut::default();
     if view.w <= 0.0 || view.h <= 0.0 {
@@ -1167,7 +1175,12 @@ pub fn list(ui: &mut Ui<'_>, rects: &PaneRects, list: &PaneList<'_>) -> ListOut 
                         ui.painter().push_xform(dimmed());
                     }
                     paint_card(ui.painter(), g.color, list.look, block.rect);
-                    header(ui, &theme, g, list.look, rect, &region, &mut out);
+                    let at = HeaderAt {
+                        rect,
+                        region: &region,
+                        group_picker,
+                    };
+                    header(ui, &theme, g, list.look, at, &mut out);
                     first += 1;
                 }
                 for i in first..=block.row + block.members {
@@ -1521,17 +1534,29 @@ fn paint_header(
     p.text_in(&name, Rect::new(columns.name_x, rect.y, 0.0, rect.h), 0.0);
 }
 
-/// A card's header and its `+` button (D35); `header` is what its region saw. A click toggles the
-/// card; a drag moves the card (D24) and toggles nothing.
+/// Where a card's header stands, what its region saw, and whether its `+` offers the picker.
+struct HeaderAt<'a> {
+    rect: Rect,
+    region: &'a Response,
+    group_picker: bool,
+}
+
+/// A card's header and its `+` button (D35). A click toggles the card; a drag moves the card (D24)
+/// and toggles nothing. A secondary click opens the card's menu, but on the `+`, while a profile
+/// exists, the New Tab picker for the card.
 fn header(
     ui: &mut Ui<'_>,
     theme: &Theme,
     group: &GroupRow,
     look: LookTheme,
-    rect: Rect,
-    header: &Response,
+    at: HeaderAt<'_>,
     out: &mut ListOut,
 ) {
+    let HeaderAt {
+        rect,
+        region: header,
+        group_picker,
+    } = at;
     let id = header.id;
     paint_header(ui.painter(), theme, group, look, rect);
 
@@ -1568,7 +1593,12 @@ fn header(
     if add.clicked {
         out.events.push(PaneEvent::NewTabIn(group.id));
     }
-    if header.secondary_clicked || add.secondary_clicked {
+    if group_picker && add.secondary_clicked {
+        out.events.push(PaneEvent::GroupProfileMenu {
+            id: group.id,
+            at: menu_at(ui, header.rect),
+        });
+    } else if header.secondary_clicked || add.secondary_clicked {
         out.events.push(PaneEvent::GroupMenu {
             id: group.id,
             at: menu_at(ui, header.rect),
@@ -1576,47 +1606,53 @@ fn header(
     }
 }
 
-/// The footer's New Tab button (D22', D28'): a `+` and its label with no outline, as wide as
-/// that needs up to [`PaneRects::new_tab_room`] (the label elided there), on the line of the
-/// footer's other buttons; no shortcut hint. `bell_shown` is whether the bell takes room beside
-/// it and `dragging` whether a drag of the list is under way (nothing hovers then). `true` when
-/// pressed.
+/// What the footer's New Tab button asked.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NewTabOut {
+    /// The main part was activated: a plain new tab.
+    pub clicked: bool,
+    /// The picker was asked for, to open upward from this rect: the arrow was activated, or either
+    /// part got a secondary click (then the whole button's rect).
+    pub menu: Option<Rect>,
+}
+
+/// The footer's New Tab button (D22', D28'): the toolkit's split button, joined, a `+` and its
+/// label with no outline, as wide as that needs up to [`PaneRects::new_tab_room`] (the label
+/// elided there), on the line of the footer's other buttons; no shortcut hint. With `arrow` (a
+/// profile exists) it has the arrow that opens the New Tab picker upward. `bell_shown` is whether
+/// the bell takes room beside it. A drag of the list captures the pointer, so nothing here hovers
+/// during one.
 pub fn new_tab_button(
     ui: &mut Ui<'_>,
     rects: &PaneRects,
     bell_shown: bool,
-    dragging: bool,
-) -> bool {
+    arrow: Option<NewTabArrow<'_>>,
+) -> NewTabOut {
     let room = rects.new_tab_room(bell_shown);
     if room.w <= 0.0 {
-        return false;
+        return NewTabOut::default();
     }
     let theme = *ui.theme();
     let name = ui.tr("menu.newTab");
-    let label = Spec::plain(name, Style::ui(TITLE_FONT, theme.fg_muted));
-    // What the button is without its label.
-    let frame = NEW_TAB_PAD.0 + GLYPH + NEW_TAB_GAP + NEW_TAB_PAD.1;
-    let p = ui.painter();
-    let label = p.elide(&label, (room.w - frame).max(0.0));
-    let width = (frame + p.measure(&label).0).ceil().min(room.w);
-    let rect = Rect::new(room.x, room.y, width, room.h);
-    let id = ui.id("pane-new-tab");
-    let button = ui.interact(id, rect, Sense::CLICK);
-    let p = ui.painter();
-    if button.hovered && !dragging {
-        p.fill(rect, theme.item_radius, theme.surface_hover);
+    let mut button = SplitButton::labelled(name)
+        .with_glyph(icon::ADD)
+        .with_color(theme.fg_muted)
+        .with_gap(0.0)
+        .with_opens_up(true);
+    if let Some(arrow) = arrow {
+        button = button.with_menu(arrow.name).with_open(arrow.open);
     }
-    p.push_clip(rect);
-    let x = rect.x + NEW_TAB_PAD.0;
-    let glyph = icon::glyph(icon::ADD, GLYPH, theme.fg_muted);
-    p.text_in(&glyph, Rect::new(x, rect.y, GLYPH, rect.h), 0.0);
-    let label_x = x + GLYPH + NEW_TAB_GAP;
-    p.text_in(&label, Rect::new(label_x, rect.y, 0.0, rect.h), 0.0);
-    p.pop_clip();
-    let mut node = Node::new(id, Role::Button, name, rect);
-    node.actions.insert(Action::Default);
-    ui.node(node);
-    button.clicked
+    let width = split_button::width(ui.painter(), &button, room.h)
+        .ceil()
+        .min(room.w);
+    let rect = Rect::new(room.x, room.y, width, room.h);
+    let out = ui.split_button("pane-new-tab", rect, &button);
+    let secondary =
+        out.main.secondary_clicked || out.arrow.as_ref().is_some_and(|a| a.secondary_clicked);
+    NewTabOut {
+        clicked: out.main_clicked,
+        menu: if secondary { Some(rect) } else { out.menu },
+    }
 }
 
 #[cfg(test)]
@@ -2086,6 +2122,8 @@ mod tests {
         step: Duration,
         tier: MotionTier,
         focused: bool,
+        /// A profile exists: a card's `+` offers the picker.
+        group_picker: bool,
     }
 
     impl Harness {
@@ -2098,6 +2136,7 @@ mod tests {
                 step: Duration::from_millis(400),
                 tier: MotionTier::Off,
                 focused: true,
+                group_picker: false,
             }
         }
 
@@ -2128,21 +2167,33 @@ mod tests {
                 reveal: std::mem::take(&mut self.reveal),
             };
             let mut ui = Ui::begin(&mut self.store, &input, config, &mut self.text);
-            let out = list(&mut ui, &rects, &view);
+            let out = list(&mut ui, &rects, &view, self.group_picker);
             let (_, frame) = ui.finish();
             (out, frame.tree.nodes)
         }
 
         /// The footer's New Tab button alone in the same window: the frame's semantic nodes. Its
-        /// presses are the shell's tests'.
+        /// plain press is the shell's tests'.
         fn footer(&mut self, rects: &PaneRects, bell: bool) -> Vec<Node> {
+            self.footer_frame(rects, bell, None, vec![]).1
+        }
+
+        /// One frame of the footer's button with `arrow` and `events`.
+        fn footer_frame(
+            &mut self,
+            rects: &PaneRects,
+            bell: bool,
+            arrow: Option<NewTabArrow<'_>>,
+            events: Vec<Event>,
+        ) -> (NewTabOut, Vec<Node>) {
             let input = RawInput {
                 size: (1040.0, 660.0),
                 scale: 1.0,
                 time: self.time,
                 focused: true,
-                events: vec![],
+                events,
             };
+            self.time += self.step;
             let strings = crate::strings::english();
             let shortcuts = Shortcuts::default();
             let config = FrameConfig {
@@ -2155,9 +2206,31 @@ mod tests {
                 shortcuts: &shortcuts,
             };
             let mut ui = Ui::begin(&mut self.store, &input, config, &mut self.text);
-            new_tab_button(&mut ui, rects, bell, false);
+            let out = new_tab_button(&mut ui, rects, bell, arrow);
             let (_, frame) = ui.finish();
-            frame.tree.nodes
+            (out, frame.tree.nodes)
+        }
+
+        /// A press and release of `which` at `at` on the footer's button: what each of the two
+        /// frames reported.
+        fn footer_click(
+            &mut self,
+            rects: &PaneRects,
+            arrow: Option<NewTabArrow<'_>>,
+            at: (f32, f32),
+            which: PointerButton,
+        ) -> [NewTabOut; 2] {
+            self.footer_frame(rects, false, arrow, vec![]);
+            self.footer_frame(rects, false, arrow, vec![Event::PointerMoved { pos: at }]);
+            [true, false].map(|pressed| {
+                let press = Event::PointerButton {
+                    pos: at,
+                    button: which,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                };
+                self.footer_frame(rects, false, arrow, vec![press]).0
+            })
         }
 
         /// The pointer moves to `at`, a frame passes, and a button goes down and up there: the
@@ -2256,6 +2329,101 @@ mod tests {
             let asked: Vec<_> = down.events.into_iter().chain(up.events).collect();
             assert_eq!(asked, [PaneEvent::GroupMenu { id: api, at }]);
         }
+    }
+
+    #[test]
+    fn with_a_profile_a_cards_plus_right_click_asks_for_the_picker_and_the_rest_is_unchanged() {
+        let (set, strip) = tabs(MOCK);
+        let rows = rows(&set, &strip);
+        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0).list);
+        let api = set.group_named("api").expect("group");
+        let header = layout.rows[1];
+        let name = (header.x + 80.0, header.y + 15.0);
+        let plus = (
+            header.right() - PLUS_INSET - PLUS_SIZE / 2.0,
+            header.y + 15.0,
+        );
+        let harness = || Harness {
+            group_picker: true,
+            ..Harness::new()
+        };
+        let click = |at, which| {
+            let (down, up) = harness().click(&rows, at, which);
+            down.events.into_iter().chain(up.events).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            click(plus, PointerButton::Secondary),
+            [PaneEvent::GroupProfileMenu { id: api, at: plus }]
+        );
+        // The card's own header keeps its menu, and a left click on either does what it did.
+        assert_eq!(
+            click(name, PointerButton::Secondary),
+            [PaneEvent::GroupMenu { id: api, at: name }]
+        );
+        assert_eq!(
+            click(plus, PointerButton::Primary),
+            [PaneEvent::NewTabIn(api)]
+        );
+        assert_eq!(
+            click(name, PointerButton::Primary),
+            [PaneEvent::ToggleGroup(api)]
+        );
+    }
+
+    #[test]
+    fn the_footers_arrow_is_there_with_a_profile_only_and_asks_for_the_picker() {
+        let rects = PaneRects::new(WINDOW, 248.0);
+        let arrow = Some(NewTabArrow {
+            name: "New Tab in Profile",
+            open: false,
+        });
+        // Without a profile: the one button, and no arrow node.
+        let (_, nodes) = Harness::new().footer_frame(&rects, false, None, vec![]);
+        assert!(!nodes.iter().any(|n| n.name == "New Tab in Profile"));
+        let plain = node(&nodes, Role::Button, "New Tab").bounds;
+        // With one: the arrow follows the button's main part, 16 wide, joined to it.
+        let (_, nodes) = Harness::new().footer_frame(&rects, false, arrow, vec![]);
+        let main = node(&nodes, Role::Button, "New Tab").bounds;
+        let part = node(&nodes, Role::Button, "New Tab in Profile").bounds;
+        assert_eq!((main, part.x, part.w), (plain, main.right(), 16.0));
+        assert_eq!((part.y, part.h), (main.y, main.h));
+        let whole = Rect::new(main.x, main.y, main.w + part.w, main.h);
+        // The main part's click is a plain new tab and no picker.
+        let [down, up] =
+            Harness::new().footer_click(&rects, arrow, middle(main), PointerButton::Primary);
+        assert_eq!(
+            (down, up),
+            (
+                NewTabOut::default(),
+                NewTabOut {
+                    clicked: true,
+                    menu: None
+                }
+            )
+        );
+        // The arrow's click asks for the picker at the arrow and opens no tab.
+        let [_, up] =
+            Harness::new().footer_click(&rects, arrow, middle(part), PointerButton::Primary);
+        assert_eq!(
+            up,
+            NewTabOut {
+                clicked: false,
+                menu: Some(part)
+            }
+        );
+        // A secondary click on either part asks for the picker at the whole button.
+        for at in [middle(main), middle(part)] {
+            let [down, up] =
+                Harness::new().footer_click(&rects, arrow, at, PointerButton::Secondary);
+            let asked: Vec<_> = [down, up].iter().filter_map(|o| o.menu).collect();
+            assert_eq!(asked, [whole], "{at:?}");
+            assert!(!down.clicked && !up.clicked);
+        }
+        // Without a profile the button still opens the picker on a secondary click.
+        let [down, up] =
+            Harness::new().footer_click(&rects, None, middle(plain), PointerButton::Secondary);
+        let asked: Vec<_> = [down, up].iter().filter_map(|o| o.menu).collect();
+        assert_eq!(asked, [plain]);
     }
 
     #[test]

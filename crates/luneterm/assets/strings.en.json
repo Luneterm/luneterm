@@ -216,6 +216,7 @@
     "settings.terminal.session.shellIntegration.title": "Shell integration",
     "settings.terminal.session.shellIntegration.desc": "Starts new zsh, bash and PowerShell sessions through small scripts Luneterm writes to its own folder. They report the working directory and when a command starts and ends, which tabs and the running outline use. Your own startup files run as usual. Turn off to start the shell exactly as the terminal would without them. Applies to new terminal tabs.",
     "menu.newTabInProfile": "New Tab in Profile",
+    "menu.newTabIn": "NEW TAB IN",
     "menu.newProfile": "New Profile…",
     "menu.manageProfiles": "Manage Profiles…",
     "profile.default": "Default",

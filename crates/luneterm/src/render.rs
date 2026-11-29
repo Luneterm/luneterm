@@ -9,6 +9,7 @@ use lune_termview::{
     ViewState, ViewStats,
 };
 use lune_ui::GlassLayer;
+use lune_ui::access::{Node, Role};
 use lune_ui::color::premul;
 use lune_ui::custom::CustomDraw;
 use lune_ui::frame::FrameRenderer;
@@ -108,6 +109,9 @@ pub struct Content<'a> {
     pub profile: Option<crate::shell::BandProfile<'a>>,
     pub tabs: &'a [StripTab<'a>],
     pub active_tab: Option<u64>,
+    /// `Some` while a profile exists: the New Tab button of the view (the strip's `+`, or the
+    /// pane's footer) has the arrow that opens the New Tab picker; whether that picker is open.
+    pub new_tab_arrow: Option<bool>,
     /// The side pane's tab list; drawn only in the pane view.
     pub pane_list: Option<PaneList<'a>>,
     /// A dialog over everything: it takes the keyboard and the IME.
@@ -188,12 +192,13 @@ pub struct InboxDraw<'a> {
 pub struct MenuDraw<'a> {
     /// The toolkit's overlay key ([`crate::menus::MenuModel::overlay_key`]).
     pub key: &'static str,
-    /// A pick in another menu opened this one: the key of that pick, still held, repeats into
-    /// it, and those repeats pick nothing.
-    pub submenu: bool,
+    /// A key still held when the menu opened repeats into it, and those repeats pick nothing
+    /// ([`crate::menus::MenuModel::ignores_held_keys`]).
+    pub ignore_held: bool,
     pub rows: Vec<MenuRow<'a>>,
-    /// The same rows with the profiles' marks; drawn instead of `rows` when a row has one (the
-    /// layout is the same: a mark takes the icon's slot).
+    /// The same rows with the profiles' marks and section label; drawn instead of `rows` when the
+    /// menu has one (a mark takes the icon's slot, so a menu with marks only is laid out as its
+    /// rows; no menu with a section label opens a submenu, which is all `rows` lays out).
     pub lines: Option<Vec<MenuLine<'a>>>,
     pub place: MenuPlace,
     pub name: &'a str,
@@ -204,9 +209,9 @@ impl<'a> MenuDraw<'a> {
     pub fn of(model: &'a MenuModel, place: MenuPlace, name: &'a str) -> MenuDraw<'a> {
         MenuDraw {
             key: model.overlay_key(),
-            submenu: model.is_submenu(),
+            ignore_held: model.ignores_held_keys(),
             rows: model.rows(),
-            lines: model.has_marks().then(|| model.lines()),
+            lines: model.needs_lines().then(|| model.lines()),
             place,
             name,
         }
@@ -256,6 +261,24 @@ pub struct MenusOut {
     pub submenu: Option<MenuResponse>,
     /// The submenu was dismissed with a primary press of this frame on neither panel.
     pub outside: bool,
+}
+
+/// Where the picker's shortcut opens the picker from: the arrow of the view's New Tab button when
+/// it has one, else the button itself (the strip's `+`, or with `pane` the footer's New Tab).
+fn new_tab_button(nodes: &[Node], strings: &StringTable, pane: bool) -> Option<Rect> {
+    let button = |key: &'static str| {
+        let name = strings.tr(key);
+        nodes
+            .iter()
+            .find(|n| n.role == Role::Button && n.name == name)
+            .map(|n| n.bounds)
+    };
+    let plain = if pane {
+        "menu.newTab"
+    } else {
+        "luneui.tab-strip.new"
+    };
+    button("menu.newTabInProfile").or_else(|| button(plain))
 }
 
 /// Whether the frame's Enter and Space presses are repeats of a held key, one at least and no
@@ -313,7 +336,7 @@ fn draw_menu(ui: &mut Ui<'_>, menu: &MenuDraw<'_>) -> (MenuResponse, MenuGeometr
         anchor_id: None,
         name: menu.name,
     };
-    let held = menu.submenu && only_held_activation(&ui.input().events);
+    let held = menu.ignore_held && only_held_activation(&ui.input().events);
     let layout = menu_layout_at(ui.painter(), &menu.rows, &menu.place);
     let mut response = match &menu.lines {
         Some(lines) => ui.menu_lines(menu.key, lines, &options),
@@ -393,6 +416,12 @@ pub struct Drawn {
     pub inbox: Option<InboxOut>,
     /// A tab asked for its context menu: which tab, and where it opens.
     pub tab_context: Option<TabContext>,
+    /// The strip's arrow asked for the New Tab picker, to open at this rect.
+    pub strip_menu: Option<Rect>,
+    /// Where the view's New Tab button stands (its arrow when it has one): where the picker's
+    /// shortcut opens the picker. `None` when the view draws no such button (a page covers the
+    /// card in the top bar view).
+    pub new_tab_button: Option<Rect>,
     /// The toast button pressed this frame (the toast leaves with it).
     pub toast: lune_ui::widgets::toast::ToastResponse,
     /// The side pane's show or hide button was pressed.
@@ -822,6 +851,10 @@ impl Renderer {
             chrome: content.chrome,
             tabs: content.tabs,
             active_tab: content.active_tab,
+            new_tab_arrow: content.new_tab_arrow.map(|open| shell::NewTabArrow {
+                name: self.strings.tr("menu.newTabInProfile"),
+                open,
+            }),
             pane_list: content.pane_list,
             modal: content.modal.take(),
             toasts: content.toasts.take(),
@@ -907,6 +940,11 @@ impl Renderer {
             ui.clipboard_read();
         }
         let (scene, mut output) = ui.finish();
+        let new_tab_button = new_tab_button(
+            &output.tree.nodes,
+            &self.strings,
+            matches!(shown_view, View::Pane { .. }),
+        );
         if let Some(p) = &mut self.phases {
             p.ui = p.start.elapsed();
         }
@@ -1001,6 +1039,8 @@ impl Renderer {
             inbox_clicked: shell_out.inbox_clicked,
             inbox: inbox_out,
             tab_context: shell_out.tab_context,
+            strip_menu: shell_out.strip_menu,
+            new_tab_button,
             toast: shell_out.toast,
             pane_toggle: shell_out.pane_toggle,
             pane_edge: shell_out.pane_edge,
@@ -1199,6 +1239,67 @@ mod menu_tests {
             .iter()
             .find(|n| n.states.contains(State::Focused))
             .map(|n| n.name.as_str())
+    }
+
+    /// A New Tab picker with one profile, at (100, 100).
+    fn picker() -> Menus {
+        let profiles = menus::MenuProfiles {
+            list: vec![menus::MenuProfile {
+                position: 2,
+                name: "Work".to_owned(),
+                color: [0x4f, 0xb8, 0xb0],
+                letter: "W".to_owned(),
+            }],
+            new_tab: None,
+        };
+        let mut m = Menus::open((100.0, 100.0), WINDOW);
+        m.tab = MenuModel::for_menu(
+            MenuKind::NewTabPicker { pane: false },
+            &MenuGroups::default(),
+            &profiles,
+            &crate::strings::english(),
+            true,
+        );
+        m.frame(vec![]);
+        m.frame(vec![]);
+        m
+    }
+
+    /// The picker takes the keys, Escape and a click away as the other menus do, its section label
+    /// is skipped, and the key that opened it, still held, picks nothing.
+    #[test]
+    fn the_picker_takes_keys_escape_and_a_click_away_and_ignores_a_held_key() {
+        let mut m = picker();
+        m.tap(NamedKey::Home);
+        m.tap(NamedKey::ArrowDown);
+        for named in [NamedKey::Enter, NamedKey::Space] {
+            let frame = m.frame(vec![key(named, true, true)]);
+            assert_eq!(
+                (frame.picked(), frame.step),
+                ((None, None), MenuStep::Stay),
+                "{named:?}"
+            );
+            m.frame(vec![key(named, false, false)]);
+        }
+        let down = m.frame(vec![key(NamedKey::Enter, true, false)]);
+        assert_eq!(down.step, MenuStep::Close(Some(MenuAction::NewTabIn(2))));
+        // The first row down from the top is Default, not the label.
+        let mut m = picker();
+        m.tap(NamedKey::Home);
+        let down = m.frame(vec![key(NamedKey::Enter, true, false)]);
+        assert_eq!(down.step, MenuStep::Close(Some(MenuAction::NewTabIn(1))));
+        let mut m = picker();
+        let escape = m.tap(NamedKey::Escape);
+        assert_eq!(escape[0].step, MenuStep::Close(None));
+        let mut m = picker();
+        let [down, _] = m.click((800.0, 500.0));
+        assert_eq!(down.step, MenuStep::Close(None));
+        // A click on a row picks it.
+        let mut m = picker();
+        let nodes = m.frame(vec![]).nodes;
+        let row = bounds(&nodes, Role::MenuItem, "Work");
+        let [_, up] = m.click(center(row));
+        assert_eq!(up.step, MenuStep::Close(Some(MenuAction::NewTabIn(2))));
     }
 
     /// Resting on the group row opens nothing; a click on it, Enter and Space open the submenu
@@ -1770,6 +1871,7 @@ mod text_tests {
                 profile: None,
                 tabs: &[],
                 active_tab: None,
+                new_tab_arrow: None,
                 pane_list: None,
                 modal: None,
                 maximized: false,
@@ -1969,6 +2071,7 @@ mod switch_harness {
             profile: None,
             tabs: &strip,
             active_tab: Some(active as TabId),
+            new_tab_arrow: None,
             pane_list: None,
             modal: None,
             maximized: false,

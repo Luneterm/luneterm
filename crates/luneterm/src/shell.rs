@@ -426,6 +426,16 @@ pub struct StripTab<'a> {
     pub attention: bool,
 }
 
+/// The arrow beside a New Tab button (the strip's `+`, the pane footer's New Tab) that opens the
+/// New Tab picker. There is one only while a profile exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewTabArrow<'a> {
+    /// The arrow's accessible name.
+    pub name: &'a str,
+    /// The picker it opened is open: the arrow rests on its hover fill.
+    pub open: bool,
+}
+
 /// The title of the question before a running session is closed (Lunegit's copy).
 pub const CLOSE_SESSION_TITLE: &str = "Close Terminal Session";
 
@@ -703,6 +713,9 @@ pub struct ShellView<'a> {
     pub pane_button_name: &'a str,
     pub tabs: &'a [StripTab<'a>],
     pub active_tab: Option<u64>,
+    /// The arrow beside the view's New Tab button; `None` while no profile exists (the strip is
+    /// then drawn as without profiles).
+    pub new_tab_arrow: Option<NewTabArrow<'a>>,
     /// The side pane's tab list, drawn in the pane view; `None` draws no list.
     pub pane_list: Option<PaneList<'a>>,
     pub modal: Option<Modal<'a>>,
@@ -798,6 +811,8 @@ pub struct ShellOut {
     pub inbox_clicked: bool,
     /// A tab asked for its context menu (a right-click or the assistive "show menu" action).
     pub tab_context: Option<TabContext>,
+    /// The strip's arrow asked for the New Tab picker, to open at this rect (the arrow's).
+    pub strip_menu: Option<Rect>,
     /// What the toasts reported: the button pressed (the toast leaves with it).
     pub toast: ToastResponse,
     /// The show or hide button of the side pane was pressed.
@@ -1172,6 +1187,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
     let mut overflow = None;
     let mut inbox_clicked = false;
     let mut tab_context = None;
+    let mut strip_menu = None;
     let mut pane_toggle = false;
     let mut pane_edge = None;
     let mut pane_events = Vec::new();
@@ -1189,14 +1205,17 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         (overflow, inbox_clicked) =
             header_buttons(ui, &layout, view.overflow_name, view.inbox_button);
         if let Some(list) = &view.pane_list {
-            let out = pane::list(ui, pane, list);
+            let out = pane::list(ui, pane, list, view.new_tab_arrow.is_some());
             pane_events = out.events;
             tab_context = out.tab_context;
         }
-        // After the list, which says whether a drag is under way.
-        let dragging = pane_events.contains(&PaneEvent::Dragging);
-        if pane::new_tab_button(ui, pane, view.inbox_button.is_some(), dragging) {
+        let footer =
+            pane::new_tab_button(ui, pane, view.inbox_button.is_some(), view.new_tab_arrow);
+        if footer.clicked {
             pane_events.push(PaneEvent::NewTab);
+        }
+        if let Some(rect) = footer.menu {
+            pane_events.push(PaneEvent::ProfileMenu(rect));
         }
     } else if !view.page_open {
         // The header of the card drags the window where no tab or button is: its region goes in
@@ -1244,8 +1263,17 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
             .filter(|t| t.attention)
             .map(|t| TabKey(t.id))
             .collect();
-        let extras = TabStripExtras::new().with_attention(&attention);
-        let strip = ui.tab_strip_with("strip", layout.strip, &tabs, &opts, &extras);
+        let mut extras = TabStripExtras::new().with_attention(&attention);
+        if let Some(arrow) = view.new_tab_arrow {
+            extras = extras
+                .with_new_menu(arrow.name)
+                .with_new_menu_open(arrow.open);
+        }
+        // A click on the `+` is `TabEvent::New`, a plain new tab; an activation of the arrow is
+        // `new_menu`. A right-click on the `+` is not taken here.
+        let report = ui.tab_strip_report("strip", layout.strip, &tabs, &opts, &extras);
+        strip_menu = report.new_menu;
+        let strip = report.response;
         tab_events = strip.events;
         tab_context = strip.context.map(|(key, rect)| TabContext {
             id: key.0,
@@ -1300,6 +1328,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         overflow,
         inbox_clicked,
         tab_context,
+        strip_menu,
         toast,
         pane_toggle,
         pane_edge,
@@ -2142,6 +2171,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs,
             active_tab: tabs.first().map(|t| t.id),
@@ -2197,6 +2227,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs: &tabs,
             active_tab: Some(1),
@@ -2505,6 +2536,8 @@ mod tests {
         tier: MotionTier,
         maximized: bool,
         size: (f32, f32),
+        /// A profile exists: the New Tab buttons have their arrows.
+        arrow: bool,
     }
 
     impl PaneShell {
@@ -2520,6 +2553,7 @@ mod tests {
                 tier: MotionTier::Off,
                 maximized: false,
                 size: (1040.0, 660.0),
+                arrow: false,
             }
         }
 
@@ -2563,6 +2597,10 @@ mod tests {
                 view: self.view,
                 show_pane_button: self.show_pane_button,
                 pane_button_name: "Pane",
+                new_tab_arrow: self.arrow.then_some(NewTabArrow {
+                    name: "New Tab in Profile",
+                    open: false,
+                }),
                 pane_list: self.list.map(|rows| PaneList {
                     rows,
                     look: LookTheme::Luneterm,
@@ -2719,6 +2757,87 @@ mod tests {
                 assert!(down.commands.is_empty() && up.commands.is_empty());
             }
         }
+    }
+
+    /// With a profile the strip's `+` is a split button: its main part is a plain new tab, its
+    /// arrow asks for the picker at the arrow and opens no tab; without one the shell asks for
+    /// neither.
+    #[test]
+    fn the_strips_arrow_asks_for_the_picker_and_its_plus_for_a_plain_tab() {
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
+        let bar = |arrow| PaneShell {
+            view: View::Bar,
+            inbox: false,
+            arrow,
+            ..PaneShell::pane(LINUX_CHROME)
+        };
+        // Two tabs of 108 with a gap of 5 from the strip's left end at 231; the `+` is 20 wide,
+        // 6 after them, and the arrow 14 after it.
+        let plus = (layout.strip.x + 227.0 + 10.0, 50.0);
+        let arrow = (layout.strip.x + 227.0 + 27.0, 50.0);
+        for with in [true, false] {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let (_, up) = bar(with).press(&mut store, &mut text, plus);
+            assert_eq!(up.tab_events, [TabEvent::New], "{with}");
+            assert_eq!(up.strip_menu, None, "{with}");
+        }
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = bar(true).press(&mut store, &mut text, arrow);
+        let rect = up.strip_menu.expect("the arrow asked");
+        assert!(rect.contains(arrow) && rect.w == 14.0, "{rect:?}");
+        assert!(down.tab_events.is_empty() && up.tab_events.is_empty());
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = bar(false).press(&mut store, &mut text, arrow);
+        assert_eq!((down.strip_menu, up.strip_menu), (None, None));
+    }
+
+    /// The pane footer's picker asks reach the app: a secondary click on the button with or
+    /// without a profile, the arrow's click only with one.
+    #[test]
+    fn the_panes_footer_picker_asks_reach_the_app() {
+        let scene = |arrow| PaneShell {
+            inbox: false,
+            list: Some(TWO_ROWS),
+            arrow,
+            ..PaneShell::pane(MACOS_CHROME)
+        };
+        // The button's whole rect, as its secondary click reports it.
+        let whole = |with| {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let secondary = |pressed| Event::PointerButton {
+                pos: NEW_TAB_POINT,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::default(),
+            };
+            let mut run = |events| scene(with).run(&mut store, &mut text, events);
+            run(vec![]);
+            run(vec![Event::PointerMoved { pos: NEW_TAB_POINT }]);
+            run(vec![]);
+            let asked: Vec<PaneEvent> = [true, false]
+                .into_iter()
+                .flat_map(|down| run(vec![secondary(down)]).pane_events)
+                .collect();
+            let [PaneEvent::ProfileMenu(at)] = asked[..] else {
+                panic!("{with}: {asked:?}");
+            };
+            at
+        };
+        let (with, without) = (whole(true), whole(false));
+        assert_eq!((with.x, without.x, with.w), (12.0, 12.0, without.w + 16.0));
+        // The arrow is the button's last 16: its click asks for the picker there, and without a
+        // profile nothing stands there.
+        let arrow = (with.right() - 8.0, NEW_TAB_POINT.1);
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = scene(true).press(&mut store, &mut text, arrow);
+        assert!(down.pane_events.is_empty(), "{:?}", down.pane_events);
+        let [PaneEvent::ProfileMenu(at)] = up.pane_events[..] else {
+            panic!("{:?}", up.pane_events);
+        };
+        assert_eq!((at.w, at.right()), (16.0, with.right()));
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = scene(false).press(&mut store, &mut text, arrow);
+        assert!(down.pane_events.is_empty() && up.pane_events.is_empty());
     }
 
     /// A row dragged onto the footer's New Tab button and released there makes no tab: it drops at
@@ -3142,6 +3261,7 @@ mod tests {
                 tier: MotionTier::Off,
                 maximized: false,
                 size: (1040.0, 660.0),
+                arrow: false,
             };
             for page_open in [false, true] {
                 let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
@@ -3614,6 +3734,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs: &tabs,
             active_tab: Some(1),
@@ -3870,6 +3991,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs: &tabs,
             active_tab: Some(1),
