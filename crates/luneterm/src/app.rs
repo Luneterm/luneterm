@@ -5214,6 +5214,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // A profile name still being typed in Settings is saved as leaving the page saves it.
+        self.flush_profile_name();
         // An update check or download in flight stops now; the worker is waited for last.
         self.update.cancel();
         // The saves below must not run at the idle class (Windows) while the window is in the
