@@ -5,9 +5,13 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::OFlag;
+use nix::sys::signal::{Signal, killpg};
 use nix::sys::termios::{self, LocalFlags, Termios};
+use nix::unistd::Pid;
 use portable_pty::{Child, MasterPty};
 
 use crate::RawMode;
@@ -72,6 +76,57 @@ pub(crate) fn foreground_process(master: &dyn MasterPty) -> Option<u32> {
     master
         .process_group_leader()
         .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// How long each of `SIGHUP` and `SIGTERM` gets before the next, stronger signal.
+pub(crate) const GRACE: Duration = Duration::from_millis(500);
+
+/// Ends what runs in the PTY: `SIGHUP`, then `SIGTERM` after [`GRACE`], then `SIGKILL` after
+/// another, each sent to the shell's process group and to `foreground` (the terminal's
+/// foreground group, read before this call). It stops early once the shell has exited and the
+/// foreground group is empty, and it never reaps the shell (the caller's `wait` does).
+///
+/// The shell is a session and group leader (portable-pty calls `setsid`), so its pid is its
+/// group id. That id is only signalled while the shell is unreaped, when it cannot be reused.
+/// The foreground group is signalled only while it has members, which also keeps its id from
+/// being handed out again; the remaining race (the group empties and the id is reused within
+/// the second this runs) needs the pid space to wrap and is accepted. Background jobs in other
+/// groups get the shell's own hangup forwarding, as on a closed terminal elsewhere.
+pub(crate) fn terminate(child: &mut (dyn Child + Send + Sync), foreground: Option<u32>) {
+    let Some(shell) = child.process_id().and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    let own = nix::unistd::getpgrp().as_raw();
+    let group = |pgid: i32| (pgid > 1 && pgid != own).then(|| Pid::from_raw(pgid));
+    let shell_group = group(shell);
+    let foreground = foreground
+        .and_then(|pgid| i32::try_from(pgid).ok())
+        .filter(|&pgid| pgid != shell)
+        .and_then(group);
+    let mut shell_alive = || matches!(try_exit_code(child), Ok(None));
+    let has_members = |pgid: Pid| killpg(pgid, None).is_ok();
+
+    for signal in [Signal::SIGHUP, Signal::SIGTERM, Signal::SIGKILL] {
+        let shell_running = shell_alive();
+        if shell_running {
+            if let Some(pgid) = shell_group {
+                let _ = killpg(pgid, signal);
+            }
+        }
+        if let Some(pgid) = foreground {
+            let _ = killpg(pgid, signal);
+        }
+        if signal == Signal::SIGKILL || (!shell_running && !foreground.is_some_and(has_members)) {
+            return;
+        }
+        let deadline = Instant::now() + GRACE;
+        while Instant::now() < deadline {
+            if !shell_alive() && !foreground.is_some_and(has_members) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]

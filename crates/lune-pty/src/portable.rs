@@ -53,9 +53,13 @@ const MAX_CELLS: u16 = i16::MAX as u16;
 ///   `ComSpec` would run an executable planted there. A bare name is searched only in absolute,
 ///   non-empty entries of the child's `PATH` (with `PATHEXT` entries that start with `.`; `.EXE`
 ///   if unset); a path with directories must be absolute. Anything else fails with `NotFound`.
-/// - Dropping a [`Pty`] never blocks: an unfinished child is killed (Unix: `SIGHUP`, then
-///   `SIGKILL` after up to 200 ms; Windows: `TerminateProcess`) and reaped on a detached thread,
-///   which also closes the PTY.
+/// - Dropping a [`Pty`] never blocks: an unfinished child is ended and reaped on a detached
+///   thread, which then closes the PTY. Unix: `SIGHUP`, `SIGTERM` after 500 ms, `SIGKILL` after
+///   another 500 ms, each to the shell's process group and to the terminal's foreground group
+///   (so a foreground job that ignores hangups, in a group of its own, ends too); Windows:
+///   `TerminateProcess`. **Unix: keep reading the taken reader to EOF after the drop.** The
+///   shell is a session leader, and its exit waits for the tty's output to drain; with nobody
+///   reading, it never finishes, the reap thread never returns and the master stays open.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PortablePtyBackend;
 
@@ -219,6 +223,20 @@ impl Read for PtyReader {
     }
 }
 
+/// Reads `reader` to EOF on a thread of its own, so a session leader's exit, which waits for the
+/// tty's output to drain, can finish. Without the thread the reader is dropped unread.
+#[cfg(unix)]
+fn drain(reader: Option<PtyReader>) {
+    if let Some(mut reader) = reader {
+        let _ = thread::Builder::new()
+            .name("lune-pty-drain".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+            });
+    }
+}
+
 #[cfg(windows)]
 type Master = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 #[cfg(not(windows))]
@@ -340,6 +358,9 @@ impl Pty for PortablePty {
 impl Drop for PortablePty {
     fn drop(&mut self) {
         let exited = matches!(self.try_exit_code(), Ok(Some(_)));
+        // Read while the master is still ours: the job the user sees, often in its own group.
+        #[cfg(unix)]
+        let foreground = self.foreground_process();
         let mut child = self.child.take();
         #[cfg(windows)]
         let master = Arc::clone(&self.master);
@@ -351,12 +372,21 @@ impl Drop for PortablePty {
         let writer = std::mem::replace(&mut self.writer, PtyWriter::new(Box::new(io::sink())));
 
         let reap = move || {
+            // A reader never taken is read to EOF, as the host must do with a taken one.
+            #[cfg(unix)]
+            drain(reader);
             if !exited {
                 if let Some(child) = child.as_mut() {
+                    #[cfg(unix)]
+                    crate::unix::terminate(child.as_mut(), foreground);
+                    #[cfg(not(unix))]
                     let _ = child.kill();
+                    // On Unix this returns only if the taken reader is still being read: a
+                    // session leader's exit waits for the tty's output to drain (the type's docs).
                     let _ = child.wait();
                 }
             }
+            #[cfg(not(unix))]
             drop(reader);
             drop(writer);
             #[cfg(windows)]

@@ -37,7 +37,7 @@ are checked by `scripts/build-lunepack.{sh,ps1}`, not by this script ("Updates" 
 
 ## lune-ui (toolkit)
 
-The app and `lune-termview` use **luneui** (`https://github.com/lune-rs/luneui`, formerly luneui-rs; `lune-ui` 0.8.0, tag `v0.8.0`: `core`,
+The app and `lune-termview` use **luneui** (`https://github.com/lune-rs/luneui`, formerly luneui-rs; `lune-ui` 0.8.2, tag `v0.8.2`: `core`,
 `wgpu`, `winit`, `platform` crates behind one facade): its module map and component catalogue are in
 that repo's `docs/architecture.md` and `docs/components/INDEX.md`. What Luneterm found while being
 its first real consumer, and the two components it owes evidence for, is in
@@ -151,6 +151,15 @@ the grid (in the app, `session::apply_update` from the engine thread's Updates; 
 backend outside this crate, and the session's fake PTY, build one), as are `restrict_dll_search()`
 and `conpty_build()` (D17, below).
 
+- **Teardown:** dropping a `Pty` never blocks; a detached thread ends the child, reaps it, then
+  closes the PTY. Unix: `SIGHUP`, `SIGTERM` after 500 ms, `SIGKILL` after another 500 ms, each to
+  the shell's process group and to the terminal's foreground group (read before the drop), so a
+  foreground job that ignores hangups in a group of its own ends too; it stops early once the
+  shell has exited and the foreground group is empty. Background jobs in other groups get the
+  shell's own hangup forwarding. The host must keep reading a taken reader to EOF after the drop
+  (a reader never taken is drained by the crate): the shell is a session leader, and its exit
+  waits for the tty's output to drain. Windows: `TerminateProcess`. Tests: `tests/teardown.rs`,
+  the app's e2e case E16.
 - **Validation fails closed:** `columns` and `rows` must be 1..=32767, `cwd` an existing directory,
   and `args` need a `program`.
 - **Environment:** the child gets the inherited environment plus `SpawnOptions.env`; the crate
@@ -936,6 +945,7 @@ scroll, resize, clipboard gate) and takes `Update`s.
 | Writer queues | 64 KiB pending responses (the excess is dropped and counted), 1 MiB pending typed input, 2 pastes; a paste is written in 64 KiB pieces |
 | Caps | cols 2..=4096, rows 1..=2048, scrollback at most 100,000 (clamped, not rejected: the app computes the size itself) |
 | Exit | the output ends, then the exit status is polled every 20 ms for at most 1 s; `Session::close` joins the engine and writer so the `Pty` drop kills the child; the app waits at most 500 ms |
+| Close | after shutdown the reader keeps reading, and drops what it reads, until EOF: a Unix shell's exit waits for the tty's output to drain, so a reader that stopped would leave the closed tab's shell stuck in exit (`?Es`), its job blocked and the PTY master open (`lune-pty` "Teardown") |
 
 **Publish protocol (ledger 6).** Engine: `ui_ready = false`, store the Update in the mailbox, then
 `wake_pending.swap(true)` and call the waker only if the swap saw `false`. UI `take_update`: clear

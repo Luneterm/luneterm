@@ -918,7 +918,7 @@ fn pane_cue(
 }
 
 /// The running-command cue on a card with no strip. `cue_color` and `paint_busy` are copied from
-/// luneui-rs 8177b9d `crates/lune-ui-core/src/widgets/tab_strip.rs:232-239` and `:253-281`,
+/// luneui-rs 638703c `crates/lune-ui-core/src/widgets/tab_strip.rs:307-314` and `:328-356`,
 /// private there: drop the copy if luneui makes them public. The loop is the strip's
 /// ([`chrome::outline`]) with no tab's notch.
 mod card_cue {
