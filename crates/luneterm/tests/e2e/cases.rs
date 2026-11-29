@@ -130,6 +130,11 @@ pub(crate) const CASES: &[Case] = &[
         name: "program tabs",
         run: e15_program_tabs,
     },
+    Case {
+        id: "E16",
+        name: "closing a tab ends its processes",
+        run: e16_close_ends_the_tab,
+    },
 ];
 
 // ------------------------------------------------------------------------------- constants
@@ -2043,5 +2048,93 @@ fn e15_program_tabs() -> CaseResult {
         windows_program_tabs()
     } else {
         unix_program_tabs()
+    }
+}
+
+// ------------------------------------------------------------------------------- E16
+
+/// `ps`'s state letters for `pid`, or `None` once no such process exists.
+fn process_state(pid: u32) -> Result<Option<String>, String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("ps: {:?}", e.kind()))?;
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((!state.is_empty()).then_some(state))
+}
+
+/// Closing a tab ends what runs in it: a job-control shell whose foreground job ignores `SIGHUP`
+/// and `SIGTERM` and floods the tty (as a TUI restoring the tty on exit fills it). The shell must
+/// be reaped and the job gone. Run with `/bin/sh -m` and, where it exists, interactive zsh (with
+/// no rc files; zsh gives a `-c` job the terminal only when interactive). Before the fix the
+/// reader stopped at shutdown, so zsh's exit waited forever for the tty's output to drain
+/// (`?Es`), the job stayed blocked and the PTY master stayed open; and a foreground job that
+/// ignores hangups outlived any shell.
+fn e16_close_ends_the_tab() -> CaseResult {
+    if let Some(s) = unix_only() {
+        return s;
+    }
+    let mut shells = vec![("sh", "/bin/sh", vec!["-c"], "set -m")];
+    if Path::new("/bin/zsh").exists() {
+        shells.push(("zsh", "/bin/zsh", vec!["-f", "-i", "-c"], "setopt monitor"));
+    }
+    let mut report = Vec::new();
+    for (name, program, flags, monitor) in shells {
+        let took = close_ends_the_job(Path::new(program), &flags, monitor)
+            .map_err(|e| format!("{name}: {e}"))?;
+        report.push(format!("{name} {} ms", ms(took)));
+    }
+    ok(format!(
+        "shell reaped and job gone after the close: {}",
+        report.join(", ")
+    ))
+}
+
+/// One E16 run; how long after the close the shell was reaped and the job gone.
+fn close_ends_the_job(program: &Path, flags: &[&str], monitor: &str) -> Result<Duration, String> {
+    let file = fresh_temp_file("close-job")?;
+    // The trailing echo keeps the shell from exec'ing the job.
+    let script = format!(
+        r#"{monitor}
+sh -c 'trap "" HUP TERM; echo $$ > "$1"; while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done' job "$1"
+echo job-ended
+"#
+    );
+    let mut args = strs(flags);
+    args.extend([script, "shell".to_owned(), file.display().to_string()]);
+    let pty = spawn_pty(program, &args)?;
+    let shell = pty.process_id().ok_or("no shell pid")?;
+    let rig = Rig::start(pty, config(true))?;
+    let t0 = Instant::now();
+    let job = loop {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            break pid;
+        }
+        if t0.elapsed() > WAIT {
+            let _ = std::fs::remove_file(&file);
+            return Err("the job never wrote its pid".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_file(&file);
+    ensure(job != shell, || "the job is the shell".to_owned())?;
+    // Let the flood fill the tty's output queue.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let closed = Instant::now();
+    ensure(rig.close(), || "close timed out".to_owned())?;
+    loop {
+        let shell_state = process_state(shell)?;
+        // The job is reparented to init once the shell is gone; a zombie there is gone for us
+        // (a container's pid 1 may never reap it).
+        let job_state = process_state(job)?.filter(|s| !s.starts_with('Z'));
+        if shell_state.is_none() && job_state.is_none() {
+            return Ok(closed.elapsed());
+        }
+        ensure(closed.elapsed() < WAIT, || {
+            format!("after {WAIT:?}: shell {shell_state:?}, job {job_state:?}")
+        })?;
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -132,7 +132,9 @@ pub trait Pty: Send {
     /// Terminates the child. A no-op once its exit is known.
     fn kill(&mut self) -> io::Result<()>;
     /// Moves the blocking output reader out, for a dedicated read thread. `Ok(0)` from it means
-    /// EOF. Only once: a second call fails, and so does [`Pty::read`] afterwards.
+    /// EOF. Only once: a second call fails, and so does [`Pty::read`] afterwards. Unix: keep
+    /// reading it to EOF, also after the `Pty` is dropped, or the child's exit can wait forever
+    /// for its output to drain and the drop never reaps it or closes the PTY.
     fn take_reader(&mut self) -> io::Result<Box<dyn io::Read + Send>>;
     /// A writer for any thread; all writers share the one input stream.
     fn writer(&self) -> PtyWriter;
