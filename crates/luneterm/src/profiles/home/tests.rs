@@ -276,6 +276,9 @@ fn prepare_refuses_what_is_not_a_real_directory_and_names_no_path() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         // `profiles/<id>` as a link to a directory somewhere else.
         let cfg = s.dir("cfg2/profiles");
+        // As `prepare` makes it (0700): `create_dir_all` follows the umask, and under 002 a
+        // group-writable `profiles` is refused (Writable) before the link below is reached.
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700)).expect("chmod");
         let outside = s.dir("outside");
         symlink(&outside, cfg.join("p7k2m")).expect("link");
         assert_eq!(prepare(&s.path("cfg2"), &id("p7k2m")), Err(HomeError::Link));
