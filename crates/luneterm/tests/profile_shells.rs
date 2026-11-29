@@ -119,7 +119,10 @@ fn need(names: &[&str]) -> Option<PathBuf> {
 /// Runs `program args` with a clean environment and `HOME` at `home`; its stdout.
 fn run(program: &Path, args: &[&str], home: &Path, extra: &[(&str, &OsStr)]) -> String {
     let mut cmd = Command::new(program);
+    // The working directory is the home too: a child must not find the checkout's `.git` (in the
+    // container the worktree's `.git` file points at a path that does not exist, and git fails).
     cmd.args(args)
+        .current_dir(home)
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
