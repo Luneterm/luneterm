@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::persist::Json;
 use crate::spawn::Os;
+use crate::title::is_bidi_control;
 
 /// The characters of a generated id: no `i`, `l`, `o`, `u`, `0`, `1` (easy to misread).
 const ALPHABET: &[u8; 30] = b"abcdefghjkmnpqrstvwxyz23456789";
@@ -274,7 +275,8 @@ pub enum NameError {
     Empty,
     /// Over [`MAX_NAME_CHARS`] characters.
     TooLong,
-    /// Holds a control character.
+    /// Holds a control or bidi control character, or a line or paragraph separator (what the
+    /// group editor refuses).
     Control,
     /// "Default", whatever its case: that is the real home.
     Reserved,
@@ -317,7 +319,10 @@ pub fn basic_name(name: &str) -> Result<String, NameError> {
         Err(NameError::Empty)
     } else if name.chars().count() > MAX_NAME_CHARS {
         Err(NameError::TooLong)
-    } else if name.chars().any(char::is_control) {
+    } else if name
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         Err(NameError::Control)
     } else if name.to_lowercase() == "default" {
         Err(NameError::Reserved)

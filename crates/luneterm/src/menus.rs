@@ -49,6 +49,8 @@ pub enum MenuAction {
     NewTabInProfileMenu,
     /// Open the New Profile dialog.
     NewProfile,
+    /// Open Settings on the Profiles page.
+    ManageProfiles,
     /// A new tab in the profile at this position (1 is Default, the list follows; D14, D15).
     NewTabIn(usize),
     CollapseGroup,
@@ -93,6 +95,7 @@ impl MenuAction {
             MenuAction::AddToGroup(_) | MenuAction::NewTabIn(_) => return None,
             MenuAction::NewTabInProfileMenu => "menu.newTabInProfile",
             MenuAction::NewProfile => "menu.newProfile",
+            MenuAction::ManageProfiles => "menu.manageProfiles",
             MenuAction::RemoveFromGroup => "menu.removeFromGroup",
             MenuAction::EditGroup => "menu.editGroup",
             MenuAction::CloseGroup => "menu.closeGroup",
@@ -126,7 +129,10 @@ impl MenuAction {
             MenuAction::NewTabGroup | MenuAction::AddToGroupMenu | MenuAction::AddToNewGroup => {
                 Some(ICON_GROUP)
             }
-            MenuAction::AddToGroup(_) | MenuAction::NewTabIn(_) | MenuAction::NewProfile => None,
+            MenuAction::AddToGroup(_)
+            | MenuAction::NewTabIn(_)
+            | MenuAction::NewProfile
+            | MenuAction::ManageProfiles => None,
             MenuAction::NewTabInProfileMenu => Some(icon::ACCOUNT),
             MenuAction::RemoveFromGroup | MenuAction::Ungroup => Some(ICON_UNGROUP),
             MenuAction::EditGroup => Some(ICON_SYMBOL_COLOR),
@@ -496,11 +502,15 @@ fn actions(kind: MenuKind, groups: &MenuGroups) -> Vec<Option<MenuAction>> {
 }
 
 /// The rows of the profiles submenu for `count` profiles: Default (position 1), each profile, a
-/// separator and `New Profile...`.
+/// separator, `New Profile...` and `Manage Profiles...`.
 fn profile_actions(count: usize) -> Vec<Option<MenuAction>> {
     (1..=count + 1)
         .map(|n| Some(MenuAction::NewTabIn(n)))
-        .chain([SEPARATOR, Some(MenuAction::NewProfile)])
+        .chain([
+            SEPARATOR,
+            Some(MenuAction::NewProfile),
+            Some(MenuAction::ManageProfiles),
+        ])
         .collect()
 }
 
@@ -754,6 +764,7 @@ pub fn required_keys() -> Vec<String> {
         "menu.tab.name",
         "menu.group.name",
         "menu.more",
+        "menu.manageProfiles",
     ]
     .iter()
     .map(|k| (*k).to_owned())
@@ -885,6 +896,7 @@ mod tests {
             NewTabInGroup,
             NewTabInProfileMenu,
             NewProfile,
+            ManageProfiles,
             CollapseGroup,
             ExpandGroup,
             Ungroup,
@@ -1020,7 +1032,14 @@ mod tests {
         let m = profile_submenu(&two_profiles(), true);
         assert_eq!(
             texts(&m),
-            ["Default", "Work", "client B", "", "New Profile\u{2026}"]
+            [
+                "Default",
+                "Work",
+                "client B",
+                "",
+                "New Profile\u{2026}",
+                "Manage Profiles\u{2026}"
+            ]
         );
         assert_eq!(
             actions_of(&m),
@@ -1030,6 +1049,7 @@ mod tests {
                 Some(MenuAction::NewTabIn(3)),
                 None,
                 Some(MenuAction::NewProfile),
+                Some(MenuAction::ManageProfiles),
             ]
         );
         let hints: Vec<&str> = m.entries.iter().map(|e| e.shortcut.as_str()).collect();
@@ -1039,6 +1059,7 @@ mod tests {
                 "\u{2303}\u{2318}1",
                 "\u{2303}\u{2318}2",
                 "\u{2303}\u{2318}3",
+                "",
                 "",
                 ""
             ]
@@ -1057,6 +1078,7 @@ mod tests {
                 Some((Some([0xe0, 0x97, 0x5a]), "C")),
                 None,
                 None,
+                None,
             ]
         );
         assert!(m.has_marks());
@@ -1069,7 +1091,16 @@ mod tests {
         assert_eq!(m.action_at(3), None);
         // Without a profile: Default and the new one, there all the same.
         let none = profile_submenu(&MenuProfiles::default(), false);
-        assert_eq!(texts(&none), ["Default", "", "New Profile\u{2026}"]);
+        assert_eq!(
+            texts(&none),
+            [
+                "Default",
+                "",
+                "New Profile\u{2026}",
+                "Manage Profiles\u{2026}"
+            ]
+        );
+        assert_eq!(none.action_at(3), Some(MenuAction::ManageProfiles));
         assert_eq!(none.entries[0].shortcut, "Ctrl+Shift+1");
     }
 
@@ -1528,6 +1559,7 @@ mod tests {
             NewTabGroup,
             NewTabInProfileMenu,
             NewProfile,
+            ManageProfiles,
             NewTabIn(2),
             AddToGroupMenu,
             EditGroup,

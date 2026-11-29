@@ -91,17 +91,20 @@ const COMBO_GAP: f32 = 12.0;
 const COMBO_H: f32 = 32.0;
 /// A hint at the right of a sharing row.
 const HINT_MONO_LINE: f32 = 16.0;
+/// How much of a disabled swatch's colour shows.
+const DISABLED_ALPHA: f32 = 0.4;
 
 fn swatch_x(i: usize, x: f32) -> f32 {
     x + i as f32 * (SWATCH + SWATCH_GAP)
 }
 
-fn swatch_row_w() -> f32 {
+/// The width of the seven swatches in a row.
+pub(crate) fn swatch_row_w() -> f32 {
     swatch_x(ProfileColor::ALL.len() - 1, 0.0) + SWATCH
 }
 
 /// The words under the name's field for `problem`; `None` when there is nothing to say.
-fn name_hint(problem: Option<NameError>) -> Option<&'static str> {
+pub(crate) fn name_hint(problem: Option<NameError>) -> Option<&'static str> {
     match problem? {
         NameError::Empty => None,
         NameError::TooLong => Some("profile.new.error.tooLong"),
@@ -397,6 +400,7 @@ fn body(
     // The colours, and the mark the tabs will show.
     swatches(
         ui,
+        "profile",
         right,
         y + FIELD_Y + (FIELD_H - SWATCH) / 2.0,
         &mut draft.color,
@@ -458,10 +462,18 @@ fn preview(ui: &mut Ui<'_>, right: f32, y: f32, name: &str, color: ProfileColor)
 }
 
 /// The seven colours in a row from `(x, y)`: filled circles, the chosen one ringed, as the group
-/// editor's. A press, Space or Enter on one chooses it.
-fn swatches(ui: &mut Ui<'_>, x: f32, y: f32, chosen: &mut ProfileColor) {
+/// editor's. A press, Space or Enter on one chooses it; disabled they are faded and do nothing.
+/// `key` keeps the ids of two rows apart (the dialog can lie over the Profiles page, which has
+/// one too).
+pub(crate) fn swatches(
+    ui: &mut Ui<'_>,
+    key: &'static str,
+    x: f32,
+    y: f32,
+    chosen: &mut ProfileColor,
+) {
     let theme = *ui.theme();
-    let group = ui.id("profile-colors");
+    let group = ui.id((key, "colors"));
     let row = Rect::new(x, y, swatch_row_w(), SWATCH);
     let name = ui.tr("profile.new.colorLabel").to_owned();
     let node = Node::new(group, Role::RadioGroup, &name, row);
@@ -472,7 +484,7 @@ fn swatches(ui: &mut Ui<'_>, x: f32, y: f32, chosen: &mut ProfileColor) {
             .enumerate()
             .map(|(i, color)| {
                 let rect = Rect::new(swatch_x(i, x), y, SWATCH, SWATCH);
-                let id = ui.id(("profile-color", i));
+                let id = ui.id((key, "color", i));
                 let r = ui.interact(id, rect, Sense::CLICK_FOCUS);
                 // Both keys are taken whichever came: Enter must not also confirm the dialog.
                 let space = ui.consume_key(id, NamedKey::Space);
@@ -490,6 +502,11 @@ fn swatches(ui: &mut Ui<'_>, x: f32, y: f32, chosen: &mut ProfileColor) {
             let outer = rect.inset(-SWATCH_RING, -SWATCH_RING);
             let [red, green, blue] = color.rgb();
             let fill = [red, green, blue, 0xFF];
+            let fill = if r.enabled {
+                fill
+            } else {
+                with_alpha(fill, DISABLED_ALPHA)
+            };
             let p = ui.painter();
             p.fill(rect, SWATCH / 2.0, fill);
             if *chosen == color {
@@ -506,8 +523,12 @@ fn swatches(ui: &mut Ui<'_>, x: f32, y: f32, chosen: &mut ProfileColor) {
             if *chosen == color {
                 node.states.insert(State::Checked);
             }
-            node.states.insert(State::Focusable);
-            node.actions.insert(Action::Default);
+            if r.enabled {
+                node.states.insert(State::Focusable);
+                node.actions.insert(Action::Default);
+            } else {
+                node.states.insert(State::Disabled);
+            }
             ui.node(node);
         }
     });

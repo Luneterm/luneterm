@@ -83,9 +83,10 @@ use crate::persist::{
     restore_layout, snapshot,
 };
 use crate::profile_form::ProfileForm;
+use crate::profiles::blocks::{self, Item};
 use crate::profiles::create::{self, Draft};
 use crate::profiles::delete;
-use crate::profiles::home::RealPaths;
+use crate::profiles::home::{self, Outcome as FileOutcome, RealPaths, Why};
 use crate::profiles::{self, Choice, ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
@@ -96,7 +97,9 @@ use crate::session::{
     UpdateModes, view_range,
 };
 use crate::settings::{Effect, Settings, effects};
-use crate::settings_page::{PageState, PageView, Section, UpdateAsk};
+use crate::settings_page::{
+    self, PageState, PageView, ProfileAsk, ProfilesView, Section, UpdateAsk,
+};
 use crate::shell::UpdateToastKind;
 use crate::shell::{
     self, HOST, InboxButton, InboxList, Modal, ModalOut, ScrollView, StripTab, TAB_CLOSABLE,
@@ -921,6 +924,127 @@ impl NewTabSource {
         NewTabSource::UpdateRestart,
         NewTabSource::Duplicate,
     ];
+}
+
+/// What applying an ask of the Profiles page needs of the app (11.4).
+struct ProfileApply<'a> {
+    profiles: &'a mut Profiles,
+    outcomes: &'a mut HashMap<ProfileId, Outcomes>,
+    /// Without one nothing is made on disk.
+    config_dir: Option<&'a Path>,
+    real: Option<&'a RealPaths>,
+    os: Os,
+    /// Writes the list.
+    save: &'a dyn Fn(&Profiles),
+    /// Shows a folder in the system's file manager.
+    open: &'a dyn Fn(&Path) -> Result<(), OpenError>,
+}
+
+/// What an applied ask leaves for the app, which owns the window.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterAsk {
+    Nothing,
+    /// The model or a file changed: a new frame.
+    Changed,
+    Select(Choice),
+    NewDialog,
+    /// Ask the one question before the delete (10.4).
+    ConfirmDelete(ProfileId),
+    RevealFailed,
+}
+
+/// One ask of the Profiles page (11.4). A profile that is not listed, or is being deleted, takes
+/// none (11.3a). A sharing toggle updates the list, saves it, then prepares the profile's home
+/// and brings its dotfiles in line at once, keeping what happened to each file.
+fn apply_profile_ask(ask: &ProfileAsk, env: ProfileApply<'_>) -> AfterAsk {
+    let ProfileApply {
+        profiles,
+        outcomes,
+        config_dir,
+        real,
+        os,
+        save,
+        open,
+    } = env;
+    let target = match ask {
+        ProfileAsk::Select(choice) => return AfterAsk::Select(choice.clone()),
+        ProfileAsk::New => return AfterAsk::NewDialog,
+        ProfileAsk::SetNewTab(None) => {
+            profiles.set_new_tab(None);
+            save(profiles);
+            return AfterAsk::Changed;
+        }
+        ProfileAsk::SetNewTab(Some(id))
+        | ProfileAsk::Rename(id, _)
+        | ProfileAsk::Recolour(id, _)
+        | ProfileAsk::SetShare(id, ..)
+        | ProfileAsk::Reveal(id)
+        | ProfileAsk::Delete(id) => id,
+    };
+    let Some(share) = profiles.usable(target).map(|p| p.share) else {
+        return AfterAsk::Nothing;
+    };
+    let changed = match ask {
+        ProfileAsk::Delete(id) => return AfterAsk::ConfirmDelete(id.clone()),
+        ProfileAsk::Reveal(id) => {
+            let shown = config_dir
+                .and_then(|config| home::prepare(config, id).ok())
+                .is_some_and(|dir| open(&dir).is_ok());
+            return if shown {
+                AfterAsk::Nothing
+            } else {
+                AfterAsk::RevealFailed
+            };
+        }
+        ProfileAsk::Rename(id, name) => profiles.rename(id, name) == Ok(true),
+        ProfileAsk::Recolour(id, color) => profiles.recolour(id, *color),
+        ProfileAsk::SetNewTab(Some(id)) => profiles.set_new_tab(Some(id)),
+        ProfileAsk::SetShare(id, row, on) => {
+            let mut next = share;
+            next.set(*row, *on);
+            profiles.set_share(id, next)
+        }
+        ProfileAsk::Select(_) | ProfileAsk::New | ProfileAsk::SetNewTab(None) => false,
+    };
+    if !changed {
+        return AfterAsk::Nothing;
+    }
+    save(profiles);
+    if let ProfileAsk::SetShare(id, ..) = ask
+        && let Some(config) = config_dir
+        && let Some(share) = profiles.get(id).map(|p| p.share)
+    {
+        let done = match home::prepare(config, id) {
+            Ok(dir) => home::reconcile(&dir, share, real, os),
+            // The home cannot be made or checked: no file of it was changed.
+            Err(_) => unwritten(os),
+        };
+        outcomes.insert(id.clone(), done);
+    }
+    AfterAsk::Changed
+}
+
+/// Every target of every item, none of them written: what the page says when the profile's home
+/// cannot be prepared.
+fn unwritten(os: Os) -> Outcomes {
+    [Item::Shell, Item::Powershell, Item::Git]
+        .into_iter()
+        .flat_map(|item| blocks::targets(item, os))
+        .map(|t| {
+            let why = Why::Io(std::io::ErrorKind::Other);
+            (*t, FileOutcome::Skipped(why))
+        })
+        .collect()
+}
+
+/// The commit of a delete takes the profile out of the list: a page that shows it selects the row
+/// above (11.3a). `list` is as it was before the commit.
+fn move_selection_on_commit(selected: &mut Choice, list: &Profiles, message: &delete::Message) {
+    if let delete::Message::Committed(id) = message
+        && *selected == Choice::Profile(id.clone())
+    {
+        *selected = settings_page::selection_after_removal(list, id);
+    }
 }
 
 /// The profile a tab asked for by `source` runs in (D15): Duplicate keeps the active tab's
@@ -1859,6 +1983,7 @@ impl App {
 
     /// Opens the settings page on `section` (the app menu's `About` opens the About section).
     fn open_page(&mut self, section: Section) {
+        self.flush_profile_name();
         self.menu = None;
         self.restart_notice = false;
         self.page = Some(PageState::new(section, &self.settings));
@@ -1868,6 +1993,7 @@ impl App {
 
     /// Leaves the settings page; the notice goes with it.
     fn close_page(&mut self) {
+        self.flush_profile_name();
         if self.page.take().is_some() {
             self.restart_notice = false;
             self.flush_settings(true);
@@ -2095,6 +2221,7 @@ impl App {
                 | MenuAction::ShowSidePane
                 | MenuAction::HideSidePane
                 | MenuAction::NewProfile
+                | MenuAction::ManageProfiles
         ) {
             self.close_page();
         }
@@ -2129,6 +2256,7 @@ impl App {
             MenuAction::CopyCwd => self.copy_cwd(),
             MenuAction::Settings => self.open_page(Section::General),
             MenuAction::About => self.open_page(Section::About),
+            MenuAction::ManageProfiles => self.open_page(Section::Profiles),
             MenuAction::ShowSidePane => self.set_pane_shown(true),
             MenuAction::HideSidePane => self.set_pane_shown(false),
             MenuAction::Copy => {
@@ -2279,6 +2407,63 @@ impl App {
         }
     }
 
+    /// What the Profiles page asked, in order (11.4).
+    fn on_profile_asks(&mut self, asks: &[ProfileAsk]) {
+        for ask in asks {
+            let persist = &self.persist;
+            let after = apply_profile_ask(
+                ask,
+                ProfileApply {
+                    profiles: &mut self.profiles,
+                    outcomes: &mut self.profile_outcomes,
+                    config_dir: self.config_dir.as_deref(),
+                    real: self.real.as_ref(),
+                    os: Os::HOST,
+                    save: &|p| persist.save_profiles(p),
+                    open: &|dir| links::open::open_dir(dir),
+                },
+            );
+            match after {
+                AfterAsk::Nothing => {}
+                AfterAsk::Changed => self.request_redraw(),
+                AfterAsk::Select(choice) => {
+                    if let Some(page) = &mut self.page {
+                        page.profiles.selected = choice;
+                    }
+                    self.request_redraw();
+                }
+                AfterAsk::NewDialog => self.open_profile_dialog(),
+                AfterAsk::ConfirmDelete(id) => self.ask_delete_profile(&id),
+                AfterAsk::RevealFailed => {
+                    let message = self.stack.as_ref().map(|s| {
+                        s.renderer
+                            .strings()
+                            .tr("profile.page.revealFailed")
+                            .to_owned()
+                    });
+                    if let Some(message) = message {
+                        self.toasts.push(
+                            ToastSpec::new(ToastKind::Warning, message),
+                            self.start.elapsed(),
+                        );
+                    }
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// The name the Profiles page's field holds is saved before the page goes (11.3).
+    fn flush_profile_name(&mut self) {
+        let ask = self
+            .page
+            .as_mut()
+            .and_then(|p| p.profiles.flush_name(&self.profiles));
+        if let Some(ask) = ask {
+            self.on_profile_asks(std::slice::from_ref(&ask));
+        }
+    }
+
     // ------------------------------------------------------------------------------- the tabs
 
     /// The list of profiles changed (created, deleted): the shortcut tables follow its length. The
@@ -2348,7 +2533,6 @@ impl App {
     /// The one question before profile `id` is deleted (D12', 10.6): how many tabs close and the
     /// home folder that is erased. Nothing for Default (not a `ProfileId`), a profile not listed
     /// or one being deleted, and without a config directory or a window.
-    #[expect(dead_code, reason = "Settings > Profiles (step 11) calls it")]
     fn ask_delete_profile(&mut self, id: &ProfileId) {
         let (Some(config), Some(stack)) = (self.config_dir.as_deref(), &self.stack) else {
             return;
@@ -2468,6 +2652,10 @@ impl App {
     /// A message of the delete's worker (10.4, UI steps 4 and 6): the commit takes the profile
     /// out of the list and saves it; the end clears the mark and says what went wrong, if anything.
     fn on_profile_delete(&mut self, message: &delete::Message) {
+        if let Some(page) = &mut self.page {
+            // Before the commit takes the profile out of the list (11.3a).
+            move_selection_on_commit(&mut page.profiles.selected, &self.profiles, message);
+        }
         let strings = match &self.stack {
             Some(stack) => stack.renderer.strings().clone(),
             None => crate::strings::english(),
@@ -4096,6 +4284,13 @@ impl App {
                 restart: self.restart_notice,
                 focused: input.focused,
                 system_fonts: &stack.system_fonts,
+                profiles: ProfilesView {
+                    list: &self.profiles,
+                    outcomes: &self.profile_outcomes,
+                    config_dir: self.config_dir.as_deref(),
+                    real: self.real.as_ref(),
+                    os: Os::HOST,
+                },
             }),
             menu: menu_model.as_ref().map(|(m, model)| MenusDraw {
                 menu: MenuDraw::of(model, m.place, menu_name.as_deref().unwrap_or("")),
@@ -4201,6 +4396,8 @@ impl App {
             self.apply_settings(edited);
         }
         if let Some(out) = page_out {
+            // First: leaving the page below would drop what the frame asked of it.
+            self.on_profile_asks(&out.profiles);
             if let Some(ask) = out.update {
                 self.on_update_ask(ask);
             }
@@ -6973,6 +7170,323 @@ mod tests {
             (&app_menu, false),
         ] {
             assert_eq!(menu_is_moot(&s, menu), moot, "{:?}", menu.kind);
+        }
+    }
+
+    /// Step 11, 11.4: every ask of the Profiles page against a scratch config directory and a
+    /// scratch "real home". Nothing of the true home or config directory is read or written, and
+    /// no assertion prints a file's contents.
+    mod profiles_page {
+        use std::cell::{Cell, RefCell};
+        use std::fs;
+
+        use super::*;
+        use crate::profiles::{ProfileColor, Share, ShareRow};
+
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new(tag: &str) -> Scratch {
+                let dir = std::env::temp_dir()
+                    .join(format!("luneterm-page-{}-{tag}", std::process::id()));
+                assert!(!dir.exists(), "{} already exists", dir.display());
+                fs::create_dir_all(&dir).expect("scratch dir");
+                Scratch(dir.canonicalize().expect("canonical scratch"))
+            }
+
+            fn config(&self) -> PathBuf {
+                self.0.join("cfg")
+            }
+
+            fn real(&self) -> RealPaths {
+                let home = self.0.join("real");
+                fs::create_dir_all(&home).expect("real home");
+                RealPaths::detect(&self.config(), Some(home), None, None).expect("real paths")
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// The model and the sinks an ask is applied to.
+        struct World {
+            profiles: Profiles,
+            outcomes: HashMap<ProfileId, Outcomes>,
+            config: PathBuf,
+            real: Option<RealPaths>,
+            saves: Cell<usize>,
+            saved: RefCell<Option<Profiles>>,
+            opened: RefCell<Vec<PathBuf>>,
+            opens: Cell<bool>,
+        }
+
+        impl World {
+            fn new(s: &Scratch) -> World {
+                World {
+                    profiles: listed(&[("p7k2m", "Work"), ("q8r3n", "Play")]),
+                    outcomes: HashMap::new(),
+                    config: s.config(),
+                    real: Some(s.real()),
+                    saves: Cell::new(0),
+                    saved: RefCell::new(None),
+                    opened: RefCell::new(Vec::new()),
+                    opens: Cell::new(true),
+                }
+            }
+
+            fn apply(&mut self, ask: &ProfileAsk) -> AfterAsk {
+                let (saves, saved, opened, opens) =
+                    (&self.saves, &self.saved, &self.opened, &self.opens);
+                apply_profile_ask(
+                    ask,
+                    ProfileApply {
+                        profiles: &mut self.profiles,
+                        outcomes: &mut self.outcomes,
+                        config_dir: Some(&self.config),
+                        real: self.real.as_ref(),
+                        os: Os::HOST,
+                        save: &|p| {
+                            saves.set(saves.get() + 1);
+                            *saved.borrow_mut() = Some(p.clone());
+                        },
+                        open: &|dir| {
+                            opened.borrow_mut().push(dir.to_path_buf());
+                            if opens.get() {
+                                Ok(())
+                            } else {
+                                Err(OpenError::Failed(std::io::ErrorKind::NotFound))
+                            }
+                        },
+                    },
+                )
+            }
+
+            fn saved(&self) -> Profiles {
+                self.saved.borrow().clone().expect("saved")
+            }
+
+            fn home(&self, id: &ProfileId) -> PathBuf {
+                profiles::home_dir(&self.config, id)
+            }
+        }
+
+        fn work() -> ProfileId {
+            ProfileId::parse("p7k2m").expect("id")
+        }
+
+        #[test]
+        fn select_and_new_change_nothing_and_say_what_the_app_does() {
+            let s = Scratch::new("select");
+            let mut w = World::new(&s);
+            let choice = Choice::Profile(work());
+            assert_eq!(
+                w.apply(&ProfileAsk::Select(choice.clone())),
+                AfterAsk::Select(choice)
+            );
+            assert_eq!(w.apply(&ProfileAsk::New), AfterAsk::NewDialog);
+            assert_eq!(w.saves.get(), 0);
+            assert!(!w.config.join("profiles").exists(), "nothing made on disk");
+        }
+
+        #[test]
+        fn rename_and_recolour_save_the_list_and_a_refused_name_does_not() {
+            let s = Scratch::new("rename");
+            let mut w = World::new(&s);
+            let id = work();
+            assert_eq!(
+                w.apply(&ProfileAsk::Rename(id.clone(), "Client".to_owned())),
+                AfterAsk::Changed
+            );
+            assert_eq!(w.saved().get(&id).expect("listed").name, "Client");
+            for bad in ["", "play", "Default", "a\u{202E}b"] {
+                assert_eq!(
+                    w.apply(&ProfileAsk::Rename(id.clone(), bad.to_owned())),
+                    AfterAsk::Nothing,
+                    "{bad:?}"
+                );
+            }
+            assert_eq!(w.saves.get(), 1);
+            assert_eq!(
+                w.apply(&ProfileAsk::Recolour(id.clone(), ProfileColor::Purple)),
+                AfterAsk::Changed
+            );
+            assert_eq!(
+                w.saved().get(&id).expect("listed").color,
+                ProfileColor::Purple
+            );
+            assert_eq!(w.saves.get(), 2);
+        }
+
+        #[test]
+        fn a_sharing_toggle_saves_prepares_and_reconciles_at_once() {
+            let s = Scratch::new("share");
+            let mut w = World::new(&s);
+            let id = work();
+            let off = Share::default();
+            assert!(w.profiles.set_share(&id, off));
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Git, true)),
+                AfterAsk::Changed
+            );
+            assert!(w.saved().get(&id).expect("listed").share.git);
+            let gitconfig = w.home(&id).join(".gitconfig");
+            assert!(gitconfig.is_file(), "the block is written at once");
+            let done = w.outcomes.get(&id).expect("outcomes kept");
+            assert!(
+                done.iter()
+                    .any(|(t, o)| t.item == Item::Git && *o == FileOutcome::Written)
+            );
+            // Off again: the block, and the file it alone made, are gone.
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Git, false)),
+                AfterAsk::Changed
+            );
+            assert!(!w.saved().get(&id).expect("listed").share.git);
+            assert!(!gitconfig.exists());
+            assert!(
+                w.outcomes
+                    .get(&id)
+                    .expect("outcomes")
+                    .iter()
+                    .any(|(t, o)| t.item == Item::Git && *o == FileOutcome::Removed)
+            );
+            // The cloud flag is saved; it has no file.
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Cloud, true)),
+                AfterAsk::Changed
+            );
+            assert!(w.saved().get(&id).expect("listed").share.cloud);
+            assert_eq!(w.saves.get(), 3);
+        }
+
+        #[test]
+        fn a_home_that_cannot_be_prepared_saves_the_toggle_and_says_nothing_was_written() {
+            let s = Scratch::new("share-nohome");
+            let mut w = World::new(&s);
+            let id = work();
+            fs::create_dir_all(&w.config).expect("config");
+            fs::write(w.config.join("profiles"), b"x").expect("a file in the way");
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Git, true)),
+                AfterAsk::Changed
+            );
+            assert!(w.saved().get(&id).expect("listed").share.git);
+            let done = w.outcomes.get(&id).expect("outcomes");
+            assert!(!done.is_empty());
+            assert!(
+                done.iter()
+                    .all(|(_, o)| matches!(o, FileOutcome::Skipped(Why::Io(_))))
+            );
+        }
+
+        #[test]
+        fn use_for_new_tabs_marks_one_profile_or_default() {
+            let s = Scratch::new("newtab");
+            let mut w = World::new(&s);
+            let id = work();
+            assert_eq!(
+                w.apply(&ProfileAsk::SetNewTab(Some(id.clone()))),
+                AfterAsk::Changed
+            );
+            assert_eq!(w.saved().new_tab, Some(id.clone()));
+            assert_eq!(w.apply(&ProfileAsk::SetNewTab(None)), AfterAsk::Changed);
+            assert_eq!(w.saved().new_tab, None);
+        }
+
+        #[test]
+        fn reveal_prepares_the_home_and_opens_it() {
+            let s = Scratch::new("reveal");
+            let mut w = World::new(&s);
+            let id = work();
+            assert_eq!(w.apply(&ProfileAsk::Reveal(id.clone())), AfterAsk::Nothing);
+            assert_eq!(*w.opened.borrow(), [w.home(&id)]);
+            assert!(w.home(&id).is_dir(), "prepared before it is shown");
+            // The opener fails: said, not silent.
+            w.opens.set(false);
+            assert_eq!(
+                w.apply(&ProfileAsk::Reveal(id.clone())),
+                AfterAsk::RevealFailed
+            );
+            // A home that cannot be made is never opened.
+            let s2 = Scratch::new("reveal-nohome");
+            let mut w = World::new(&s2);
+            fs::create_dir_all(&w.config).expect("config");
+            fs::write(w.config.join("profiles"), b"x").expect("a file in the way");
+            assert_eq!(w.apply(&ProfileAsk::Reveal(id)), AfterAsk::RevealFailed);
+            assert!(w.opened.borrow().is_empty());
+        }
+
+        #[test]
+        fn an_ask_for_an_unlisted_or_deleting_profile_does_nothing() {
+            let s = Scratch::new("refused");
+            let mut w = World::new(&s);
+            let id = work();
+            assert!(w.profiles.mark_deleting(&id));
+            let unlisted = ProfileId::parse("zzzzz").expect("id");
+            for id in [id, unlisted] {
+                for ask in [
+                    ProfileAsk::Rename(id.clone(), "Other".to_owned()),
+                    ProfileAsk::Recolour(id.clone(), ProfileColor::Pink),
+                    ProfileAsk::SetShare(id.clone(), ShareRow::Git, true),
+                    ProfileAsk::SetNewTab(Some(id.clone())),
+                    ProfileAsk::Reveal(id.clone()),
+                    ProfileAsk::Delete(id.clone()),
+                ] {
+                    assert_eq!(w.apply(&ask), AfterAsk::Nothing, "{ask:?}");
+                }
+            }
+            assert_eq!(w.saves.get(), 0);
+            assert!(w.opened.borrow().is_empty());
+            assert!(!w.config.join("profiles").exists());
+        }
+
+        /// 11.4 and 11.3a: "Delete Profile..." asks first; the worker's commit takes the row out
+        /// and the selection moves to the row above; a refusal leaves it where it was.
+        #[test]
+        fn delete_asks_first_and_the_commit_moves_the_selection_up() {
+            let s = Scratch::new("delete");
+            let mut w = World::new(&s);
+            let play = ProfileId::parse("q8r3n").expect("id");
+            assert_eq!(
+                w.apply(&ProfileAsk::Delete(play.clone())),
+                AfterAsk::ConfirmDelete(play.clone())
+            );
+            assert_eq!(w.saves.get(), 0, "nothing changes before the answer");
+            // The answer: the same step the app takes, then a fake worker's messages.
+            let plan =
+                delete::begin::<u32>(&mut w.profiles, &play, &[], &w.config, w.real.as_ref());
+            assert!(matches!(plan, delete::Begin::Go { .. }), "{plan:?}");
+            let strings = crate::strings::english();
+            let mut selected = Choice::Profile(play.clone());
+            // A refusal: the row stays, and so does the selection.
+            let refused = delete::Message::Done {
+                id: play.clone(),
+                name: "Play".to_owned(),
+                tabs_closed: false,
+                done: delete::Done::NotDeleted(delete::NotDeleted::InUse),
+            };
+            move_selection_on_commit(&mut selected, &w.profiles, &refused);
+            delete::on_message(&mut w.profiles, &refused, &strings, None);
+            assert_eq!(selected, Choice::Profile(play.clone()));
+            assert!(w.profiles.get(&play).is_some() && !w.profiles.is_deleting(&play));
+            // The commit: the second row goes, the first profile is selected.
+            let committed = delete::Message::Committed(play.clone());
+            move_selection_on_commit(&mut selected, &w.profiles, &committed);
+            delete::on_message(&mut w.profiles, &committed, &strings, None);
+            assert!(w.profiles.get(&play).is_none());
+            assert_eq!(selected, Choice::Profile(work()));
+            // The first profile goes: the row above it is Default.
+            let committed = delete::Message::Committed(work());
+            move_selection_on_commit(&mut selected, &w.profiles, &committed);
+            delete::on_message(&mut w.profiles, &committed, &strings, None);
+            assert_eq!(selected, Choice::Default);
+            // A commit of another profile leaves the selection alone.
+            let mut other = Choice::Default;
+            move_selection_on_commit(&mut other, &listed(&[("p7k2m", "Work")]), &committed);
+            assert_eq!(other, Choice::Default);
         }
     }
 }

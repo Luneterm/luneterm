@@ -237,6 +237,24 @@ fn a_name_is_one_to_32_characters_after_trimming() {
     }
 }
 
+/// A name shows in the tab marks, the band and the OS title, so it refuses what the group editor
+/// refuses: the bidi controls that reorder text around it and the line and paragraph separators.
+#[test]
+fn a_name_refuses_the_characters_the_group_editor_refuses() {
+    let p = two();
+    let bidi = [0x061c, 0x200e, 0x200f]
+        .into_iter()
+        .chain(0x202a..=0x202e)
+        .chain(0x2066..=0x2069);
+    for c in bidi.chain([0x2028, 0x2029]).filter_map(char::from_u32) {
+        let bad = format!("Wo{c}rk 2");
+        assert_eq!(p.valid_name(&bad, None), Err(NameError::Control), "{bad:?}");
+        assert!(!crate::ctl::label_ok(&bad, MAX_NAME_CHARS), "{bad:?}");
+    }
+    // Not bidi controls: the zero-width joiner of emoji sequences stays.
+    assert!(p.valid_name("Dev \u{1F468}\u{200D}\u{1F4BB}", None).is_ok());
+}
+
 #[test]
 fn a_name_is_unique_whatever_the_case_and_never_default() {
     let p = two();

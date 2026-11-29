@@ -15,6 +15,7 @@
 //! The fonts are the window's, system fonts included (the demo has an emoji), so the PNGs are
 //! reproducible on one machine and may differ between machines.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -40,18 +41,20 @@ use crate::menus::{self, MenuGroups, MenuKind, MenuModel, MenuStep};
 use crate::notices::{Admit, Inbox, TOAST_LIFE, ToastSlots};
 use crate::pane::{self, PaneEvent, PaneList};
 use crate::profile_form::ProfileForm;
+use crate::profiles::blocks::{self, Item};
 use crate::profiles::create::{Draft, Start};
 use crate::profiles::delete;
+use crate::profiles::home::{Outcome, RealPaths, Why};
 use crate::profiles::{Choice, ProfileColor, ProfileId, Profiles, Share};
 use crate::render::{Content, InboxDraw, LinkTip, MenuDraw, MenusDraw, Renderer};
 use crate::settings::{DEFAULT_PANE_WIDTH, MAX_PANE_WIDTH, MIN_PANE_WIDTH};
 use crate::settings::{Settings, Theme};
-use crate::settings_page::{PageState, PageView, Section};
+use crate::settings_page::{PageState, PageView, ProfilesView, Section};
 use crate::shell::{
     CLOSE_SESSION_TITLE, Chrome, HOST, InboxButton, InboxList, Layout, Modal, NoticeTexts,
     ScrollView, StripTab, TAB_CLOSABLE, WINDOWS_CHROME, close_group_message, notice_toast,
 };
-use crate::spawn::{Os, SpawnFailure};
+use crate::spawn::{Os, Outcomes, SpawnFailure};
 use crate::tabs::{TabSet, confirm_message};
 use crate::update::{Unavailable, UpdateState};
 
@@ -211,6 +214,81 @@ struct PageScene {
     restart: bool,
     /// Where the update machinery is, as the About section shows it.
     update: UpdateScene,
+    /// What the Profiles section shows.
+    profiles: Option<ProfilesScene>,
+}
+
+/// The staged list a Profiles section scene shows: a fixed fake real home and config directory,
+/// nothing of which is read or made.
+#[derive(Debug, Clone, Copy)]
+struct ProfilesScene {
+    /// Whether `Work` and `Client` are listed, else no profile at all.
+    listed: bool,
+    /// The selected row, by the profile's name; `None` is Default.
+    selected: Option<&'static str>,
+    /// `.zshrc` of the selected profile was left alone: it is a link.
+    skipped: bool,
+    /// The selected profile is being deleted.
+    deleting: bool,
+}
+
+/// The real home and the config directory the Profiles scenes show.
+const DUMP_REAL_HOME: &str = "/Users/demo";
+const DUMP_CONFIG: &str = "/Users/demo/.luneterm";
+
+/// What a Profiles section scene stages.
+struct ProfilesStage {
+    list: Profiles,
+    outcomes: HashMap<ProfileId, Outcomes>,
+    real: RealPaths,
+    selected: Choice,
+}
+
+/// `scene`'s staging: `Work` (shell and PowerShell shared) and `Client` (nothing), or nobody.
+fn profiles_stage(scene: Option<ProfilesScene>) -> ProfilesStage {
+    let mut list = Profiles::default();
+    let mut outcomes = HashMap::new();
+    let mut selected = Choice::Default;
+    if let Some(scene) = scene {
+        let shared = [
+            ("p7k2m", "Work", ProfileColor::Teal, Share::recommended()),
+            ("q3vz8", "Client", ProfileColor::Orange, Share::default()),
+        ];
+        for (id, name, color, share) in shared.into_iter().filter(|_| scene.listed) {
+            let id = ProfileId::parse(id).expect("a staged id");
+            list.create(id.clone(), name, color, share)
+                .expect("a staged profile");
+            if scene.selected == Some(name) {
+                selected = Choice::Profile(id.clone());
+                if scene.skipped {
+                    let zshrc = blocks::targets(Item::Shell, Os::HOST)
+                        .iter()
+                        .find(|t| t.rel == [".zshrc"]);
+                    outcomes.insert(
+                        id.clone(),
+                        zshrc
+                            .map(|t| (*t, Outcome::Skipped(Why::Link)))
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                if scene.deleting {
+                    list.mark_deleting(&id);
+                }
+            }
+        }
+    }
+    ProfilesStage {
+        list,
+        outcomes,
+        real: RealPaths {
+            home: PathBuf::from(DUMP_REAL_HOME),
+            config: PathBuf::from(DUMP_REAL_HOME).join(".config"),
+            documents: None,
+            nested: false,
+        },
+        selected,
+    }
 }
 
 /// The update state an About scene shows (the app's [`UpdateState`], fixed so a dump is the same
@@ -659,6 +737,7 @@ const fn page(section: Section) -> Option<PageScene> {
         combo: None,
         restart: false,
         update: UpdateScene::NotInstalled,
+        profiles: None,
     })
 }
 
@@ -668,8 +747,45 @@ const fn with_update(section: Section, update: UpdateScene) -> Option<PageScene>
         combo: None,
         restart: false,
         update,
+        profiles: None,
     })
 }
+
+const fn profiles_page(
+    listed: bool,
+    selected: Option<&'static str>,
+    skipped: bool,
+    deleting: bool,
+) -> Option<PageScene> {
+    Some(PageScene {
+        section: Section::Profiles,
+        combo: None,
+        restart: false,
+        update: UpdateScene::NotInstalled,
+        profiles: Some(ProfilesScene {
+            listed,
+            selected,
+            skipped,
+            deleting,
+        }),
+    })
+}
+
+/// The wheel that brings the sharing rows of a profile's detail into view; then the pointer goes
+/// to the empty part of the nav column, so no row is hovered.
+const TO_SHARING: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_PAGE.0, OVER_PAGE.1)),
+    (2, Input::Wheel(OVER_PAGE.0, OVER_PAGE.1, -10.0)),
+    (3, Input::Move(EMPTY_NAV.0, EMPTY_NAV.1)),
+];
+/// The wheel to the end of the page, the pointer then off it as in [`TO_SHARING`].
+const TO_END: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_PAGE.0, OVER_PAGE.1)),
+    (2, Input::Wheel(OVER_PAGE.0, OVER_PAGE.1, -60.0)),
+    (3, Input::Move(EMPTY_NAV.0, EMPTY_NAV.1)),
+];
+/// A point of the nav column with nothing under it.
+const EMPTY_NAV: (f32, f32) = (110.0, 600.0);
 
 /// The system fonts the dumps' font combo offers: fixed, so a dump is the same on every machine.
 const DUMP_SYSTEM_FONTS: [&str; 3] = ["Cascadia Code", "JetBrains Mono", "Menlo"];
@@ -824,6 +940,44 @@ const SCENES: &[Scene] = &[
         ..BASE
     },
     Scene {
+        name: "settings-profiles@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Work"), false, false),
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-default@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, None, false, false),
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-none@2x.png",
+        tabs: FOUR,
+        page: profiles_page(false, None, false, false),
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-status@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Work"), true, false),
+        script: TO_SHARING,
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-scrolled@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Work"), false, false),
+        script: TO_END,
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-deleting@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Client"), false, true),
+        ..BASE
+    },
+    Scene {
         name: "settings-about@2x.png",
         tabs: FOUR,
         page: page(Section::About),
@@ -892,6 +1046,7 @@ const SCENES: &[Scene] = &[
             combo: Some(crate::settings::SettingId::Glass),
             restart: false,
             update: UpdateScene::NotInstalled,
+            profiles: None,
         }),
         ..BASE
     },
@@ -903,6 +1058,7 @@ const SCENES: &[Scene] = &[
             combo: Some(crate::settings::SettingId::Font),
             restart: false,
             update: UpdateScene::NotInstalled,
+            profiles: None,
         }),
         ..BASE
     },
@@ -914,6 +1070,7 @@ const SCENES: &[Scene] = &[
             combo: None,
             restart: true,
             update: UpdateScene::NotInstalled,
+            profiles: None,
         }),
         ..BASE
     },
@@ -2055,10 +2212,12 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             .collect();
     let page_settings = Settings::default().clamped();
     let mut edited = page_settings.clone();
+    let stage = profiles_stage(scene.page.and_then(|p| p.profiles));
     let mut page_state = scene.page.map(|p| {
         let mut state = PageState::new(p.section, &page_settings);
         state.combo = p.combo;
         state.update = p.update.state();
+        state.profiles.selected = stage.selected.clone();
         state
     });
     let selection = [SelectionRange {
@@ -2240,6 +2399,13 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 restart: scene.page.is_some_and(|p| p.restart),
                 focused: scene.focused,
                 system_fonts: &DUMP_SYSTEM_FONTS,
+                profiles: ProfilesView {
+                    list: &stage.list,
+                    outcomes: &stage.outcomes,
+                    config_dir: Some(Path::new(DUMP_CONFIG)),
+                    real: Some(&stage.real),
+                    os: Os::HOST,
+                },
             }),
             menu: model.as_ref().map(|m| MenusDraw {
                 menu: MenuDraw::of(m, place, strings.tr(m.name_key())),

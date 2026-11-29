@@ -1,32 +1,51 @@
-//! The settings page (plan M10 step 6): a nav column (Back, the three sections) on the card and the
-//! toolkit's `Ui::settings_page` for the content column. The page replaces the whole card while it
-//! is open. Every [`Settings`] field has a row here; the row's [`SettingId`] says what changing it
-//! does (`settings::Effect`), and the app applies that, not this module.
+//! The settings page (plan M10 step 6): a nav column (Back, the five sections) on the card and the
+//! toolkit's `Ui::settings_page` for the content column (which scrolls it). The page replaces the
+//! whole card while it is open. Every [`Settings`] field has a row here; the row's [`SettingId`]
+//! says what changing it does (`settings::Effect`), and the app applies that, not this module.
+//! The Profiles section (plan "profiles", step 11) is not settings: it edits the profile list
+//! through [`ProfileAsk`]s the app applies, and does no file work of its own.
 //!
 //! The model (sections, groups, rows, option lists, how a stepper steps) is plain data and
 //! functions, tested without a window; [`draw`] is the one function that touches the `Ui`.
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use lune_ui::access::{Action, Node, Role, State};
 use lune_ui::color::Rgba;
 use lune_ui::icon;
+use lune_ui::input::NamedKey;
 use lune_ui::paint::Rect;
 use lune_ui::scene::LayerId;
 use lune_ui::strings::{DisplayFormat, StringTable};
 use lune_ui::text::{Spec, Style};
-use lune_ui::ui::Ui;
-use lune_ui::widgets::button::ButtonKind;
+use lune_ui::theme::Theme as UiTheme;
+use lune_ui::ui::{RoveAxis, Sense, Ui, WidgetId};
+use lune_ui::widgets::button::{ButtonKind, ButtonOptions, button_width, button_width_with};
 use lune_ui::widgets::field::FieldOptions;
-use lune_ui::widgets::nav_item::NavEntry;
+use lune_ui::widgets::nav_item::{NavEntry, NavLook, NavState};
 use lune_ui::widgets::settings_page::SettingsPage;
 use lune_ui::widgets::stepper::StepRange;
 
 use crate::fonts;
+use crate::menus::{self, MenuAction};
 use crate::palettes::PALETTES;
+use crate::profile_form;
+use crate::profiles::blocks::{self, Item};
+use crate::profiles::create;
+use crate::profiles::home::{Outcome, RealPaths, Why};
+use crate::profiles::{
+    self, Choice, MARK_INK, NameError, Profile, ProfileColor, ProfileId, Profiles, Share, ShareRow,
+    mark_letter,
+};
 use crate::session::MAX_SCROLLBACK;
 use crate::settings::{
     BlurLevel, GlassStyle, MAX_FONT_SIZE, MAX_NAME_BYTES, MAX_SHELL_BYTES, MIN_FONT_SIZE, Motion,
     OutlineAnim, SettingId, Settings, Theme, WindowOpacity, text_ok,
 };
-use crate::shell::HOST_GLASS;
+use crate::shell::{HOST_GLASS, SWATCH};
+use crate::spawn::{Os, Outcomes};
 use crate::update::{Unavailable, UpdateState};
 
 /// The card's corner radius.
@@ -62,14 +81,16 @@ pub enum Section {
     General,
     Appearance,
     Terminal,
+    Profiles,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [
+    pub const ALL: [Section; 5] = [
         Section::General,
         Section::Appearance,
         Section::Terminal,
+        Section::Profiles,
         Section::About,
     ];
 
@@ -78,6 +99,7 @@ impl Section {
             Section::General => "settings.section.general",
             Section::Appearance => "settings.section.appearance",
             Section::Terminal => "settings.section.terminal",
+            Section::Profiles => "settings.section.profiles",
             Section::About => "settings.section.about",
         }
     }
@@ -311,13 +333,14 @@ static GENERAL: [Group; 2] = [
 /// (drawn by [`about`]).
 static ABOUT: [Group; 0] = [];
 
-/// The groups of a section (the About section has none: it is text and the update check).
+/// The groups of a section (About has none: it is text and the update check; Profiles has none:
+/// it draws the profile list and the selected one's detail).
 pub fn groups(section: Section) -> &'static [Group] {
     match section {
         Section::General => &GENERAL,
         Section::Appearance => &APPEARANCE,
         Section::Terminal => &TERMINAL,
-        Section::About => &ABOUT,
+        Section::About | Section::Profiles => &ABOUT,
     }
 }
 
@@ -734,6 +757,7 @@ pub fn required_keys() -> Vec<String> {
         keys.push(name.to_owned());
         keys.push(license.to_owned());
     }
+    keys.extend(profile_keys());
     keys
 }
 
@@ -794,6 +818,965 @@ impl PageLayout {
     }
 }
 
+// ------------------------------------------------------------------------------ the Profiles model
+
+/// What the Profiles section is drawn from; the app lends it, the page reads it only.
+#[derive(Clone, Copy)]
+pub struct ProfilesView<'a> {
+    pub list: &'a Profiles,
+    /// What the last `reconcile` did to each target of a profile's dotfiles.
+    pub outcomes: &'a HashMap<ProfileId, Outcomes>,
+    /// The app's config directory (the profile homes are under it); `None` without one.
+    pub config_dir: Option<&'a Path>,
+    /// The real home (D23); `None` when it could not be told.
+    pub real: Option<&'a RealPaths>,
+    pub os: Os,
+}
+
+impl std::fmt::Debug for ProfilesView<'_> {
+    /// A count only: names and paths are the user's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfilesView")
+            .field("profiles", &self.list.list.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the Profiles section asks of the app (11.4). The page does no file work: the app applies
+/// each ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileAsk {
+    /// A row of the list was chosen.
+    Select(Choice),
+    /// "New Profile…".
+    New,
+    /// The name field was saved: a name the rules accept, other than the saved one.
+    Rename(ProfileId, String),
+    Recolour(ProfileId, ProfileColor),
+    /// A sharing toggle: the row and its new state.
+    SetShare(ProfileId, ShareRow, bool),
+    /// "Use for new tabs": the profile, or `None` for Default.
+    SetNewTab(Option<ProfileId>),
+    /// Show the profile's home folder in the system's file manager.
+    Reveal(ProfileId),
+    /// "Delete Profile…".
+    Delete(ProfileId),
+}
+
+/// What the Profiles section remembers between frames.
+#[derive(Debug, Clone)]
+pub struct ProfilesState {
+    /// The selected row.
+    pub selected: Choice,
+    /// The name field of the selected profile.
+    name: Option<NameEdit>,
+}
+
+impl Default for ProfilesState {
+    fn default() -> ProfilesState {
+        ProfilesState {
+            selected: Choice::Default,
+            name: None,
+        }
+    }
+}
+
+/// The name field's text, and what it started from.
+#[derive(Clone)]
+struct NameEdit {
+    id: ProfileId,
+    /// The saved name the text started from, or the one last asked for.
+    source: String,
+    text: String,
+    /// The field had the keyboard in the last frame it was drawn.
+    focused: bool,
+}
+
+impl std::fmt::Debug for NameEdit {
+    /// The text is what the user types: not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NameEdit").finish_non_exhaustive()
+    }
+}
+
+impl ProfilesState {
+    /// The name field of profile `p`, holding its saved name unless an edit of it is under way.
+    fn name_edit(&mut self, p: &Profile) -> &mut NameEdit {
+        let current = matches!(&self.name, Some(e) if e.id == p.id && e.source == p.name);
+        if !current {
+            self.name = None;
+        }
+        self.name.get_or_insert_with(|| NameEdit {
+            id: p.id.clone(),
+            source: p.name.clone(),
+            text: p.name.clone(),
+            focused: false,
+        })
+    }
+
+    /// The page is left: what the name field holds is asked for, and the field forgets the
+    /// keyboard.
+    pub fn leave(&mut self, list: &Profiles) -> Option<ProfileAsk> {
+        let ask = self.flush_name(list);
+        self.name = None;
+        ask
+    }
+
+    /// The rename the name field's edit asks for, if it is one the rules accept and differs from
+    /// the saved name. Called on Enter, when the field loses the keyboard, and before the edit is
+    /// dropped (another row, another section, the page closing). A name the rules refuse asks
+    /// nothing and stays in the field, marked.
+    pub fn flush_name(&mut self, list: &Profiles) -> Option<ProfileAsk> {
+        let edit = self.name.as_mut()?;
+        let saved = list.usable(&edit.id)?;
+        if edit.text == saved.name {
+            return None;
+        }
+        let name = list.valid_name(&edit.text, Some(&edit.id)).ok()?;
+        edit.source.clone_from(&name);
+        edit.text.clone_from(&name);
+        (name != saved.name).then(|| ProfileAsk::Rename(edit.id.clone(), name))
+    }
+}
+
+/// The rows of the list, in order: Default, then each profile.
+fn list_choices(list: &Profiles) -> Vec<Choice> {
+    std::iter::once(Choice::Default)
+        .chain(list.list.iter().map(|p| Choice::Profile(p.id.clone())))
+        .collect()
+}
+
+/// The selection `step` rows from `from` (Up is -1, Down 1), kept inside the list.
+fn selection_step(list: &Profiles, from: &Choice, step: isize) -> Choice {
+    let rows = list_choices(list);
+    let at = rows.iter().position(|c| c == from).unwrap_or(0);
+    let to = at.saturating_add_signed(step).min(rows.len() - 1);
+    rows[to].clone()
+}
+
+/// Where the selection goes when profile `removed` leaves the list (11.3a): the row above it.
+/// Called with the list as it was before the removal.
+pub fn selection_after_removal(list: &Profiles, removed: &ProfileId) -> Choice {
+    selection_step(list, &Choice::Profile(removed.clone()), -1)
+}
+
+/// What a profile's list row says about its sharing: the rows of this system that are on (11.2).
+fn share_summary(strings: &StringTable, share: Share, os: Os) -> String {
+    let rows = ShareRow::shown(os);
+    let on = rows.iter().filter(|r| share.get(**r)).count();
+    if on == 0 {
+        strings.tr("profile.page.sharesNone").to_owned()
+    } else {
+        strings.tr_fmt("profile.page.shares", &[&on, &rows.len()], &DisplayFormat)
+    }
+}
+
+/// The file item a sharing row writes blocks for; the cloud row has none (D5).
+fn row_item(row: ShareRow) -> Option<Item> {
+    match row {
+        ShareRow::Shell => Some(Item::Shell),
+        ShareRow::Powershell => Some(Item::Powershell),
+        ShareRow::Git => Some(Item::Git),
+        ShareRow::Cloud => None,
+    }
+}
+
+/// A target's path in the profile home, as the system writes it.
+fn file_name(rel: &[&str], os: Os) -> String {
+    rel.join(if os == Os::Windows { "\\" } else { "/" })
+}
+
+/// A line under a sharing row: its words, and the file named in them (drawn in the mono face).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusLine {
+    text: String,
+    file: Option<String>,
+}
+
+/// The line under a sharing row (11.5): why its file was left alone, for the first skipped target
+/// of the row's item; from a Luneterm started inside a profile (D23), that sharing cannot be
+/// changed. `None` for the cloud row and when nothing was skipped.
+fn row_status(
+    strings: &StringTable,
+    row: ShareRow,
+    outcomes: Option<&Outcomes>,
+    nested: bool,
+    os: Os,
+) -> Option<StatusLine> {
+    let item = row_item(row)?;
+    let nested_line = || StatusLine {
+        text: strings.tr("profile.page.status.nested").to_owned(),
+        file: None,
+    };
+    if nested {
+        return Some(nested_line());
+    }
+    let (target, why) = outcomes?.iter().find_map(|(t, o)| match o {
+        Outcome::Skipped(why) if t.item == item => Some((t, *why)),
+        _ => None,
+    })?;
+    let key = match why {
+        Why::Nested => return Some(nested_line()),
+        Why::Link => "profile.page.status.link",
+        Why::NotAFile => "profile.page.status.notFile",
+        Why::TooLarge => "profile.page.status.tooLarge",
+        Why::Damaged => "profile.page.status.damaged",
+        Why::NotOwned | Why::BadPath | Why::Io(_) => "profile.page.status.failed",
+    };
+    let file = file_name(target.rel, os);
+    Some(StatusLine {
+        text: strings.tr_fmt(key, &[&file], &DisplayFormat),
+        file: Some(file),
+    })
+}
+
+/// The title of a sharing row (the New Profile dialog's).
+fn share_title_key(row: ShareRow) -> &'static str {
+    match row {
+        ShareRow::Shell => "profile.share.shell",
+        ShareRow::Powershell => "profile.share.powershell",
+        ShareRow::Git => "profile.share.git",
+        ShareRow::Cloud => "profile.share.cloud",
+    }
+}
+
+/// The string of the button that shows a home folder.
+fn reveal_key(os: Os) -> &'static str {
+    match os {
+        Os::Macos => "profile.page.reveal.macos",
+        Os::Windows => "profile.page.reveal.windows",
+        Os::Linux => "profile.page.reveal.linux",
+    }
+}
+
+/// Every string key the Profiles section asks for.
+fn profile_keys() -> Vec<String> {
+    let mut keys: Vec<String> = [
+        "profile.page.intro",
+        "profile.page.list",
+        "profile.page.defaultHome",
+        "profile.page.sharesNone",
+        "profile.page.shares",
+        "profile.page.deleting",
+        "profile.page.defaultText",
+        "profile.page.name.title",
+        "profile.page.name.desc",
+        "profile.page.name.empty",
+        "profile.page.color.title",
+        "profile.page.color.desc",
+        "profile.page.home.title",
+        "profile.page.revealFailed",
+        "profile.page.newTab.title",
+        "profile.page.newTab.desc",
+        "profile.page.shared.title",
+        "profile.page.shared.desc",
+        "profile.page.cloud.desc",
+        "profile.page.git.note",
+        "profile.page.ssh",
+        "profile.page.delete",
+        "profile.page.status.link",
+        "profile.page.status.notFile",
+        "profile.page.status.tooLarge",
+        "profile.page.status.damaged",
+        "profile.page.status.failed",
+        "profile.page.status.nested",
+    ]
+    .iter()
+    .map(|k| (*k).to_owned())
+    .collect();
+    keys.extend(
+        [Os::Macos, Os::Windows, Os::Linux]
+            .into_iter()
+            .map(|os| reveal_key(os).to_owned()),
+    );
+    keys
+}
+
+// ------------------------------------------------------------------------- the Profiles drawing
+
+/// Where the intro starts under the page's title; between two cards, and over the delete button.
+const INTRO_Y: f32 = 32.0;
+const PROFILE_CARD_GAP: f32 = 16.0;
+/// A detail card: the heading's top, where its content starts, the side inset of its text, and
+/// under the last row.
+const HEADING_Y: f32 = 14.0;
+const BODY_Y: f32 = 44.0;
+const BODY_X: f32 = 16.0;
+const BODY_END: f32 = 6.0;
+/// The list card's padding, a row's height, radius and side padding.
+const LIST_PAD: f32 = 6.0;
+const LIST_ROW_H: f32 = 52.0;
+const LIST_ROW_RADIUS: f32 = 7.0;
+const LIST_ROW_PAD: f32 = 10.0;
+/// A list row's mark, its radius and the gap to the text; between the name and the path; the gap
+/// the path keeps from the summary.
+const LIST_MARK: f32 = 22.0;
+const LIST_MARK_RADIUS: f32 = 6.0;
+const LIST_MARK_GAP: f32 = 12.0;
+const PATH_GAP: f32 = 3.0;
+const SUMMARY_GAP: f32 = 16.0;
+/// The mono face's line height.
+const MONO_LINE: f32 = 16.0;
+/// Between a description and its status line, and between the field and its error.
+const UNDER_GAP: f32 = 4.0;
+
+/// The style of the pages' descriptions (the setting rows' text).
+fn desc_style(theme: &UiTheme) -> Style {
+    Style::ui(theme.font_s + 0.5, theme.fg_secondary)
+}
+
+/// The mono face in the quiet colour: paths and file names.
+fn mono_style(theme: &UiTheme) -> Style {
+    Style::mono(theme.font_s, MONO_LINE, theme.fg_tertiary)
+}
+
+/// A profile's home as shown: the real home as `~` (empty without a config directory).
+fn profile_home_text(view: ProfilesView<'_>, id: &ProfileId) -> String {
+    let Some(config) = view.config_dir else {
+        return String::new();
+    };
+    let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+    let real = view.real.map(|r| r.home.as_path());
+    create::tilde(&profiles::home_dir(&config, id), real)
+}
+
+/// The files a file item writes, by their own names, once each.
+fn files_text(item: Item, os: Os) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for target in blocks::targets(item, os) {
+        if let Some(name) = target.rel.last()
+            && !names.contains(name)
+        {
+            names.push(name);
+        }
+    }
+    names.join(" ")
+}
+
+/// One row of the list.
+struct ListRow {
+    choice: Choice,
+    name: String,
+    path: String,
+    /// What it shares, or that it is being deleted; Default says nothing.
+    summary: String,
+    /// The mark's colour and letter; Default has neither (a dashed outline).
+    color: Option<[u8; 3]>,
+    letter: Option<char>,
+}
+
+fn list_rows(strings: &StringTable, view: ProfilesView<'_>) -> Vec<ListRow> {
+    let home = view
+        .real
+        .map_or_else(|| "~".to_owned(), |r| r.home.display().to_string());
+    let default = ListRow {
+        choice: Choice::Default,
+        name: strings.tr("profile.default").to_owned(),
+        path: strings.tr_fmt("profile.page.defaultHome", &[&home], &DisplayFormat),
+        summary: String::new(),
+        color: None,
+        letter: None,
+    };
+    std::iter::once(default)
+        .chain(view.list.list.iter().map(|p| ListRow {
+            choice: Choice::Profile(p.id.clone()),
+            name: p.name.clone(),
+            path: profile_home_text(view, &p.id),
+            summary: if view.list.is_deleting(&p.id) {
+                strings.tr("profile.page.deleting").to_owned()
+            } else {
+                share_summary(strings, p.share, view.os)
+            },
+            color: Some(p.color.rgb()),
+            letter: mark_letter(&p.name),
+        }))
+        .collect()
+}
+
+/// The points of a rounded square's outline, four chords to a corner (the dashed mark's path).
+fn rounded_points(r: Rect, radius: f32) -> Vec<[f32; 2]> {
+    const CHORDS: usize = 4;
+    let k = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    let corners = [
+        (r.right() - k, r.y + k, -std::f32::consts::FRAC_PI_2),
+        (r.right() - k, r.bottom() - k, 0.0),
+        (r.x + k, r.bottom() - k, std::f32::consts::FRAC_PI_2),
+        (r.x + k, r.y + k, std::f32::consts::PI),
+    ];
+    corners
+        .into_iter()
+        .flat_map(|(cx, cy, start)| {
+            (0..=CHORDS).map(move |i| {
+                let a = start + std::f32::consts::FRAC_PI_2 * i as f32 / CHORDS as f32;
+                [cx + k * a.cos(), cy + k * a.sin()]
+            })
+        })
+        .collect()
+}
+
+/// A list row's mark in `r`: the menus' at the list's size, filled with its letter, or the dashed
+/// outline of Default.
+fn list_mark(ui: &mut Ui<'_>, r: Rect, color: Option<[u8; 3]>, letter: Option<char>) {
+    let theme = *ui.theme();
+    let Some([red, green, blue]) = color else {
+        // The stroke is centred on its path, so the outline sits half a pixel inside.
+        let path = Rect::new(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+        ui.painter().dash(
+            &rounded_points(path, LIST_MARK_RADIUS - 0.5),
+            true,
+            1.0,
+            2.0,
+            2.0,
+            theme.menu_text_quaternary,
+        );
+        return;
+    };
+    ui.painter()
+        .fill(r, LIST_MARK_RADIUS, [red, green, blue, 0xFF]);
+    if let Some(letter) = letter {
+        let [r_, g_, b_] = MARK_INK;
+        let spec = Spec::plain(
+            letter.to_string(),
+            Style::ui(theme.font_s, [r_, g_, b_, 0xFF]).medium(),
+        );
+        ui.painter().text_centered(&spec, r);
+    }
+}
+
+/// A card's ring over `x`, from `y` to `bottom` (a group's look).
+fn card_ring(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, bottom: f32) {
+    let theme = *ui.theme();
+    ui.painter().ring(
+        Rect::new(x, y, w, bottom - y),
+        CARD_RADIUS,
+        1.0,
+        theme.border,
+        false,
+    );
+}
+
+/// A card's heading, as a group's header (a long profile name is cut).
+fn card_heading(ui: &mut Ui<'_>, text: &str, x: f32, y: f32, w: f32) {
+    let theme = *ui.theme();
+    let spec = Spec::plain(text, Style::ui(theme.font_m, theme.fg_primary).medium());
+    let p = ui.painter();
+    let spec = p.elide(&spec, (w - 2.0 * BODY_X).max(0.0));
+    p.text(&spec, x + BODY_X, y + HEADING_Y);
+}
+
+/// A paragraph at `(x, y)` wrapped to `w`; returns its height.
+fn paragraph(ui: &mut Ui<'_>, text: &str, x: f32, y: f32, w: f32) -> f32 {
+    let theme = *ui.theme();
+    let spec = Spec::plain(text, desc_style(&theme)).wrapped(w);
+    ui.painter().text(&spec, x, y).1
+}
+
+/// The list card at `(x, y)`: Default, the profiles and "New Profile…". Returns its bottom.
+#[allow(clippy::too_many_arguments)]
+fn profile_list(
+    ui: &mut Ui<'_>,
+    strings: &StringTable,
+    view: ProfilesView<'_>,
+    selected: &Choice,
+    x: f32,
+    y: f32,
+    w: f32,
+    out: &mut PageOut,
+) -> f32 {
+    let theme = *ui.theme();
+    let rows = list_rows(strings, view);
+    let rects: Vec<Rect> = (0..rows.len())
+        .map(|i| {
+            Rect::new(
+                x + LIST_PAD,
+                y + LIST_PAD + i as f32 * LIST_ROW_H,
+                w - 2.0 * LIST_PAD,
+                LIST_ROW_H,
+            )
+        })
+        .collect();
+    let items: Vec<(WidgetId, bool)> = rows
+        .iter()
+        .map(|r| {
+            let id = match &r.choice {
+                Choice::Default => ui.id(("profile-row", "")),
+                Choice::Profile(p) => ui.id(("profile-row", p.as_str())),
+            };
+            (id, true)
+        })
+        .collect();
+    // One tab stop: the selected row, moved by Up and Down.
+    let active = rows.iter().position(|r| &r.choice == selected);
+    let stop = ui.rove_stop(&items, active);
+    let mut looks = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let sense = if stop == Some(i) {
+            Sense::CLICK_FOCUS
+        } else {
+            Sense::CLICK_ROVE
+        };
+        let r = ui.interact(items[i].0, rects[i], sense);
+        let space = ui.consume_key(items[i].0, NamedKey::Space);
+        let enter = ui.consume_key(items[i].0, NamedKey::Enter);
+        if r.clicked || space || enter {
+            out.profiles.push(ProfileAsk::Select(row.choice.clone()));
+        }
+        looks.push(r);
+    }
+    if let Some(i) = ui.rove_keys(&items, RoveAxis::Vertical, false) {
+        out.profiles
+            .push(ProfileAsk::Select(rows[i].choice.clone()));
+    }
+    let new_y = y + LIST_PAD + rows.len() as f32 * LIST_ROW_H + LIST_PAD;
+    let name = strings.tr("profile.page.list");
+    let list = Rect::new(x, y, w, new_y - y);
+    let node = Node::new(ui.id("profile-list"), Role::List, name, list);
+    ui.node_container(node, |ui| {
+        for (i, row) in rows.iter().enumerate() {
+            let on = active == Some(i);
+            let r = &looks[i];
+            let rect = rects[i];
+            let look = NavLook::of(
+                &theme,
+                NavState {
+                    active: on,
+                    hovered: r.hovered,
+                    pressed: r.pressed,
+                    focus_visible: r.focus_visible,
+                },
+            );
+            if look.fill[3] > 0 {
+                ui.painter().fill(rect, LIST_ROW_RADIUS, look.fill);
+            }
+            if r.focus_visible {
+                ui.painter()
+                    .ring(rect, LIST_ROW_RADIUS, 1.5, theme.accent, false);
+            }
+            let mark = Rect::new(
+                rect.x + LIST_ROW_PAD,
+                rect.y + (rect.h - LIST_MARK) / 2.0,
+                LIST_MARK,
+                LIST_MARK,
+            );
+            list_mark(ui, mark, row.color, row.letter);
+            let tx = mark.right() + LIST_MARK_GAP;
+            let p = ui.painter();
+            let summary = Spec::plain(&row.summary, Style::ui(theme.font_s, theme.fg_tertiary));
+            let (sw, sh) = p.measure(&summary);
+            let sx = rect.right() - LIST_ROW_PAD - sw;
+            if !row.summary.is_empty() {
+                p.text(&summary, sx, rect.y + (rect.h - sh) / 2.0);
+            }
+            let right = if row.summary.is_empty() {
+                rect.right() - LIST_ROW_PAD
+            } else {
+                sx - SUMMARY_GAP
+            };
+            let room = (right - tx).max(0.0);
+            let title = Spec::plain(
+                &row.name,
+                Style::ui(theme.font_base, theme.fg_primary).medium(),
+            );
+            let title = p.elide(&title, room);
+            let th = p.measure(&title).1;
+            let top = rect.y + (rect.h - th - PATH_GAP - MONO_LINE) / 2.0;
+            p.text(&title, tx, top);
+            let path = p.elide(&Spec::plain(&row.path, mono_style(&theme)), room);
+            p.text(&path, tx, top + th + PATH_GAP);
+            let mut node = Node::new(items[i].0, Role::ListItem, &row.name, rect);
+            node.description = Some(if row.summary.is_empty() {
+                row.path.clone()
+            } else {
+                format!("{}, {}", row.path, row.summary)
+            });
+            if on {
+                node.states.insert(State::Selected);
+                node.states.insert(State::Current);
+            }
+            node.states.insert(State::Focusable);
+            node.actions.insert(Action::Default);
+            ui.node(node);
+        }
+    });
+    let text = strings.tr("menu.newProfile");
+    let options = ButtonOptions {
+        kind: ButtonKind::Secondary,
+        small: false,
+        icon: Some(icon::ADD),
+    };
+    let bw = button_width_with(ui.painter(), text, &options);
+    let rect = Rect::new(x + LIST_PAD, new_y, bw, CONTROL_H);
+    if ui
+        .button_with("profile-new-button", rect, text, &options)
+        .clicked
+    {
+        out.profiles.push(ProfileAsk::New);
+    }
+    let bottom = rect.bottom() + LIST_PAD;
+    card_ring(ui, x, y, w, bottom);
+    bottom
+}
+
+/// One row of a detail card, laid out as the other pages' rows ([`draw_group`]): the title and
+/// the description on the left, the control in the column at the right.
+struct DetailRow<'a> {
+    title: &'a str,
+    /// The description, as one run list; wrapped to the room, or cut to one line when `cut`.
+    desc: Spec,
+    cut: bool,
+    /// A line under the description (11.5).
+    status: Option<Spec>,
+    /// A line under the control (the name's error).
+    under: Option<Spec>,
+    /// The control's width and height.
+    control: (f32, f32),
+    /// The row lights under the pointer (not while the controls are disabled).
+    hover: bool,
+}
+
+/// Draws the text of `row` at `y` in the card from `x`, `w` wide; returns where its control goes
+/// and the next row's top.
+fn detail_row(ui: &mut Ui<'_>, x: f32, w: f32, y: f32, row: DetailRow<'_>) -> (Rect, f32) {
+    let theme = *ui.theme();
+    let (cw, ch) = row.control;
+    let text_w = (w - 8.0 - 24.0 - cw - 24.0).max(40.0);
+    let title = spec(row.title, theme.font_base, theme.fg_primary);
+    let p = ui.painter();
+    let desc = if row.cut {
+        p.elide(&row.desc, text_w)
+    } else {
+        row.desc.wrapped(text_w)
+    };
+    let (_, th) = p.measure(&title);
+    let (_, dh) = p.measure(&desc);
+    let base = (th + 4.0 + dh).max(ch) + 20.0;
+    let mut row_h = base;
+    let status = row.status.map(|s| {
+        let s = s.wrapped(text_w);
+        let h = p.measure(&s).1;
+        row_h = row_h.max(10.0 + th + 4.0 + dh + UNDER_GAP + h + 10.0);
+        s
+    });
+    let control_y = y + (base - ch) / 2.0;
+    let under = row.under.map(|s| {
+        let s = s.wrapped(cw);
+        let h = p.measure(&s).1;
+        row_h = row_h.max(control_y - y + ch + UNDER_GAP + h + 10.0);
+        s
+    });
+    let rect = Rect::new(x + 4.0, y, w - 8.0, row_h);
+    if row.hover && ui.pointer_in(rect) {
+        ui.painter()
+            .fill(rect, theme.item_radius, theme.surface_hover);
+    }
+    let control = Rect::new(rect.right() - 12.0 - cw, control_y, cw, ch);
+    let p = ui.painter();
+    p.text(&title, rect.x + 12.0, rect.y + 10.0);
+    let desc_y = rect.y + 10.0 + th + 4.0;
+    p.text(&desc, rect.x + 12.0, desc_y);
+    if let Some(s) = status {
+        p.text(&s, rect.x + 12.0, desc_y + dh + UNDER_GAP);
+    }
+    if let Some(s) = under {
+        p.text(&s, control.x, control.bottom() + UNDER_GAP);
+    }
+    (control, rect.bottom() + 2.0)
+}
+
+/// The words under the page's name field for `problem` (the dialog's, and one for an empty name).
+fn page_name_hint(problem: NameError) -> &'static str {
+    profile_form::name_hint(Some(problem)).unwrap_or("profile.page.name.empty")
+}
+
+/// A status line as runs: the file's name in the mono face.
+fn status_spec(theme: &UiTheme, line: &StatusLine) -> Spec {
+    let plain = Style::ui(theme.font_s, theme.status_warning);
+    let mono = Style::mono(theme.font_s, MONO_LINE, theme.status_warning);
+    let split = line
+        .file
+        .as_deref()
+        .and_then(|f| line.text.split_once(f).map(|(a, b)| (a, f, b)));
+    let runs = match split {
+        Some((before, file, after)) => vec![
+            (before.to_owned(), plain),
+            (file.to_owned(), mono),
+            (after.to_owned(), plain),
+        ],
+        None => vec![(line.text.clone(), plain)],
+    };
+    Spec { runs, wrap: None }
+}
+
+/// The first card of a profile's detail: its name, colour, home folder and "Use for new tabs".
+#[allow(clippy::too_many_arguments)]
+fn identity_card(
+    ui: &mut Ui<'_>,
+    strings: &StringTable,
+    state: &mut ProfilesState,
+    view: ProfilesView<'_>,
+    p: &Profile,
+    enabled: bool,
+    hover: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    out: &mut PageOut,
+) -> f32 {
+    let theme = *ui.theme();
+    card_heading(ui, &p.name, x, y, w);
+    let mut cy = y + BODY_Y;
+    // The name.
+    let edit = state.name_edit(p);
+    let problem = view.list.valid_name(&edit.text, Some(&p.id)).err();
+    let title = strings.tr("profile.page.name.title").to_owned();
+    let row = DetailRow {
+        title: &title,
+        desc: Spec::plain(strings.tr("profile.page.name.desc"), desc_style(&theme)),
+        cut: false,
+        status: None,
+        under: problem.map(|e| {
+            Spec::plain(
+                strings.tr(page_name_hint(e)),
+                Style::ui(theme.font_s, theme.status_error),
+            )
+        }),
+        control: (FIELD_W, CONTROL_H),
+        hover,
+    };
+    let (c, next) = detail_row(ui, x, w, cy, row);
+    cy = next;
+    let opts = FieldOptions {
+        error: problem.is_some(),
+        label: Some(&title),
+        ..FieldOptions::default()
+    };
+    let field = ui.with_enabled(enabled, |ui| {
+        ui.text_field_with(
+            ("profile-page-name", p.id.as_str()),
+            c,
+            &mut edit.text,
+            &opts,
+        )
+    });
+    let focused = field.response.focused;
+    let leaving = edit.focused && !focused;
+    edit.focused = focused;
+    let now = view.list.valid_name(&edit.text, Some(&p.id)).err();
+    if now != problem {
+        // The row's height follows the error: a frame more.
+        ui.request_repaint_at(ui.time() + Duration::from_millis(1));
+    }
+    if (field.submitted || leaving)
+        && let Some(ask) = state.flush_name(view.list)
+    {
+        out.profiles.push(ask);
+    }
+    out.ime_area = field.ime_area.or(out.ime_area);
+    // The colour.
+    let title = strings.tr("profile.page.color.title");
+    let row = DetailRow {
+        title,
+        desc: Spec::plain(strings.tr("profile.page.color.desc"), desc_style(&theme)),
+        cut: false,
+        status: None,
+        under: None,
+        control: (profile_form::swatch_row_w(), SWATCH),
+        hover,
+    };
+    let (c, next) = detail_row(ui, x, w, cy, row);
+    cy = next;
+    let mut color = p.color;
+    ui.with_enabled(enabled, |ui| {
+        profile_form::swatches(ui, "profile-page", c.x, c.y, &mut color);
+    });
+    if color != p.color {
+        out.profiles.push(ProfileAsk::Recolour(p.id.clone(), color));
+    }
+    // The home folder and the button that shows it.
+    let reveal = strings.tr(reveal_key(view.os));
+    let bw = button_width(ui.painter(), reveal);
+    let row = DetailRow {
+        title: strings.tr("profile.page.home.title"),
+        desc: Spec::plain(profile_home_text(view, &p.id), mono_style(&theme)),
+        cut: true,
+        status: None,
+        under: None,
+        control: (bw, CONTROL_H),
+        hover,
+    };
+    let (c, next) = detail_row(ui, x, w, cy, row);
+    cy = next;
+    let clicked = ui.with_enabled(enabled, |ui| {
+        ui.button("profile-reveal", c, reveal, ButtonKind::Secondary)
+            .clicked
+    });
+    if clicked {
+        out.profiles.push(ProfileAsk::Reveal(p.id.clone()));
+    }
+    // "Use for new tabs".
+    let hint = menus::hint(MenuAction::NewTab, view.os == Os::Macos);
+    let title = strings.tr("profile.page.newTab.title");
+    let desc = strings.tr_fmt("profile.page.newTab.desc", &[&hint], &DisplayFormat);
+    let row = DetailRow {
+        title,
+        desc: Spec::plain(desc, desc_style(&theme)),
+        cut: false,
+        status: None,
+        under: None,
+        control: (TOGGLE_W, TOGGLE_H),
+        hover,
+    };
+    let (c, next) = detail_row(ui, x, w, cy, row);
+    cy = next;
+    let mut on = view.list.new_tab.as_ref() == Some(&p.id);
+    let changed = ui.with_enabled(enabled, |ui| {
+        ui.toggle("profile-new-tabs", c, &mut on, title).changed
+    });
+    if changed {
+        out.profiles
+            .push(ProfileAsk::SetNewTab(on.then(|| p.id.clone())));
+    }
+    let bottom = cy + BODY_END;
+    card_ring(ui, x, y, w, bottom);
+    bottom
+}
+
+/// The second card: what the profile loads from the real home, one toggle per row of D22, and the
+/// line about ssh.
+#[allow(clippy::too_many_arguments)]
+fn sharing_card(
+    ui: &mut Ui<'_>,
+    strings: &StringTable,
+    view: ProfilesView<'_>,
+    p: &Profile,
+    enabled: bool,
+    hover: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    out: &mut PageOut,
+) -> f32 {
+    let theme = *ui.theme();
+    card_heading(ui, strings.tr("profile.page.shared.title"), x, y, w);
+    let inner = w - 2.0 * BODY_X;
+    let intro = strings.tr("profile.page.shared.desc");
+    let mut cy = y + BODY_Y;
+    cy += paragraph(ui, intro, x + BODY_X, cy, inner) + 8.0;
+    let nested = view.real.is_some_and(|r| r.nested);
+    for row in ShareRow::shown(view.os) {
+        let row = *row;
+        let title = strings.tr(share_title_key(row));
+        let desc = match row_item(row) {
+            Some(item) => {
+                let mut runs = vec![(files_text(item, view.os), mono_style(&theme))];
+                if item == Item::Git {
+                    runs.push((
+                        strings.tr("profile.page.git.note").to_owned(),
+                        Style::ui(theme.font_s, theme.fg_tertiary),
+                    ));
+                }
+                Spec { runs, wrap: None }
+            }
+            None => Spec::plain(strings.tr("profile.page.cloud.desc"), desc_style(&theme)),
+        };
+        // From a Luneterm started inside a profile the files cannot be changed (D23).
+        let on_here = enabled && !(nested && row_item(row).is_some());
+        let status = row_status(strings, row, view.outcomes.get(&p.id), nested, view.os)
+            .map(|line| status_spec(&theme, &line));
+        let detail = DetailRow {
+            title,
+            desc,
+            cut: false,
+            status,
+            under: None,
+            control: (TOGGLE_W, TOGGLE_H),
+            hover: hover && on_here,
+        };
+        let (c, next) = detail_row(ui, x, w, cy, detail);
+        cy = next;
+        let mut on = p.share.get(row);
+        let changed = ui.with_enabled(on_here, |ui| {
+            ui.toggle(("profile-share-toggle", row as u8), c, &mut on, title)
+                .changed
+        });
+        if changed {
+            out.profiles
+                .push(ProfileAsk::SetShare(p.id.clone(), row, on));
+        }
+    }
+    cy += 6.0;
+    let ssh = strings.tr("profile.page.ssh");
+    cy += paragraph(ui, ssh, x + BODY_X, cy, inner);
+    let bottom = cy + HEADING_Y;
+    card_ring(ui, x, y, w, bottom);
+    bottom
+}
+
+/// The Profiles section (11.2 to 11.5): the intro, the list and the selected profile's detail.
+fn profiles_page(
+    ui: &mut Ui<'_>,
+    strings: &StringTable,
+    state: &mut PageState,
+    view: ProfilesView<'_>,
+    vp: Rect,
+    out: &mut PageOut,
+) -> f32 {
+    let (x, w) = (vp.x, group_width(vp));
+    let state = &mut state.profiles;
+    // A row that is gone (a delete committed while the page was elsewhere) shows Default.
+    let listed = match &state.selected {
+        Choice::Default => true,
+        Choice::Profile(id) => view.list.get(id).is_some(),
+    };
+    if !listed {
+        state.selected = Choice::Default;
+    }
+    let selected = state.selected.clone();
+    // An edit of a name another row had: saved before it goes.
+    let stale = state
+        .name
+        .as_ref()
+        .is_some_and(|e| Choice::Profile(e.id.clone()) != selected);
+    if stale {
+        if let Some(ask) = state.flush_name(view.list) {
+            out.profiles.push(ask);
+        }
+        state.name = None;
+    }
+    let mut y = vp.y + INTRO_Y;
+    y += paragraph(ui, strings.tr("profile.page.intro"), x, y, w) + PROFILE_CARD_GAP;
+    y = profile_list(ui, strings, view, &selected, x, y, w, out) + PROFILE_CARD_GAP;
+    let profile = match &selected {
+        Choice::Default => None,
+        Choice::Profile(id) => view.list.get(id),
+    };
+    let Some(p) = profile else {
+        card_heading(ui, strings.tr("profile.default"), x, y, w);
+        let text = strings.tr("profile.page.defaultText");
+        let h = paragraph(ui, text, x + BODY_X, y + BODY_Y, w - 2.0 * BODY_X);
+        let bottom = y + BODY_Y + h + HEADING_Y;
+        card_ring(ui, x, y, w, bottom);
+        return bottom;
+    };
+    // While it is being deleted every control of the detail is off (11.3a).
+    let enabled = !view.list.is_deleting(&p.id);
+    // A row lights under the pointer while it can be used and the pointer is over the page.
+    let hover = enabled && ui.pointer_in(vp);
+    y = identity_card(ui, strings, state, view, p, enabled, hover, x, y, w, out) + PROFILE_CARD_GAP;
+    y = sharing_card(ui, strings, view, p, enabled, hover, x, y, w, out) + PROFILE_CARD_GAP;
+    let text = strings.tr("profile.page.delete");
+    let bw = button_width(ui.painter(), text);
+    let rect = Rect::new(x + w - bw, y, bw, CONTROL_H);
+    let clicked = ui.with_enabled(enabled, |ui| {
+        ui.button("profile-delete-button", rect, text, ButtonKind::Secondary)
+            .clicked
+    });
+    if clicked {
+        out.profiles.push(ProfileAsk::Delete(p.id.clone()));
+    }
+    rect.bottom()
+}
+
 // ------------------------------------------------------------------------------------- the draw
 
 /// What the page remembers between frames.
@@ -806,6 +1789,8 @@ pub struct PageState {
     texts: [String; 3],
     /// Where the update machinery is; the app sets it before each frame (About reads it).
     pub update: UpdateState,
+    /// The Profiles section's selected row and name field.
+    pub profiles: ProfilesState,
 }
 
 impl PageState {
@@ -820,6 +1805,7 @@ impl PageState {
                 settings.shell_args.clone(),
             ],
             update: UpdateState::Unavailable(crate::update::Unavailable::NotInstalled),
+            profiles: ProfilesState::default(),
         }
     }
 }
@@ -837,10 +1823,12 @@ pub struct PageView<'a> {
     /// The installed curated system fonts the font combo offers ([`fonts::system_fonts`], computed
     /// once with the window's text cache).
     pub system_fonts: &'a [&'static str],
+    /// What the Profiles section shows.
+    pub profiles: ProfilesView<'a>,
 }
 
 /// What the frame asked of the app.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PageOut {
     pub back: bool,
     /// The banner's action was pressed.
@@ -849,6 +1837,8 @@ pub struct PageOut {
     pub update: Option<UpdateAsk>,
     /// Where the focused field edits, for the IME.
     pub ime_area: Option<Rect>,
+    /// What the Profiles section asks, in the order it happened (11.4).
+    pub profiles: Vec<ProfileAsk>,
 }
 
 /// What an About button asks of the update worker.
@@ -955,6 +1945,7 @@ pub fn draw(ui: &mut Ui<'_>, strings: &StringTable, view: PageView<'_>, card: Re
         restart,
         focused,
         system_fonts,
+        profiles,
     } = view;
     let theme = *ui.theme();
     let lay = PageLayout::new(card);
@@ -1022,6 +2013,10 @@ pub fn draw(ui: &mut Ui<'_>, strings: &StringTable, view: PageView<'_>, card: Re
     if let Some(s) = Section::ALL.iter().find(|s| **s as u64 == current) {
         if *s != state.section {
             state.combo = None;
+            // A name typed on the page that is leaving is saved (11.3).
+            if state.section == Section::Profiles {
+                out.profiles.extend(state.profiles.leave(profiles.list));
+            }
         }
         state.section = *s;
     }
@@ -1035,19 +2030,30 @@ pub fn draw(ui: &mut Ui<'_>, strings: &StringTable, view: PageView<'_>, card: Re
         name: &name,
     };
     let resp = ui.settings_page(("page", section), lay.page, &page, |ui, vp| {
-        content(ui, strings, state, settings, system_fonts, vp, &mut out)
+        content(
+            ui,
+            strings,
+            state,
+            settings,
+            system_fonts,
+            profiles,
+            vp,
+            &mut out,
+        )
     });
     out.restart_action = resp.restart;
     out
 }
 
 /// The section's content in the viewport `vp`; returns its height.
+#[allow(clippy::too_many_arguments)]
 fn content(
     ui: &mut Ui<'_>,
     strings: &StringTable,
     state: &mut PageState,
     settings: &mut Settings,
     system: &[&'static str],
+    profiles: ProfilesView<'_>,
     vp: Rect,
     out: &mut PageOut,
 ) -> f32 {
@@ -1061,6 +2067,8 @@ fn content(
     let mut y = vp.y + 40.0;
     if section == Section::About {
         y = about(ui, strings, state, vp, y, out);
+    } else if section == Section::Profiles {
+        y = profiles_page(ui, strings, state, profiles, vp, out);
     } else {
         for group in groups(section) {
             y = draw_group(ui, strings, state, settings, system, vp, y, group, out) + 16.0;
@@ -1669,6 +2677,7 @@ mod tests {
                 ..Settings::default()
             };
             let mut state = PageState::new(Section::Terminal, &settings);
+            let (no_profiles, no_outcomes) = (Profiles::default(), HashMap::new());
             state.combo = Some(SettingId::Font);
             let (strings, shortcuts) = (StringTable::default(), Shortcuts::default());
             let table = crate::strings::english();
@@ -1695,6 +2704,13 @@ mod tests {
                     restart: false,
                     focused: true,
                     system_fonts: &SYSTEM,
+                    profiles: ProfilesView {
+                        list: &no_profiles,
+                        outcomes: &no_outcomes,
+                        config_dir: None,
+                        real: None,
+                        os: Os::HOST,
+                    },
                 };
                 let mut ui = Ui::begin(&mut store, &input, config, &mut text);
                 draw(&mut ui, &table, view, Rect::new(10.0, 34.0, 1020.0, 616.0));
@@ -1996,6 +3012,789 @@ mod tests {
         assert!(names.iter().all(|n| !n.contains("RobotoMono")));
         for (_, l) in NOTICES {
             assert!(!strings.tr(l).is_empty());
+        }
+    }
+
+    fn two_profiles() -> Profiles {
+        let mut profiles = Profiles::default();
+        for (id, name, color) in [
+            ("p7k2m", "Work", ProfileColor::Teal),
+            ("q8r3n", "Client", ProfileColor::Orange),
+        ] {
+            profiles
+                .create(
+                    ProfileId::parse(id).expect("id"),
+                    name,
+                    color,
+                    Share::recommended(),
+                )
+                .expect("a profile");
+        }
+        profiles
+    }
+
+    fn pid(text: &str) -> ProfileId {
+        ProfileId::parse(text).expect("id")
+    }
+
+    #[test]
+    fn profiles_is_the_fourth_of_five_sections_and_has_no_rows() {
+        assert_eq!(Section::ALL.len(), 5);
+        assert_eq!(Section::ALL[3], Section::Profiles);
+        assert_eq!(Section::ALL[0], Section::General);
+        assert!(groups(Section::Profiles).is_empty());
+    }
+
+    #[test]
+    fn the_share_summary_counts_the_rows_this_system_shows() {
+        let t = crate::strings::english();
+        let none = Share::default();
+        assert_eq!(share_summary(&t, none, Os::Macos), "Shares nothing");
+        let two = Share::recommended();
+        assert_eq!(share_summary(&t, two, Os::Macos), "Shares 2 of 4");
+        // Windows shows no shell row, so its flag is not counted.
+        assert_eq!(share_summary(&t, two, Os::Windows), "Shares 1 of 3");
+        let only_shell = Share {
+            shell: true,
+            ..none
+        };
+        assert_eq!(share_summary(&t, only_shell, Os::Windows), "Shares nothing");
+    }
+
+    #[test]
+    fn a_row_says_why_its_file_was_left_and_the_cloud_row_says_nothing() {
+        let t = crate::strings::english();
+        let target = |item| crate::profiles::blocks::targets(item, Os::Macos)[0];
+        let line = |row, outcomes: &Outcomes| {
+            row_status(&t, row, Some(outcomes), false, Os::Macos).map(|l| l.text)
+        };
+        for (why, said) in [
+            (Why::Link, ".gitconfig is a link"),
+            (Why::NotAFile, ".gitconfig is not a regular file"),
+            (Why::TooLarge, ".gitconfig is too large"),
+            (Why::Damaged, ".gitconfig has damaged Luneterm markers"),
+            (Why::NotOwned, ".gitconfig could not be written"),
+            (Why::BadPath, ".gitconfig could not be written"),
+            (
+                Why::Io(std::io::ErrorKind::PermissionDenied),
+                ".gitconfig could not be written",
+            ),
+        ] {
+            let outcomes = vec![(target(Item::Git), Outcome::Skipped(why))];
+            assert_eq!(
+                line(ShareRow::Git, &outcomes),
+                Some(format!("Not changed: {said}"))
+            );
+            // Only the row of the item says it.
+            assert_eq!(line(ShareRow::Shell, &outcomes), None);
+            assert_eq!(line(ShareRow::Cloud, &outcomes), None);
+        }
+        let done = vec![
+            (target(Item::Git), Outcome::Written),
+            (target(Item::Shell), Outcome::Unchanged),
+        ];
+        assert_eq!(line(ShareRow::Git, &done), None);
+        assert_eq!(row_status(&t, ShareRow::Git, None, false, Os::Macos), None);
+        // The first skipped file of the item, with its path in the home.
+        let shell = crate::profiles::blocks::targets(Item::Shell, Os::Macos);
+        let fish = *shell.last().expect("fish");
+        let outcomes = vec![
+            (shell[0], Outcome::Written),
+            (fish, Outcome::Skipped(Why::Link)),
+        ];
+        assert_eq!(
+            line(ShareRow::Shell, &outcomes).as_deref(),
+            Some("Not changed: .config/fish/config.fish is a link")
+        );
+        // Windows paths use its separator.
+        let win = crate::profiles::blocks::targets(Item::Powershell, Os::Windows)[0];
+        let outcomes = vec![(win, Outcome::Skipped(Why::Link))];
+        assert_eq!(
+            row_status(
+                &t,
+                ShareRow::Powershell,
+                Some(&outcomes),
+                false,
+                Os::Windows
+            )
+            .map(|l| l.text)
+            .as_deref(),
+            Some("Not changed: Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1 is a link")
+        );
+    }
+
+    #[test]
+    fn from_inside_a_profile_each_file_row_says_sharing_cannot_be_changed() {
+        let t = crate::strings::english();
+        let said = Some("Sharing cannot be changed from a Luneterm started inside a profile");
+        for row in [ShareRow::Shell, ShareRow::Powershell, ShareRow::Git] {
+            let line = row_status(&t, row, None, true, Os::Macos);
+            assert_eq!(line.map(|l| l.text).as_deref(), said);
+        }
+        assert_eq!(row_status(&t, ShareRow::Cloud, None, true, Os::Macos), None);
+        let git = crate::profiles::blocks::targets(Item::Git, Os::Macos)[0];
+        let outcomes = vec![(git, Outcome::Skipped(Why::Nested))];
+        assert_eq!(
+            row_status(&t, ShareRow::Git, Some(&outcomes), false, Os::Macos)
+                .map(|l| l.text)
+                .as_deref(),
+            said
+        );
+    }
+
+    #[test]
+    fn the_selection_steps_inside_the_list_and_moves_up_after_a_removal() {
+        let list = two_profiles();
+        let work = Choice::Profile(pid("p7k2m"));
+        let client = Choice::Profile(pid("q8r3n"));
+        assert_eq!(selection_step(&list, &Choice::Default, -1), Choice::Default);
+        assert_eq!(selection_step(&list, &Choice::Default, 1), work);
+        assert_eq!(selection_step(&list, &work, 1), client);
+        assert_eq!(selection_step(&list, &client, 1), client);
+        assert_eq!(selection_after_removal(&list, &pid("q8r3n")), work);
+        assert_eq!(
+            selection_after_removal(&list, &pid("p7k2m")),
+            Choice::Default
+        );
+    }
+
+    #[test]
+    fn a_name_edit_asks_for_a_rename_only_when_the_name_is_usable_and_new() {
+        let list = two_profiles();
+        let work = list.get(&pid("p7k2m")).expect("work").clone();
+        let mut state = ProfilesState::default();
+        let ask = |state: &mut ProfilesState, text: &str| {
+            state.name_edit(&work).text = text.to_owned();
+            state.flush_name(&list)
+        };
+        assert_eq!(state.flush_name(&list), None, "no edit, nothing");
+        assert_eq!(ask(&mut state, "Work"), None, "unchanged");
+        for bad in ["", "client", "Default", "a\u{202E}b"] {
+            assert_eq!(ask(&mut state, bad), None, "{bad:?}");
+            // The refused text stays in the field.
+            assert_eq!(state.name_edit(&work).text, bad);
+        }
+        assert_eq!(
+            ask(&mut state, "  Lab "),
+            Some(ProfileAsk::Rename(pid("p7k2m"), "Lab".to_owned()))
+        );
+        assert_eq!(
+            state.name_edit(&work).text,
+            "Work",
+            "the app has not saved yet"
+        );
+        // Only spaces around the saved name: nothing to ask, the field shows the saved name.
+        assert_eq!(ask(&mut state, " Work "), None);
+        assert_eq!(state.name_edit(&work).text, "Work");
+    }
+
+    #[test]
+    fn an_edit_of_a_deleting_profile_asks_nothing() {
+        let mut list = two_profiles();
+        let work = list.get(&pid("p7k2m")).expect("work").clone();
+        let mut state = ProfilesState::default();
+        state.name_edit(&work).text = "Lab".to_owned();
+        assert!(list.mark_deleting(&work.id));
+        assert_eq!(state.flush_name(&list), None);
+    }
+
+    /// The Profiles section on the toolkit's harness, with the app's strings (step 11): what each
+    /// control asks, what the accessibility tree says, and the measures the visual gates ask for.
+    /// Everything is staged in memory.
+    mod profiles_page {
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use lune_ui::access::{Node, Role, State};
+        use lune_ui::input::{Event, Key, Modifiers, NamedKey, PointerButton, RawInput, keymap};
+        use lune_ui::lunegit_dark::THEME;
+        use lune_ui::motion::{Cadence, MotionTier};
+        use lune_ui::shortcuts::Shortcuts;
+        use lune_ui::text::{TextCache, TextSystem};
+        use lune_ui::ui::{FrameConfig, UiStore};
+
+        use super::*;
+
+        const CONFIG: &str = "/Users/demo/.luneterm";
+        const NAME_LEN: f32 = 1040.0;
+
+        struct Page {
+            store: UiStore,
+            text: TextCache,
+            state: PageState,
+            settings: Settings,
+            list: Profiles,
+            outcomes: HashMap<ProfileId, Outcomes>,
+            real: RealPaths,
+            /// The card's height: tall enough that nothing is scrolled out.
+            h: f32,
+        }
+
+        impl Page {
+            fn new(selected: Choice) -> Page {
+                let settings = Settings::default().clamped();
+                let mut state = PageState::new(Section::Profiles, &settings);
+                state.profiles.selected = selected;
+                let mut list = two_profiles();
+                assert!(list.set_share(&pid("p7k2m"), Share::recommended()));
+                assert!(list.set_share(&pid("q8r3n"), Share::default()));
+                let mut page = Page {
+                    store: UiStore::default(),
+                    text: fonts::bundled_text_cache(),
+                    state,
+                    settings,
+                    list,
+                    outcomes: HashMap::new(),
+                    real: RealPaths {
+                        home: PathBuf::from("/Users/demo"),
+                        config: PathBuf::from("/Users/demo/.config"),
+                        documents: None,
+                        nested: false,
+                    },
+                    h: 1600.0,
+                };
+                page.frame(vec![]);
+                page.frame(vec![]);
+                page
+            }
+
+            fn work() -> Page {
+                Page::new(Choice::Profile(pid("p7k2m")))
+            }
+
+            /// One frame; the page's `Select` and `Rename` asks are applied after it, as the app
+            /// does.
+            fn frame(&mut self, events: Vec<Event>) -> (PageOut, Vec<Node>) {
+                let input = RawInput {
+                    size: (NAME_LEN, self.h + 44.0),
+                    scale: 1.0,
+                    time: Duration::ZERO,
+                    focused: true,
+                    events,
+                };
+                let (strings, shortcuts) = (crate::strings::english(), Shortcuts::default());
+                let config = FrameConfig {
+                    theme: THEME,
+                    tier: MotionTier::Off,
+                    busy_cadence: Cadence::BUSY,
+                    strings: &strings,
+                    arg_format: &DisplayFormat,
+                    keymap: keymap(),
+                    shortcuts: &shortcuts,
+                };
+                let view = PageView {
+                    state: &mut self.state,
+                    settings: &mut self.settings,
+                    restart: false,
+                    focused: true,
+                    system_fonts: &SYSTEM,
+                    profiles: ProfilesView {
+                        list: &self.list,
+                        outcomes: &self.outcomes,
+                        config_dir: Some(Path::new(CONFIG)),
+                        real: Some(&self.real),
+                        os: Os::Macos,
+                    },
+                };
+                let mut ui = Ui::begin(&mut self.store, &input, config, &mut self.text);
+                let out = draw(
+                    &mut ui,
+                    &strings,
+                    view,
+                    Rect::new(10.0, 34.0, 1020.0, self.h),
+                );
+                let (_, frame) = ui.finish();
+                for ask in &out.profiles {
+                    match ask {
+                        ProfileAsk::Select(c) => self.state.profiles.selected = c.clone(),
+                        ProfileAsk::Rename(id, name) => {
+                            self.list.rename(id, name).expect("a usable name");
+                        }
+                        _ => {}
+                    }
+                }
+                (out, frame.tree.nodes)
+            }
+
+            fn nodes(&mut self) -> Vec<Node> {
+                self.frame(vec![]).1
+            }
+
+            fn node(&mut self, role: Role, name: &str) -> Node {
+                self.nodes()
+                    .into_iter()
+                    .find(|n| n.role == role && n.name == name)
+                    .unwrap_or_else(|| panic!("no {role:?} {name:?}"))
+            }
+
+            fn has(&mut self, role: Role, name: &str) -> bool {
+                self.nodes()
+                    .iter()
+                    .any(|n| n.role == role && n.name == name)
+            }
+
+            /// A click at the node's middle, at `fx` of its width; every ask of its frames.
+            fn click_at(&mut self, role: Role, name: &str, fx: f32) -> Vec<ProfileAsk> {
+                let b = self.node(role, name).bounds;
+                let at = (b.x + b.w * fx, b.y + b.h / 2.0);
+                let mut asks = Vec::new();
+                for events in [
+                    vec![Event::PointerMoved { pos: at }],
+                    vec![button(at, true)],
+                    vec![button(at, false)],
+                    vec![],
+                    vec![],
+                ] {
+                    asks.extend(self.frame(events).0.profiles);
+                }
+                asks
+            }
+
+            fn click(&mut self, role: Role, name: &str) -> Vec<ProfileAsk> {
+                self.click_at(role, name, 0.5)
+            }
+
+            fn key(&mut self, key: NamedKey) -> Vec<ProfileAsk> {
+                let events = [true, false]
+                    .map(|pressed| Event::Key {
+                        key: Key::Named(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::default(),
+                    })
+                    .to_vec();
+                let mut asks = self.frame(events).0.profiles;
+                asks.extend(self.frame(vec![]).0.profiles);
+                asks
+            }
+
+            /// Clicks the end of the name field and types `text` there.
+            fn type_name(&mut self, text: &str) -> Vec<ProfileAsk> {
+                let mut asks = self.click_at(Role::TextInput, "Name", 0.9);
+                asks.extend(self.frame(vec![Event::Text(text.to_owned())]).0.profiles);
+                asks.extend(self.frame(vec![]).0.profiles);
+                asks
+            }
+        }
+
+        fn button(pos: (f32, f32), pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            }
+        }
+
+        fn choice(id: &str) -> Choice {
+            Choice::Profile(pid(id))
+        }
+
+        #[test]
+        fn the_list_has_default_each_profile_their_homes_and_shares_and_new_profile() {
+            let mut page = Page::work();
+            let nodes = page.nodes();
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n.role == Role::List && n.name == "Profiles")
+            );
+            let items: Vec<(&str, &str, bool)> = nodes
+                .iter()
+                .filter(|n| n.role == Role::ListItem && n.description.is_some())
+                .map(|n| {
+                    (
+                        n.name.as_str(),
+                        n.description.as_deref().unwrap_or(""),
+                        n.states.contains(State::Selected),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                items,
+                [
+                    ("Default", "/Users/demo (your home)", false),
+                    (
+                        "Work",
+                        "~/.luneterm/profiles/p7k2m/home, Shares 2 of 4",
+                        true
+                    ),
+                    (
+                        "Client",
+                        "~/.luneterm/profiles/q8r3n/home, Shares nothing",
+                        false
+                    ),
+                ]
+            );
+            assert!(page.has(Role::Button, "New Profile\u{2026}"));
+        }
+
+        #[test]
+        fn a_click_and_up_and_down_move_the_selection_and_new_profile_asks() {
+            let mut page = Page::work();
+            let asks = page.click(Role::ListItem, "Client");
+            assert_eq!(asks, [ProfileAsk::Select(choice("q8r3n"))]);
+            assert_eq!(page.key(NamedKey::ArrowDown), [], "no row below");
+            assert_eq!(
+                page.key(NamedKey::ArrowUp),
+                [ProfileAsk::Select(choice("p7k2m"))]
+            );
+            assert_eq!(
+                page.key(NamedKey::ArrowUp),
+                [ProfileAsk::Select(Choice::Default)]
+            );
+            assert_eq!(
+                page.key(NamedKey::ArrowDown),
+                [ProfileAsk::Select(choice("p7k2m"))]
+            );
+            assert_eq!(
+                page.click(Role::Button, "New Profile\u{2026}"),
+                [ProfileAsk::New]
+            );
+        }
+
+        #[test]
+        fn default_has_the_paragraph_and_no_control_and_a_profile_has_each_in_order() {
+            let mut page = Page::new(Choice::Default);
+            for (role, name) in [
+                (Role::TextInput, "Name"),
+                (Role::RadioGroup, "Color"),
+                (Role::Button, "Show in Finder"),
+                (Role::Switch, "Use for new tabs"),
+                (Role::Button, "Delete Profile\u{2026}"),
+            ] {
+                assert!(!page.has(role, name), "{name}");
+            }
+            assert!(!page.nodes().iter().any(|n| n.role == Role::Switch));
+            let mut page = Page::work();
+            let order = [
+                (Role::TextInput, "Name"),
+                (Role::RadioGroup, "Color"),
+                (Role::Button, "Show in Finder"),
+                (Role::Switch, "Use for new tabs"),
+                (Role::Switch, "Shell startup files"),
+                (Role::Switch, "PowerShell profile"),
+                (Role::Switch, "Git config"),
+                (Role::Switch, "Cloud and Kubernetes logins"),
+                (Role::Button, "Delete Profile\u{2026}"),
+            ];
+            let tops: Vec<f32> = order
+                .into_iter()
+                .map(|(role, name)| page.node(role, name).bounds.y)
+                .collect();
+            assert!(tops.windows(2).all(|w| w[0] < w[1]), "{tops:?}");
+        }
+
+        #[test]
+        fn each_control_of_the_detail_asks_its_own_ask() {
+            let mut page = Page::work();
+            let work = pid("p7k2m");
+            assert_eq!(
+                page.click(Role::Radio, "Purple"),
+                [ProfileAsk::Recolour(work.clone(), ProfileColor::Purple)]
+            );
+            assert_eq!(page.click(Role::Radio, "Teal"), [], "its own colour");
+            assert_eq!(
+                page.click(Role::Button, "Show in Finder"),
+                [ProfileAsk::Reveal(work.clone())]
+            );
+            assert_eq!(
+                page.click(Role::Switch, "Use for new tabs"),
+                [ProfileAsk::SetNewTab(Some(work.clone()))]
+            );
+            assert!(page.list.set_new_tab(Some(&work)));
+            assert_eq!(
+                page.click(Role::Switch, "Use for new tabs"),
+                [ProfileAsk::SetNewTab(None)]
+            );
+            assert_eq!(
+                page.click(Role::Switch, "Git config"),
+                [ProfileAsk::SetShare(work.clone(), ShareRow::Git, true)]
+            );
+            assert_eq!(
+                page.click(Role::Switch, "Shell startup files"),
+                [ProfileAsk::SetShare(work.clone(), ShareRow::Shell, false)]
+            );
+            assert_eq!(
+                page.click(Role::Switch, "Cloud and Kubernetes logins"),
+                [ProfileAsk::SetShare(work.clone(), ShareRow::Cloud, true)]
+            );
+            assert_eq!(
+                page.click(Role::Button, "Delete Profile\u{2026}"),
+                [ProfileAsk::Delete(work)]
+            );
+        }
+
+        #[test]
+        fn the_name_is_saved_on_enter_and_when_focus_leaves_and_a_bad_one_is_not() {
+            let work = pid("p7k2m");
+            // Enter.
+            let mut page = Page::work();
+            assert_eq!(page.type_name("2"), [], "typing asks nothing");
+            assert_eq!(
+                page.key(NamedKey::Enter),
+                [ProfileAsk::Rename(work.clone(), "Work2".to_owned())]
+            );
+            // Focus leaves for a row: the rename comes, and the row is chosen.
+            let mut page = Page::work();
+            page.type_name("s");
+            let asks = page.click(Role::ListItem, "Client");
+            assert!(
+                asks.contains(&ProfileAsk::Rename(work.clone(), "Works".to_owned())),
+                "{asks:?}"
+            );
+            assert!(asks.contains(&ProfileAsk::Select(choice("q8r3n"))));
+            assert_eq!(
+                asks.iter()
+                    .filter(|a| matches!(a, ProfileAsk::Rename(..)))
+                    .count(),
+                1,
+                "{asks:?}"
+            );
+            // Another section.
+            let mut page = Page::work();
+            page.type_name("x");
+            let asks = page.click(Role::ListItem, "General");
+            assert_eq!(asks, [ProfileAsk::Rename(work.clone(), "Workx".to_owned())]);
+            // Back.
+            let mut page = Page::work();
+            page.type_name("y");
+            let asks = page.click(Role::ListItem, "Back to terminal");
+            assert_eq!(asks, [ProfileAsk::Rename(work.clone(), "Worky".to_owned())]);
+            // A name another profile has: shown, and never asked.
+            let mut page = Page::work();
+            page.list.rename(&pid("q8r3n"), "Work!").expect("free");
+            page.type_name("!");
+            assert_eq!(page.key(NamedKey::Enter), []);
+            let field = page.node(Role::TextInput, "Name");
+            assert!(field.states.contains(State::Invalid), "marked");
+            assert_eq!(
+                page.click(Role::ListItem, "Default"),
+                [ProfileAsk::Select(Choice::Default)]
+            );
+        }
+
+        #[test]
+        fn a_deleting_profile_has_every_control_disabled_and_says_so() {
+            let mut page = Page::work();
+            assert!(page.list.mark_deleting(&pid("p7k2m")));
+            let nodes = page.nodes();
+            let row = nodes
+                .iter()
+                .find(|n| n.role == Role::ListItem && n.name == "Work")
+                .expect("row");
+            assert!(
+                row.description
+                    .as_deref()
+                    .is_some_and(|d| d.ends_with("Deleting\u{2026}")),
+                "{:?}",
+                row.description
+            );
+            let controls = [
+                (Role::TextInput, "Name"),
+                (Role::Radio, "Blue"),
+                (Role::Radio, "Teal"),
+                (Role::Button, "Show in Finder"),
+                (Role::Switch, "Use for new tabs"),
+                (Role::Switch, "Shell startup files"),
+                (Role::Switch, "PowerShell profile"),
+                (Role::Switch, "Git config"),
+                (Role::Switch, "Cloud and Kubernetes logins"),
+                (Role::Button, "Delete Profile\u{2026}"),
+            ];
+            for (role, name) in controls {
+                assert!(
+                    page.node(role, name).states.contains(State::Disabled),
+                    "{name}"
+                );
+                assert_eq!(page.click(role, name), [], "{name}");
+            }
+            // The list and New Profile stay usable.
+            assert_eq!(
+                page.click(Role::ListItem, "Client"),
+                [ProfileAsk::Select(choice("q8r3n"))]
+            );
+        }
+
+        #[test]
+        fn from_inside_a_profile_the_file_toggles_are_off_and_the_cloud_one_works() {
+            let mut page = Page::work();
+            page.real.nested = true;
+            for name in ["Shell startup files", "PowerShell profile", "Git config"] {
+                assert!(
+                    page.node(Role::Switch, name)
+                        .states
+                        .contains(State::Disabled),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                page.click(Role::Switch, "Cloud and Kubernetes logins"),
+                [ProfileAsk::SetShare(pid("p7k2m"), ShareRow::Cloud, true)]
+            );
+        }
+
+        /// Visual gate 2: the page's controls end where the Terminal page's toggles and combos
+        /// do. The Delete button's right edge is the cards' (the form decision).
+        #[test]
+        fn the_controls_end_at_the_terminal_pages_right_edge() {
+            let mut terminal = Page::work();
+            terminal.state.section = Section::Terminal;
+            terminal.frame(vec![]);
+            let nodes = terminal.nodes();
+            let edges: Vec<f32> = nodes
+                .iter()
+                .filter(|n| matches!(n.role, Role::Switch | Role::ComboBox))
+                .map(|n| n.bounds.x + n.bounds.w)
+                .collect();
+            assert!(!edges.is_empty());
+            let edge = edges[0];
+            assert!(edges.iter().all(|e| *e == edge), "{edges:?}");
+            let mut page = Page::work();
+            println!("terminal controls end at x {edge}");
+            for (role, name) in [
+                (Role::TextInput, "Name"),
+                (Role::RadioGroup, "Color"),
+                (Role::Button, "Show in Finder"),
+                (Role::Switch, "Use for new tabs"),
+                (Role::Switch, "Shell startup files"),
+                (Role::Switch, "PowerShell profile"),
+                (Role::Switch, "Git config"),
+                (Role::Switch, "Cloud and Kubernetes logins"),
+                (Role::Button, "Delete Profile\u{2026}"),
+            ] {
+                let b = page.node(role, name).bounds;
+                println!("{name}: x {} to {}", b.x, b.x + b.w);
+                if name == "Delete Profile\u{2026}" {
+                    assert_eq!(b.x + b.w, edge + 16.0, "the cards' right edge");
+                } else {
+                    assert_eq!(b.x + b.w, edge, "{name}");
+                }
+            }
+        }
+
+        /// Visual gate 5: the copy the decisions fix (D3, D19, D22) is exactly as decided.
+        #[test]
+        fn the_copy_is_the_decided_one() {
+            let t = crate::strings::english();
+            for (key, text) in [
+                (
+                    "profile.page.intro",
+                    "Each profile is its own home folder (~): its own dotfiles, shell history \
+                     and git identity. Logins kept in files there are separate too; the system \
+                     keychain and ssh are shared by every profile.",
+                ),
+                (
+                    "profile.page.ssh",
+                    "SSH always uses your account\u{2019}s ~/.ssh. ssh does not look in a \
+                     profile\u{2019}s home folder.",
+                ),
+                (
+                    "profile.page.cloud.desc",
+                    "Use your real AWS, gcloud and kubectl configuration. AWS SSO sign-ins stay \
+                     per profile.",
+                ),
+                ("profile.share.cloud", "Cloud and Kubernetes logins"),
+                ("profile.share.shell", "Shell startup files"),
+                ("profile.share.powershell", "PowerShell profile"),
+                ("profile.share.git", "Git config"),
+                ("profile.page.sharesNone", "Shares nothing"),
+                (
+                    "profile.page.git.note",
+                    " \u{b7} keep off for a separate git name and email",
+                ),
+            ] {
+                assert_eq!(t.tr(key), text, "{key}");
+            }
+            assert_eq!(
+                files_text(Item::Shell, Os::Macos),
+                ".zshenv .zprofile .zshrc .zlogin .profile .bashrc config.fish"
+            );
+            assert_eq!(
+                files_text(Item::Powershell, Os::Windows),
+                "Microsoft.PowerShell_profile.ps1"
+            );
+            // D22: the shell row is macOS and Linux only, and the page draws no other.
+            let mut page = Page::work();
+            let switches: Vec<String> = page
+                .nodes()
+                .into_iter()
+                .filter(|n| n.role == Role::Switch)
+                .map(|n| n.name)
+                .collect();
+            assert_eq!(switches.len(), 5, "{switches:?}");
+        }
+
+        /// Visual gate 3: nothing wraps past its room or is cut, but the home path.
+        #[test]
+        fn the_staged_text_fits_its_room() {
+            let strings = crate::strings::english();
+            let mut text = fonts::bundled_text_cache();
+            let vp = PageLayout::new(Rect::new(10.0, 34.0, 1020.0, 616.0)).viewport();
+            let w = group_width(vp);
+            let inner = w - 2.0 * BODY_X;
+            let theme = THEME;
+            let mut lines = |what: &str, spec: Spec, room: f32| {
+                let spans = text.lines(&spec.clone().wrapped(room), 1.0);
+                let (widest, _) = text.measure(&spec.wrapped(room), 1.0);
+                println!(
+                    "{what}: {} line(s), widest {widest:.1} of {room}",
+                    spans.len()
+                );
+                assert!(widest <= room + 0.01, "{what}");
+                spans.len()
+            };
+            let desc = |key: &str| Spec::plain(strings.tr(key), desc_style(&theme));
+            lines("intro", desc("profile.page.intro"), w);
+            lines("default text", desc("profile.page.defaultText"), inner);
+            lines("shared text", desc("profile.page.shared.desc"), inner);
+            lines("ssh", desc("profile.page.ssh"), inner);
+            // A row's room for its description beside a control `cw` wide.
+            let room = |cw: f32| (w - 8.0 - 24.0 - cw - 24.0).max(40.0);
+            let mono = |text: String| Spec::plain(text, mono_style(&theme));
+            for (what, spec, cw) in [
+                ("name desc", desc("profile.page.name.desc"), FIELD_W),
+                (
+                    "color desc",
+                    desc("profile.page.color.desc"),
+                    profile_form::swatch_row_w(),
+                ),
+                (
+                    "new tabs desc",
+                    Spec::plain(
+                        strings.tr_fmt("profile.page.newTab.desc", &[&"\u{2318}T"], &DisplayFormat),
+                        desc_style(&theme),
+                    ),
+                    TOGGLE_W,
+                ),
+                (
+                    "shell files",
+                    mono(files_text(Item::Shell, Os::Macos)),
+                    TOGGLE_W,
+                ),
+                (
+                    "powershell file",
+                    mono(files_text(Item::Powershell, Os::Macos)),
+                    TOGGLE_W,
+                ),
+                (
+                    "git files",
+                    Spec {
+                        runs: vec![
+                            (files_text(Item::Git, Os::Macos), mono_style(&theme)),
+                            (
+                                strings.tr("profile.page.git.note").to_owned(),
+                                Style::ui(theme.font_s, theme.fg_tertiary),
+                            ),
+                        ],
+                        wrap: None,
+                    },
+                    TOGGLE_W,
+                ),
+                ("cloud desc", desc("profile.page.cloud.desc"), TOGGLE_W),
+            ] {
+                assert_eq!(lines(what, spec, room(cw)), 1, "{what}");
+            }
         }
     }
 }
