@@ -412,10 +412,12 @@ pub fn pwsh_command(script: &str) -> String {
 /// spawn's before integration; one with arguments, cmd and every other shell is left alone) or the
 /// system is not Windows (on macOS and Linux `$PROFILE` follows `HOME`).
 ///
-/// PowerShell follows `USERPROFILE` for `$HOME`, `~`, the FileSystem provider's home, `$PROFILE`
-/// and the PSReadLine history path (measured with 5.1 and 7.7, plan notes "7.1"), so the loader
-/// only has to say so explicitly (a redirected `Documents` folder would otherwise lead the
-/// profile to the real one) and to load the profile itself: `-NoProfile` keeps the real one out.
+/// PowerShell follows `USERPROFILE` for `$HOME`, `~`, the FileSystem provider's home and
+/// `$PROFILE` (measured with 5.1 and 7.7, plan notes "7.1"), so the loader says so explicitly (a
+/// redirected `Documents` folder would otherwise lead the profile to the real one) and loads the
+/// profile itself: `-NoProfile` keeps the real one out. The PSReadLine history path it sets too:
+/// an interactive pwsh 7 keeps it under the real `%APPDATA%` (measured), which would put the
+/// profile's history in the real profile.
 /// The profile's text is evaluated, not the file, so the execution policy does not apply to it;
 /// its unscoped definitions are visible at the prompt because the text runs in the session's
 /// scope. Every path enters through [`pwsh_literal`].
@@ -447,11 +449,18 @@ pub fn profile_powershell(
     let profile = pwsh_literal(&format!(
         "{home}\\Documents\\{folder}\\Microsoft.PowerShell_profile.ps1"
     ));
+    let history_dir = pwsh_literal(&format!(
+        "{home}\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine"
+    ));
+    let history = pwsh_literal(&format!(
+        "{home}\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt"
+    ));
     let home = pwsh_literal(home);
     let mut loader = format!(
         "$PROFILE = {profile}; \
          try {{ Set-Variable -Name HOME -Value {home} -Force -Scope Global }} catch {{}}; \
          try {{ (Get-PSProvider FileSystem).Home = {home} }} catch {{}}; \
+         try {{ $null = [IO.Directory]::CreateDirectory({history_dir}); Set-PSReadLineOption -HistorySavePath {history} }} catch {{}}; \
          if (Test-Path -LiteralPath $PROFILE) {{ try {{ Invoke-Expression (Get-Content -Raw -Encoding UTF8 -LiteralPath $PROFILE) }} catch {{ $_ }} }}"
     );
     if let Some(install) = install {

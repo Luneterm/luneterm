@@ -31,7 +31,7 @@ mod windows {
     use luneterm::spawn::{self, ProfileStart};
 
     const SIZE: PtySize = PtySize {
-        columns: 100,
+        columns: 220,
         rows: 30,
         pixel_width: 0,
         pixel_height: 0,
@@ -69,6 +69,41 @@ mod windows {
         }
     }
 
+    /// `bytes` as text without the escape sequences (CSI, OSC and two-byte ones).
+    fn plain(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\u{1b}' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// The folder of a PowerShell's profile under `Documents`.
     fn folder(program: &str) -> &'static str {
         if program.to_ascii_lowercase().contains("pwsh") {
@@ -87,6 +122,8 @@ mod windows {
         history: String,
         userprofile: String,
         real_ran: String,
+        /// The typed line reached the history file under the profile home.
+        history_saved: bool,
     }
 
     /// Starts `program` as a tab of `profile` in `config_dir` (nothing asked for as directory),
@@ -137,11 +174,17 @@ mod windows {
             .map_err(|e| format!("reader: {:?}", e.kind()))?;
         let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&seen);
+        // ConPTY asks where the cursor is (`ESC [ 6 n`) before it starts the child, and waits for
+        // the answer, as a terminal gives it: the app's engine does; here the reader does.
+        let answer_to = pty.writer();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
+                }
+                for _ in buf[..n].windows(4).filter(|w| w == b"\x1b[6n") {
+                    let _ = answer_to.write_all(b"\x1b[1;1R");
                 }
                 sink.lock().expect("lock").extend_from_slice(&buf[..n]);
             }
@@ -156,7 +199,7 @@ mod windows {
         let want = format!("{}> ", home.display());
         let started = Instant::now();
         loop {
-            let text = String::from_utf8_lossy(&seen.lock().expect("lock")).into_owned();
+            let text = plain(&seen.lock().expect("lock"));
             if text.contains(&want) {
                 break;
             }
@@ -189,6 +232,25 @@ mod windows {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        // PSReadLine saves a line as it is accepted: it is in the profile's history file.
+        let history_file = home
+            .join("AppData")
+            .join("Roaming")
+            .join("Microsoft")
+            .join("Windows")
+            .join("PowerShell")
+            .join("PSReadLine")
+            .join("ConsoleHost_history.txt");
+        let started = Instant::now();
+        let history_saved = loop {
+            if fs::read_to_string(&history_file).is_ok_and(|t| t.contains("WriteAllText")) {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(15) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
         let _ = pty.kill();
         let parts: Vec<&str> = answer.split('|').collect();
         if parts.len() != 7 {
@@ -202,6 +264,7 @@ mod windows {
             history: parts[4].to_owned(),
             userprofile: parts[5].to_owned(),
             real_ran: parts[6].to_owned(),
+            history_saved,
         })
     }
 
@@ -241,7 +304,12 @@ mod windows {
         );
         assert!(
             got.history.starts_with(&home),
-            "the PSReadLine history path is under the profile home"
+            "the PSReadLine history path {:?} is under the profile home {home:?}",
+            got.history
+        );
+        assert!(
+            got.history_saved,
+            "the typed line is in the profile's history file"
         );
     }
 
@@ -322,7 +390,11 @@ mod windows {
                 got.userprofile, home,
                 "$env:USERPROFILE is the profile's again"
             );
-            assert!(got.history.starts_with(&home));
+            assert!(got.history.starts_with(&home), "history {:?}", got.history);
+            assert!(
+                got.history_saved,
+                "the typed line is in the profile's history file"
+            );
         }
     }
 }

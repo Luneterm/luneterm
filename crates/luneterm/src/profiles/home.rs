@@ -201,6 +201,7 @@ fn lstat(path: &Path) -> io::Result<Stat> {
 
 /// A new directory, 0700 on Unix, one level only (never the parents).
 fn make_dir(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {

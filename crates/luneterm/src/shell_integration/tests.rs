@@ -571,6 +571,7 @@ fn a_profile_tabs_powershell_gets_no_profile_and_a_loader_pinned_here() {
     let want = "$PROFILE = 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1'; \
 try { Set-Variable -Name HOME -Value 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home' -Force -Scope Global } catch {}; \
 try { (Get-PSProvider FileSystem).Home = 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home' } catch {}; \
+try { $null = [IO.Directory]::CreateDirectory('C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine'); Set-PSReadLineOption -HistorySavePath 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt' } catch {}; \
 if (Test-Path -LiteralPath $PROFILE) { try { Invoke-Expression (Get-Content -Raw -Encoding UTF8 -LiteralPath $PROFILE) } catch { $_ } }";
     assert_eq!(got[3], want);
     // Windows PowerShell 5 has its own folder.
