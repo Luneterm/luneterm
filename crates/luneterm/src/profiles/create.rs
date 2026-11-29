@@ -154,7 +154,7 @@ pub fn create(
     };
     let copied = match draft.start {
         Start::Copy => match copy_source(profiles, &draft.copy_from, env) {
-            Some(from) => home::copy_settings_files(&from, &home, env.os),
+            Some(from) => home::copy_settings_files(from.as_copy_from(), &home, env.os),
             None => Vec::new(),
         },
         Start::Share | Start::Empty => Vec::new(),
@@ -168,12 +168,30 @@ pub fn create(
     })
 }
 
-/// The home a copy reads: the real one, or a listed profile's. `None` for Default without a known
-/// real home and for a profile that is not listed: nothing is copied.
-fn copy_source(profiles: &Profiles, from: &Choice, env: &Env<'_>) -> Option<PathBuf> {
+/// What a copy reads: the real home (its files where the sharing blocks read them), or a listed
+/// profile's home. `None` for Default without known real paths and for a profile that is not
+/// listed: nothing is copied.
+fn copy_source<'a>(profiles: &Profiles, from: &Choice, env: &Env<'a>) -> Option<CopySource<'a>> {
     match from {
-        Choice::Default => env.real.map(|r| r.home.clone()),
-        Choice::Profile(id) => profiles.get(id).map(|_| home_dir(env.config_dir, id)),
+        Choice::Default => env.real.map(CopySource::Real),
+        Choice::Profile(id) => profiles
+            .get(id)
+            .map(|_| CopySource::Profile(home_dir(env.config_dir, id))),
+    }
+}
+
+/// [`home::CopyFrom`] with the profile home's path owned.
+enum CopySource<'a> {
+    Real(&'a RealPaths),
+    Profile(PathBuf),
+}
+
+impl CopySource<'_> {
+    fn as_copy_from(&self) -> home::CopyFrom<'_> {
+        match self {
+            CopySource::Real(real) => home::CopyFrom::Real(real),
+            CopySource::Profile(home) => home::CopyFrom::Profile(home),
+        }
     }
 }
 

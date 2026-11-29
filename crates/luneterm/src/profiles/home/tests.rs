@@ -619,7 +619,7 @@ fn the_copy_takes_the_settings_files_and_nothing_else() {
     s.file("from/.ssh/id_ed25519", b"key\n");
     s.file("from/.aws/credentials", b"aws\n");
     s.dir("from/.zprofile");
-    let list = copy_settings_files(&from, &to, Os::Macos);
+    let list = copy_settings_files(CopyFrom::Profile(&from), &to, Os::Macos);
     let written: Vec<_> = list
         .iter()
         .filter(|(_, o)| *o == Outcome::Written)
@@ -676,7 +676,7 @@ fn the_copy_takes_a_managed_block_out_and_never_replaces_a_file() {
     );
     s.file("to/.zprofile", b"mine\n");
     s.file("from/.zprofile", b"theirs\n");
-    let list = copy_settings_files(&from, &to, Os::Linux);
+    let list = copy_settings_files(CopyFrom::Profile(&from), &to, Os::Linux);
     let find = |n: &str| list.iter().find(|(p, _)| p == Path::new(n)).expect(n).1;
     assert_eq!(find(".zshrc"), Outcome::Written);
     assert_eq!(fs::read(to.join(".zshrc")).expect("read"), b"export A=1\n");
@@ -691,7 +691,7 @@ fn the_copy_takes_a_managed_block_out_and_never_replaces_a_file() {
     assert_eq!(find(".zprofile"), Outcome::Unchanged);
     assert_eq!(fs::read(to.join(".zprofile")).expect("read"), b"mine\n");
     // A second copy changes nothing.
-    for (p, o) in copy_settings_files(&from, &to, Os::Linux) {
+    for (p, o) in copy_settings_files(CopyFrom::Profile(&from), &to, Os::Linux) {
         assert_ne!(o, Outcome::Written, "{}", p.display());
     }
 }
@@ -718,7 +718,7 @@ fn the_copy_reads_through_a_link_to_a_regular_file_and_writes_only_below_the_des
     let outside = s.dir("outside");
     symlink(&outside, to.join(".config")).expect("link");
     s.file("from/.config/fish/config.fish", b"set x 1\n");
-    let list = copy_settings_files(&from, &to, Os::Linux);
+    let list = copy_settings_files(CopyFrom::Profile(&from), &to, Os::Linux);
     let find = |n: &str| list.iter().find(|(p, _)| p == Path::new(n)).expect(n).1;
     assert_eq!(find(".zshrc"), Outcome::Written);
     let copied = to.join(".zshrc");
@@ -747,7 +747,7 @@ fn the_copy_leaves_a_file_over_1_mib_alone() {
     let from = s.dir("from");
     let to = s.dir("to");
     s.file("from/.zshrc", &vec![b'x'; (MAX_FILE_BYTES + 1) as usize]);
-    let list = copy_settings_files(&from, &to, Os::Macos);
+    let list = copy_settings_files(CopyFrom::Profile(&from), &to, Os::Macos);
     let zshrc = list
         .iter()
         .find(|(p, _)| p == Path::new(".zshrc"))
@@ -759,7 +759,7 @@ fn the_copy_leaves_a_file_over_1_mib_alone() {
 #[test]
 fn the_copy_list_on_windows_has_no_shell_files() {
     let s = Scratch::new("copy-windows-list");
-    let list = copy_settings_files(&s.dir("from"), &s.dir("to"), Os::Windows);
+    let list = copy_settings_files(CopyFrom::Profile(&s.dir("from")), &s.dir("to"), Os::Windows);
     let names: Vec<_> = list
         .iter()
         .map(|(p, _)| p.to_str().expect("utf-8").replace('\\', "/"))
@@ -772,6 +772,91 @@ fn the_copy_list_on_windows_has_no_shell_files() {
             ".gitconfig"
         ]
     );
+}
+
+/// The real home's PowerShell and fish files are read where the sharing blocks read them: the
+/// real config directory (`XDG_CONFIG_HOME`) and, on Windows, the real Documents folder (a
+/// OneDrive redirect), both outside the real home here; the copies land at the profile-home paths.
+#[test]
+fn the_copy_from_the_real_home_reads_the_real_config_and_documents_folders() {
+    let s = Scratch::new("copy-real-dirs");
+    let home = s.dir("real");
+    let to = s.dir("to");
+    let xdg = s.dir("xdg");
+    let docs = s.dir("OneDrive/Documents");
+    s.file("real/.zshrc", b"zshrc\n");
+    s.file("real/.gitconfig", b"[user]\n");
+    s.file("xdg/fish/config.fish", b"fish\n");
+    s.file(
+        "xdg/powershell/Microsoft.PowerShell_profile.ps1",
+        b"pwsh unix\n",
+    );
+    s.file(
+        "OneDrive/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+        b"pwsh 7\n",
+    );
+    s.file(
+        "OneDrive/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+        b"pwsh 5\n",
+    );
+    // Decoys at the fixed relative paths under the real home: never the ones copied.
+    s.file("real/.config/fish/config.fish", b"decoy\n");
+    s.file(
+        "real/.config/powershell/Microsoft.PowerShell_profile.ps1",
+        b"decoy\n",
+    );
+    s.file(
+        "real/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+        b"decoy\n",
+    );
+    let real = RealPaths::detect(
+        &s.path("cfg"),
+        Some(home.clone()),
+        Some(xdg.clone().into_os_string()),
+        Some(docs.clone()),
+    )
+    .expect("real paths");
+    let read = |rel: &str| fs::read(rel.split('/').fold(to.clone(), |p, c| p.join(c)));
+    for (p, o) in copy_settings_files(CopyFrom::Real(&real), &to, Os::Linux) {
+        assert_ne!(o, Outcome::Skipped(Why::BadPath), "{}", p.display());
+    }
+    assert_eq!(read(".zshrc").expect("zshrc"), b"zshrc\n");
+    assert_eq!(read(".gitconfig").expect("gitconfig"), b"[user]\n");
+    assert_eq!(read(".config/fish/config.fish").expect("fish"), b"fish\n");
+    assert_eq!(
+        read(".config/powershell/Microsoft.PowerShell_profile.ps1").expect("pwsh"),
+        b"pwsh unix\n"
+    );
+    // Windows: from the Documents folder, into the profile home's own Documents.
+    let to = s.dir("to-windows");
+    let read = |rel: &str| fs::read(rel.split('/').fold(to.clone(), |p, c| p.join(c)));
+    let list = copy_settings_files(CopyFrom::Real(&real), &to, Os::Windows);
+    assert!(list.iter().all(|(_, o)| *o == Outcome::Written), "{list:?}");
+    assert_eq!(
+        read("Documents/PowerShell/Microsoft.PowerShell_profile.ps1").expect("pwsh 7"),
+        b"pwsh 7\n"
+    );
+    assert_eq!(
+        read("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1").expect("pwsh 5"),
+        b"pwsh 5\n"
+    );
+    // No Documents folder known: the PowerShell files are unavailable, and say so.
+    let real = RealPaths::detect(&s.path("cfg"), Some(home), None, None).expect("real paths");
+    let to = s.dir("to-no-docs");
+    let list = copy_settings_files(CopyFrom::Real(&real), &to, Os::Windows);
+    let pwsh: Vec<_> = list
+        .iter()
+        .filter(|(p, _)| p.ends_with("Microsoft.PowerShell_profile.ps1"))
+        .map(|(_, o)| o.clone())
+        .collect();
+    assert_eq!(
+        pwsh,
+        [
+            Outcome::Skipped(Why::BadPath),
+            Outcome::Skipped(Why::BadPath)
+        ]
+    );
+    assert!(!to.join("Documents").exists());
 }
 
 #[test]

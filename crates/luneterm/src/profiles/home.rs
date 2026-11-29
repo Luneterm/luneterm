@@ -518,39 +518,86 @@ fn reconcile_one(home: &Path, target: &Target, on: bool, real: &RealPaths, os: O
 // ------------------------------------------------------------------------------------- copy
 
 /// The files "Copy another profile" copies (D18): the shell startup files, the PowerShell
-/// profile and `.gitconfig`. Never a directory, a history file or a credential file.
-fn copy_list(os: Os) -> Vec<&'static [&'static str]> {
-    let mut list: Vec<&'static [&'static str]> = Vec::new();
+/// profile and `.gitconfig`, each with the block file it is (`None`: a file no block is written
+/// into). Never a directory, a history file or a credential file.
+fn copy_list(os: Os) -> Vec<(Option<blocks::File>, &'static [&'static str])> {
+    let mut list: Vec<(Option<blocks::File>, &'static [&'static str])> = Vec::new();
     for item in [Item::Shell, Item::Powershell] {
-        list.extend(blocks::targets(item, os).iter().map(|t| t.rel));
+        list.extend(
+            blocks::targets(item, os)
+                .iter()
+                .map(|t| (Some(t.file), t.rel)),
+        );
     }
     if os != Os::Windows {
-        list.push(&[".bash_profile"]);
-        list.push(&[".bash_login"]);
+        list.push((None, &[".bash_profile"]));
+        list.push((None, &[".bash_login"]));
     }
-    list.extend(blocks::targets(Item::Git, os).iter().map(|t| t.rel));
+    list.extend(
+        blocks::targets(Item::Git, os)
+            .iter()
+            .map(|t| (Some(t.file), t.rel)),
+    );
     list
+}
+
+/// Where a copy reads from.
+#[derive(Debug, Clone, Copy)]
+pub enum CopyFrom<'a> {
+    /// The real home: each file from where the sharing block of the same file reads it, so the
+    /// PowerShell and fish files come from the real config directory (`XDG_CONFIG_HOME`) or, on
+    /// Windows, the real Documents folder (a OneDrive redirect too), the rest from the real home.
+    Real(&'a RealPaths),
+    /// Another profile's home: every file at its own relative path.
+    Profile(&'a Path),
+}
+
+impl CopyFrom<'_> {
+    /// The source of the file at `rel` under a profile home; `None` when the real Documents
+    /// folder is not known (Windows).
+    fn source(&self, file: Option<blocks::File>, rel: &[&str], os: Os) -> Option<PathBuf> {
+        use blocks::File as F;
+        let join = |base: &Path, parts: &[&str]| -> PathBuf {
+            parts.iter().fold(base.to_path_buf(), |p, c| p.join(c))
+        };
+        match self {
+            CopyFrom::Profile(home) => Some(join(home, rel)),
+            CopyFrom::Real(real) => match (file, os) {
+                // `rel` is `Documents\<folder>\<profile>`: the part after `Documents`.
+                (Some(F::Pwsh | F::PwshLegacy), Os::Windows) => {
+                    Some(join(real.documents.as_deref()?, &rel[1..]))
+                }
+                // `rel` is `.config/<dir>/<file>`: the part after `.config`.
+                (Some(F::Pwsh | F::Fish), _) => Some(join(&real.config, &rel[1..])),
+                _ => Some(join(&real.home, rel)),
+            },
+        }
+    }
 }
 
 /// Copies the settings files of `from` (the real home, or another profile's home) that `to` does
 /// not have yet. The source may be a link to a regular file and is read up to 1 MiB; a managed
 /// block in it is taken out of the copy. The destination follows the rules of [`reconcile`], and
-/// a file that is already there is never replaced. Returns each file's relative path and what
-/// happened; a source that is not there is [`Outcome::Unchanged`]. Contents are never logged.
-pub fn copy_settings_files(from: &Path, to: &Path, os: Os) -> Vec<(PathBuf, Outcome)> {
+/// a file that is already there is never replaced. Returns each file's relative path under `to`
+/// and what happened; a source that is not there is [`Outcome::Unchanged`], a real Documents
+/// folder that is not known (Windows) [`Why::BadPath`]. Contents are never logged.
+pub fn copy_settings_files(from: CopyFrom<'_>, to: &Path, os: Os) -> Vec<(PathBuf, Outcome)> {
     copy_list(os)
         .into_iter()
-        .map(|rel| {
+        .map(|(file, rel)| {
             let shown: PathBuf = rel.iter().collect();
-            (shown, copy_one(from, to, rel))
+            let outcome = match from.source(file, rel, os) {
+                Some(source) => copy_one(&source, to, rel),
+                None => Outcome::Skipped(Why::BadPath),
+            };
+            (shown, outcome)
         })
         .collect()
 }
 
-fn copy_one(from: &Path, to: &Path, rel: &[&str]) -> Outcome {
-    let source = rel.iter().fold(from.to_path_buf(), |p, c| p.join(c));
+fn copy_one(source: &Path, to: &Path, rel: &[&str]) -> Outcome {
     // `metadata` follows a link: a dotfile that is a link to a regular file is the common case.
-    let meta = match fs::metadata(&source) {
+    let meta = match fs::metadata(source) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Outcome::Unchanged,
         Err(e) => return Outcome::Skipped(Why::Io(e.kind())),
@@ -561,7 +608,7 @@ fn copy_one(from: &Path, to: &Path, rel: &[&str]) -> Outcome {
     if meta.len() > MAX_FILE_BYTES {
         return Outcome::Skipped(Why::TooLarge);
     }
-    let bytes = match read_limited(&source, true) {
+    let bytes = match read_limited(source, true) {
         Ok(b) => b,
         Err(why) => return Outcome::Skipped(why),
     };
