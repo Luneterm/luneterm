@@ -146,6 +146,8 @@ mod windows {
         real_ran: String,
         /// The typed line reached the history file under the profile home.
         history_saved: bool,
+        /// What the terminal showed up to the answer, escape sequences taken out.
+        screen: String,
     }
 
     /// Starts `program` as a tab of `profile` in `config_dir` (nothing asked for as directory),
@@ -274,6 +276,7 @@ mod windows {
             std::thread::sleep(Duration::from_millis(100));
         };
         stop(&mut *pty);
+        let screen = plain(&seen.lock().expect("lock"));
         let parts: Vec<&str> = answer.split('|').collect();
         if parts.len() != 7 {
             return Err(format!("the answer has {} fields", parts.len()));
@@ -287,6 +290,7 @@ mod windows {
             userprofile: parts[5].to_owned(),
             real_ran: parts[6].to_owned(),
             history_saved,
+            screen,
         })
     }
 
@@ -357,6 +361,32 @@ mod windows {
                 .unwrap_or_else(|e| panic!("{program}: {e}"));
             check(program, &config_dir, &p, &got);
             assert_eq!(got.real_ran, "MISSING", "nothing is shared");
+        }
+    }
+
+    /// `New-Item -Path $PROFILE -Type File -Force` leaves an empty profile: the tab starts with
+    /// no error (the loader evaluated `$null` once, and printed the parameter-binding error).
+    #[test]
+    fn an_empty_profile_of_the_profile_starts_without_an_error() {
+        for (n, program) in programs().iter().enumerate() {
+            let s = Scratch::new(&format!("empty{n}"));
+            let config_dir = s.0.join("cfg");
+            let p = profile(Share::default());
+            let dir = home_dir(&config_dir, &p.id)
+                .join("Documents")
+                .join(folder(program));
+            fs::create_dir_all(&dir).expect("profile folder");
+            fs::write(dir.join("Microsoft.PowerShell_profile.ps1"), "").expect("empty profile");
+            let out = s.0.join("answer.txt");
+            let got = run(program, &config_dir, &p, None, true, false, &out)
+                .unwrap_or_else(|e| panic!("{program}: {e}"));
+            assert_eq!(got.function, "MISSING", "{program}: nothing was defined");
+            for error in ["Cannot bind", "Invoke-Expression", "ParameterBinding"] {
+                assert!(
+                    !got.screen.contains(error),
+                    "{program}: the tab printed an error ({error:?})"
+                );
+            }
         }
     }
 

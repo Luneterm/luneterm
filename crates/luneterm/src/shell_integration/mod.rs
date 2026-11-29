@@ -461,7 +461,7 @@ pub fn profile_powershell(
          try {{ Set-Variable -Name HOME -Value {home} -Force -Scope Global }} catch {{}}; \
          try {{ (Get-PSProvider FileSystem).Home = {home} }} catch {{}}; \
          try {{ $null = [IO.Directory]::CreateDirectory({history_dir}); Set-PSReadLineOption -HistorySavePath {history} }} catch {{}}; \
-         if (Test-Path -LiteralPath $PROFILE) {{ try {{ Invoke-Expression (Get-Content -Raw -Encoding UTF8 -LiteralPath $PROFILE) }} catch {{ $_ }} }}"
+         if (Test-Path -LiteralPath $PROFILE) {{ try {{ $__lunetermProfileText = Get-Content -Raw -Encoding UTF8 -LiteralPath $PROFILE; if ($__lunetermProfileText) {{ Invoke-Expression $__lunetermProfileText }} }} catch {{ $_ }} finally {{ Remove-Variable -Name __lunetermProfileText -ErrorAction SilentlyContinue }} }}"
     );
     if let Some(install) = install {
         loader.push_str("; ");
