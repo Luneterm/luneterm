@@ -696,6 +696,126 @@ fn the_copy_takes_a_managed_block_out_and_never_replaces_a_file() {
     }
 }
 
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Every Unix target with a BOM-first file of its own (`<BOM>own <file>\n`).
+fn bom_first_files(s: &Scratch, home_rel: &str) -> Vec<(&'static [&'static str], Vec<u8>)> {
+    let mut files = Vec::new();
+    for item in [Item::Shell, Item::Powershell, Item::Git] {
+        for t in blocks::targets(item, Os::Linux) {
+            let rel = t.rel.join("/");
+            let bytes = [BOM, format!("own {rel}\n").as_bytes()].concat();
+            s.file(&format!("{home_rel}/{rel}"), &bytes);
+            files.push((t.rel, bytes));
+        }
+    }
+    files
+}
+
+#[test]
+fn reconcile_puts_the_block_where_each_files_reader_reads_a_bom() {
+    // F12: a shell reads a BOM as the first bytes of the first line (a block after it would
+    // make BEGIN a parse error), PowerShell, git and fish skip it (a block before it would
+    // put it at the start of the user's first line).
+    let s = Scratch::new("reconcile-bom");
+    let real = real_of(&s);
+    let home = s.dir("home");
+    let files = bom_first_files(&s, "home");
+    let on = reconcile(&home, all_on(), Some(&real), Os::Linux);
+    for (rel, before) in &files {
+        let joined = rel.join("/");
+        assert_eq!(outcome_of(&on, &joined), Outcome::Written, "{joined}");
+        let target = blocks::targets(Item::Shell, Os::Linux)
+            .iter()
+            .chain(blocks::targets(Item::Powershell, Os::Linux))
+            .chain(blocks::targets(Item::Git, Os::Linux))
+            .find(|t| t.rel == *rel)
+            .expect("target");
+        let text = blocks::block_text(target.file, &real.as_dirs(), Os::Linux).expect("text");
+        let block = block(COMMENT_PREFIX, &text);
+        let own = &before[BOM.len()..];
+        let want = match target.file {
+            BlockFile::Fish | BlockFile::Pwsh | BlockFile::Gitconfig => {
+                [BOM, block.as_bytes(), own].concat()
+            }
+            _ => [block.as_bytes(), before.as_slice()].concat(),
+        };
+        let path = rel.iter().fold(home.clone(), |p, c| p.join(c));
+        assert!(
+            fs::read(&path).expect("read") == want,
+            "{joined}: the block is not where its reader needs it"
+        );
+    }
+    // Again: in line. Off: every file as it was.
+    let again = reconcile(&home, all_on(), Some(&real), Os::Linux);
+    assert!(again.iter().all(|(_, o)| *o == Outcome::Unchanged));
+    reconcile(&home, Share::default(), Some(&real), Os::Linux);
+    for (rel, before) in &files {
+        let path = rel.iter().fold(home.clone(), |p, c| p.join(c));
+        assert!(
+            fs::read(&path).expect("read") == *before,
+            "{}: not given back",
+            rel.join("/")
+        );
+    }
+}
+
+#[test]
+fn a_utf16_file_is_left_and_says_so() {
+    // F14: a UTF-16 file gets no block, and the reason is its encoding, not its markers.
+    let s = Scratch::new("reconcile-utf16");
+    let real = real_of(&s);
+    let home = s.dir("home");
+    let utf16 = b"\xff\xfe[\x00u\x00]\x00\n\x00";
+    s.file("home/.gitconfig", utf16);
+    s.file("home/.zshrc", b"\xfe\xff\x00x\x00\n");
+    let on = reconcile(&home, all_on(), Some(&real), Os::Linux);
+    assert_eq!(outcome_of(&on, ".gitconfig"), Outcome::Skipped(Why::Utf16));
+    assert_eq!(outcome_of(&on, ".zshrc"), Outcome::Skipped(Why::Utf16));
+    assert_eq!(fs::read(home.join(".gitconfig")).expect("read"), utf16);
+    let off = reconcile(&home, Share::default(), Some(&real), Os::Linux);
+    assert_eq!(outcome_of(&off, ".gitconfig"), Outcome::Unchanged);
+    assert_eq!(fs::read(home.join(".gitconfig")).expect("read"), utf16);
+}
+
+#[test]
+fn the_copy_takes_the_block_out_of_a_bom_first_file_as_its_reader_reads_it() {
+    // F12, the copy path: a profile whose BOM-first files carry blocks (written by `reconcile`)
+    // copies each file as it was before the block, BOM first.
+    let s = Scratch::new("copy-bom");
+    let real = real_of(&s);
+    let from = s.dir("from");
+    let to = s.dir("to");
+    let files = bom_first_files(&s, "from");
+    reconcile(&from, all_on(), Some(&real), Os::Linux);
+    // The bash files no block is written into are read as bash reads them: a BOM is text, so a
+    // BOM + BEGIN line is not a marker.
+    let plain = [BOM, b"echo plain\n"].concat();
+    s.file("from/.bash_profile", &plain);
+    let resaved = [BOM, block("#", "x\n").as_bytes(), b"echo login\n"].concat();
+    s.file("from/.bash_login", &resaved);
+    let list = copy_settings_files(CopyFrom::Profile(&from), &to, Os::Linux);
+    let find = |n: &str| {
+        list.iter()
+            .find(|(p, _)| p == &n.split('/').collect::<PathBuf>())
+            .expect(n)
+            .1
+    };
+    for (rel, before) in &files {
+        let joined = rel.join("/");
+        assert_eq!(find(&joined), Outcome::Written, "{joined}");
+        let path = rel.iter().fold(to.clone(), |p, c| p.join(c));
+        assert!(
+            fs::read(&path).expect("read") == *before,
+            "{joined}: the copy is not the file without its block"
+        );
+    }
+    assert_eq!(find(".bash_profile"), Outcome::Written);
+    assert_eq!(fs::read(to.join(".bash_profile")).expect("read"), plain);
+    assert_eq!(find(".bash_login"), Outcome::Skipped(Why::Damaged));
+    assert!(!to.join(".bash_login").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn the_copy_reads_through_a_link_to_a_regular_file_and_writes_only_below_the_destination() {
@@ -868,7 +988,7 @@ fn the_block_of_a_shared_file_is_what_the_editor_makes() {
     let home = s.dir("home");
     reconcile(&home, all_on(), Some(&real), Os::Linux);
     let text = blocks::block_text(BlockFile::Bashrc, &real.as_dirs(), Os::Linux).expect("text");
-    let want = block_edit(None, Some(&text), COMMENT_PREFIX);
+    let want = block_edit(None, Some(&text), COMMENT_PREFIX, BlockFile::Bashrc.bom());
     assert_eq!(
         want,
         Edit::Write(fs::read(home.join(".bashrc")).expect("read"))

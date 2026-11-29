@@ -1021,6 +1021,7 @@ fn row_status(
         Why::NotAFile => "profile.page.status.notFile",
         Why::TooLarge => "profile.page.status.tooLarge",
         Why::Damaged => "profile.page.status.damaged",
+        Why::Utf16 => "profile.page.status.utf16",
         Why::NotOwned | Why::BadPath | Why::Io(_) => "profile.page.status.failed",
     };
     let file = file_name(target.rel, os);
@@ -1078,6 +1079,7 @@ fn profile_keys() -> Vec<String> {
         "profile.page.status.notFile",
         "profile.page.status.tooLarge",
         "profile.page.status.damaged",
+        "profile.page.status.utf16",
         "profile.page.status.failed",
         "profile.page.status.nested",
     ]
@@ -3073,6 +3075,10 @@ mod tests {
             (Why::NotAFile, ".gitconfig is not a regular file"),
             (Why::TooLarge, ".gitconfig is too large"),
             (Why::Damaged, ".gitconfig has damaged Luneterm markers"),
+            (
+                Why::Utf16,
+                ".gitconfig is saved as UTF-16; save it as UTF-8",
+            ),
             (Why::NotOwned, ".gitconfig could not be written"),
             (Why::BadPath, ".gitconfig could not be written"),
             (

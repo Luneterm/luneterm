@@ -30,7 +30,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::blocks::{self, COMMENT_PREFIX, Dirs, Edit, Item, Target};
+use super::blocks::{self, Bom, COMMENT_PREFIX, Dirs, Edit, Item, Target};
 use super::{ProfileId, Share, profile_dir};
 use crate::persist;
 use crate::shell_integration::FileKind;
@@ -303,6 +303,8 @@ pub enum Why {
     TooLarge,
     /// The markers are not one BEGIN followed by one END.
     Damaged,
+    /// A block was wanted in a file saved as UTF-16 (a UTF-16 BOM first).
+    Utf16,
     /// There are no usable real paths, or the one this block needs has none.
     BadPath,
     /// Luneterm was started from a profile tab (D23).
@@ -436,8 +438,9 @@ fn put(home: &Path, rel: &[&str], parents: &Parents, bytes: &[u8]) -> Result<(),
     persist::write_atomic(&dir, name, bytes).map_err(|e| Why::Io(e.kind()))
 }
 
-/// Applies `want` (the text of the block, or none) to the file `rel` under `home`.
-fn apply(home: &Path, rel: &[&str], want: Option<&str>) -> Outcome {
+/// Applies `want` (the text of the block, or none) to the file `rel` under `home`, whose reader
+/// takes a UTF-8 BOM as `bom` says.
+fn apply(home: &Path, rel: &[&str], want: Option<&str>, bom: Bom) -> Outcome {
     let Some((name, dirs)) = rel.split_last() else {
         return Outcome::Skipped(Why::BadPath);
     };
@@ -456,9 +459,10 @@ fn apply(home: &Path, rel: &[&str], want: Option<&str>) -> Outcome {
         },
         Parents::Missing => None,
     };
-    match blocks::edit(existing.as_deref(), want, COMMENT_PREFIX) {
+    match blocks::edit(existing.as_deref(), want, COMMENT_PREFIX, bom) {
         Edit::Keep => Outcome::Unchanged,
         Edit::Damaged => Outcome::Skipped(Why::Damaged),
+        Edit::Utf16 => Outcome::Skipped(Why::Utf16),
         // `read_target` made sure it is a regular file; `remove_file` never follows a link.
         Edit::Delete => match fs::remove_file(&path) {
             Ok(()) => Outcome::Removed,
@@ -512,14 +516,15 @@ fn reconcile_one(home: &Path, target: &Target, on: bool, real: &RealPaths, os: O
     } else {
         None
     };
-    apply(home, target.rel, text.as_deref())
+    apply(home, target.rel, text.as_deref(), target.file.bom())
 }
 
 // ------------------------------------------------------------------------------------- copy
 
 /// The files "Copy another profile" copies (D18): the shell startup files, the PowerShell
 /// profile and `.gitconfig`, each with the block file it is (`None`: a file no block is written
-/// into). Never a directory, a history file or a credential file.
+/// into, `.bash_profile` and `.bash_login`, read by bash). Never a directory, a history file or a
+/// credential file.
 fn copy_list(os: Os) -> Vec<(Option<blocks::File>, &'static [&'static str])> {
     let mut list: Vec<(Option<blocks::File>, &'static [&'static str])> = Vec::new();
     for item in [Item::Shell, Item::Powershell] {
@@ -587,7 +592,8 @@ pub fn copy_settings_files(from: CopyFrom<'_>, to: &Path, os: Os) -> Vec<(PathBu
         .map(|(file, rel)| {
             let shown: PathBuf = rel.iter().collect();
             let outcome = match from.source(file, rel, os) {
-                Some(source) => copy_one(&source, to, rel),
+                // A file with no block of its own is a bash file: a BOM is its text.
+                Some(source) => copy_one(&source, to, rel, file.map_or(Bom::Text, |f| f.bom())),
                 None => Outcome::Skipped(Why::BadPath),
             };
             (shown, outcome)
@@ -595,7 +601,7 @@ pub fn copy_settings_files(from: CopyFrom<'_>, to: &Path, os: Os) -> Vec<(PathBu
         .collect()
 }
 
-fn copy_one(source: &Path, to: &Path, rel: &[&str]) -> Outcome {
+fn copy_one(source: &Path, to: &Path, rel: &[&str], bom: Bom) -> Outcome {
     // `metadata` follows a link: a dotfile that is a link to a regular file is the common case.
     let meta = match fs::metadata(source) {
         Ok(m) => m,
@@ -612,8 +618,9 @@ fn copy_one(source: &Path, to: &Path, rel: &[&str]) -> Outcome {
         Ok(b) => b,
         Err(why) => return Outcome::Skipped(why),
     };
-    let bytes = match blocks::edit(Some(&bytes), None, COMMENT_PREFIX) {
-        Edit::Keep => bytes,
+    let bytes = match blocks::edit(Some(&bytes), None, COMMENT_PREFIX, bom) {
+        // A UTF-16 file has no block to take out (`Utf16` is only for a wanted block).
+        Edit::Keep | Edit::Utf16 => bytes,
         Edit::Write(without_block) => without_block,
         // Nothing but a block: nothing to copy.
         Edit::Delete => return Outcome::Unchanged,

@@ -576,6 +576,109 @@ fn a_missing_include_target_is_silent() {
     assert_eq!(git_value(&git, &w.profile, "user.name"), "");
 }
 
+// ----------------------------------------------------------------------------- a BOM first
+
+/// The UTF-8 byte order mark.
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// The `own:` lines of `out`.
+fn own_lines(out: &str) -> Vec<&str> {
+    out.lines().filter(|l| l.starts_with("own:")).collect()
+}
+
+/// F12: a profile's own startup file that starts with a UTF-8 BOM runs, after sharing is turned
+/// on, every line it ran before (and the block runs too); turned off, it is byte for byte what
+/// it was. A shell reads the BOM as part of the first word, so its own first line fails before
+/// and after alike; PowerShell and fish skip it, so both their lines run before and after.
+#[test]
+fn a_bom_first_file_runs_what_it_ran_before_sharing_was_turned_on() {
+    // (shell, its arguments, the file in the profile's home and in the real home, one line that
+    // prints `<word>`)
+    type Case = (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static str,
+        fn(&str) -> String,
+    );
+    let echo: fn(&str) -> String = |w| format!("echo {w}\n");
+    let pwsh: fn(&str) -> String = |w| format!("Write-Output '{w}'\n");
+    let cases: [Case; 6] = [
+        (&["zsh"], &["-i", "-c", "true"], ".zshrc", echo),
+        (&["bash"], &["-i", "-c", "true"], ".bashrc", echo),
+        (&["sh"], &["-l", "-c", "true"], ".profile", echo),
+        (&["dash"], &["-l", "-c", "true"], ".profile", echo),
+        (&["fish"], &["-c", "true"], ".config/fish/config.fish", echo),
+        (
+            &["pwsh"],
+            &["-NoLogo", "-NonInteractive", "-Command", "$null"],
+            ".config/powershell/Microsoft.PowerShell_profile.ps1",
+            pwsh,
+        ),
+    ];
+    for (names, args, rel, line) in cases {
+        let Some(shell) = need(names) else { continue };
+        let w = World::new(&format!("bom-{}", names[0]), Share::default());
+        w.real_file(rel, &line("shared:ran"));
+        let own: Vec<u8> = [
+            BOM,
+            line("own:first").as_bytes(),
+            line("own:second").as_bytes(),
+        ]
+        .concat();
+        let path = rel.split('/').fold(w.profile.clone(), |p, c| p.join(c));
+        fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+        fs::write(&path, &own).expect("own file");
+        let before = run(&shell, args, &w.profile, &[]);
+        let ran_before = own_lines(&before);
+        assert!(
+            ran_before.contains(&"own:second"),
+            "{}: the file's own second line did not run before: {before}",
+            names[0]
+        );
+        w.reconcile(shells());
+        let after = run(&shell, args, &w.profile, &[]);
+        has(
+            &after,
+            "shared:ran",
+            &format!("{}: the block ran", names[0]),
+        );
+        assert_eq!(
+            own_lines(&after),
+            ran_before,
+            "{}: the file's own lines that ran before",
+            names[0]
+        );
+        w.reconcile(Share::default());
+        assert!(
+            fs::read(&path).expect("read") == own,
+            "{}: sharing off gives the file back",
+            names[0]
+        );
+    }
+}
+
+#[test]
+fn a_bom_first_gitconfig_keeps_its_own_settings_and_reads_the_shared_ones() {
+    let Some(git) = need(&["git"]) else { return };
+    let w = World::new("bom-git", Share::default());
+    w.real_file(
+        ".gitconfig",
+        "[user]\n\tname = Real Name\n\temail = real@example.com\n",
+    );
+    let own = [BOM, b"[user]\n\tname = Own Name\n".as_slice()].concat();
+    let path = w.profile.join(".gitconfig");
+    fs::write(&path, &own).expect("own file");
+    assert_eq!(git_value(&git, &w.profile, "user.name"), "Own Name");
+    w.reconcile(shells());
+    assert_eq!(git_value(&git, &w.profile, "user.name"), "Own Name");
+    assert_eq!(
+        git_value(&git, &w.profile, "user.email"),
+        "real@example.com"
+    );
+    w.reconcile(Share::default());
+    assert!(fs::read(&path).expect("read") == own, "git: given back");
+}
+
 // ---------------------------------------------------------------------------------- targets
 
 #[test]

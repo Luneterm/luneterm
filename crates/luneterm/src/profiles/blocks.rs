@@ -63,10 +63,40 @@ pub enum Edit {
     Write(Vec<u8>),
     /// The file held nothing but the block (and white space): remove it.
     Delete,
-    /// The markers are not one BEGIN followed by one END, or a block is wanted in a UTF-16 file
-    /// (a BOM `FF FE` or `FE FF` first), which ASCII lines would make unreadable. Nothing is
-    /// changed, whatever is wanted.
+    /// The markers are not one BEGIN followed by one END. Nothing is changed, whatever is wanted.
     Damaged,
+    /// A block is wanted in a UTF-16 file (a BOM `FF FE` or `FE FF` first), which ASCII lines
+    /// would make unreadable. Nothing is changed.
+    Utf16,
+}
+
+/// How the reader of a file takes a UTF-8 BOM at its byte 0 (review F12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bom {
+    /// As an encoding mark, not text: PowerShell, git and fish skip it (fish since 2.x, issue
+    /// 1518). The rules of [`edit`] apply to the bytes after it, the block goes after it, and a
+    /// BEGIN after it is matched.
+    Mark,
+    /// As the first bytes of the first line: zsh, bash, sh and dash read it as part of the first
+    /// word, so a BOM + BEGIN line would be a parse error and stop the whole file. A BOM is then
+    /// the user's bytes like any others: the block goes before it, and a BOM + BEGIN line is not a
+    /// marker line.
+    Text,
+}
+
+impl File {
+    /// How this file's reader takes a UTF-8 BOM at byte 0.
+    pub fn bom(self) -> Bom {
+        match self {
+            File::Zshenv
+            | File::Zprofile
+            | File::Zshrc
+            | File::Zlogin
+            | File::Profile
+            | File::Bashrc => Bom::Text,
+            File::Fish | File::Pwsh | File::PwshLegacy | File::Gitconfig => Bom::Mark,
+        }
+    }
 }
 
 /// One line of a file: where it starts, where its content ends (before the `\n`) and where the
@@ -123,15 +153,18 @@ fn comparable(line: &[u8]) -> &[u8] {
 /// - one BEGIN followed later by one END: a wanted block replaces the lines from BEGIN to END
 ///   (the line end after END stays), or nothing when they are equal; without `want` those lines
 ///   and the one line break after END are removed, and the file is deleted when only ASCII white
-///   space (after a UTF-8 BOM, if any) is left;
+///   space (after a UTF-8 BOM, if any, for [`Bom::Mark`]) is left;
 /// - anything else (two BEGINs, an END first, a BEGIN with no END): [`Edit::Damaged`].
 ///
-/// A UTF-8 BOM at byte 0 is outside the block: the rules apply to the bytes after it, and it
-/// stays first in a written file (so the BOM never lands at the start of the user's first line,
-/// and a file re-saved with a BOM still has its BEGIN matched). A file that starts with a UTF-16
-/// BOM gets no block ([`Edit::Damaged`] when one is wanted; it cannot hold a marker line, so
-/// without `want` it is kept).
-pub fn edit(existing: Option<&[u8]>, want: Option<&str>, prefix: &str) -> Edit {
+/// `bom` is how the file's reader takes a UTF-8 BOM at byte 0. [`Bom::Mark`]: the BOM is outside
+/// the block, the rules apply to the bytes after it, and it stays first in a written file (so it
+/// never lands at the start of the user's first line, and a file re-saved with a BOM still has
+/// its BEGIN matched). [`Bom::Text`]: the BOM is one of the file's bytes, so a block goes before
+/// it as before any other bytes (a BOM + BEGIN first line would stop a shell reading the file at
+/// all). A file that starts with a UTF-16 BOM gets no block, whatever `bom` is
+/// ([`Edit::Utf16`] when one is wanted; it cannot hold a marker line, so without `want` it is
+/// kept).
+pub fn edit(existing: Option<&[u8]>, want: Option<&str>, prefix: &str, bom: Bom) -> Edit {
     let new_block = want.map(|text| block(prefix, text));
     let Some(bytes) = existing else {
         return match new_block {
@@ -141,11 +174,13 @@ pub fn edit(existing: Option<&[u8]>, want: Option<&str>, prefix: &str) -> Edit {
     };
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return match new_block {
-            Some(_) => Edit::Damaged,
+            Some(_) => Edit::Utf16,
             None => Edit::Keep,
         };
     }
-    if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
+    if bom == Bom::Mark
+        && let Some(rest) = bytes.strip_prefix(UTF8_BOM)
+    {
         return match edit_text(rest, new_block, prefix) {
             Edit::Write(after) => Edit::Write([UTF8_BOM, after.as_slice()].concat()),
             other => other,

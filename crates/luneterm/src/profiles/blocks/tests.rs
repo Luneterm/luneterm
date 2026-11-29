@@ -20,8 +20,21 @@ fn write_of(edit: Edit) -> Vec<u8> {
     }
 }
 
+fn ed_as(bom: Bom, existing: Option<&[u8]>, want: Option<&str>) -> Edit {
+    edit(existing, want, "#", bom)
+}
+
+/// Both BOM modes, which must agree on a file that does not start with a UTF-8 BOM.
 fn ed(existing: Option<&[u8]>, want: Option<&str>) -> Edit {
-    edit(existing, want, "#")
+    let mark = ed_as(Bom::Mark, existing, want);
+    if !existing.is_some_and(|b| b.starts_with(BOM)) {
+        assert_eq!(
+            ed_as(Bom::Text, existing, want),
+            mark,
+            "the two modes differ on {existing:?}"
+        );
+    }
+    mark
 }
 
 // ---------------------------------------------------------------------------------- the editor
@@ -143,7 +156,28 @@ fn an_end_line_with_no_line_end_is_replaced_without_adding_one() {
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
 #[test]
+fn each_file_says_how_its_reader_takes_a_bom() {
+    // F12: the shells of sh, bash, zsh and dash read a BOM as text; PowerShell, git and fish
+    // skip it.
+    for (file, bom) in [
+        (File::Zshenv, Bom::Text),
+        (File::Zprofile, Bom::Text),
+        (File::Zshrc, Bom::Text),
+        (File::Zlogin, Bom::Text),
+        (File::Profile, Bom::Text),
+        (File::Bashrc, Bom::Text),
+        (File::Fish, Bom::Mark),
+        (File::Pwsh, Bom::Mark),
+        (File::PwshLegacy, Bom::Mark),
+        (File::Gitconfig, Bom::Mark),
+    ] {
+        assert_eq!(file.bom(), bom, "{file:?}");
+    }
+}
+
+#[test]
 fn a_utf8_bom_stays_at_byte_zero_and_the_block_goes_after_it() {
+    let ed = |existing: Option<&[u8]>, want| ed_as(Bom::Mark, existing, want);
     // No marker: the block after the BOM, the user's first line unchanged after the block.
     let file = [BOM, b"Set-Alias zz Get-Date\r\n"].concat();
     let written = write_of(ed(Some(&file), Some("a\n")));
@@ -180,14 +214,40 @@ fn a_utf8_bom_stays_at_byte_zero_and_the_block_goes_after_it() {
 }
 
 #[test]
+fn a_utf8_bom_of_a_shell_file_is_its_first_bytes_and_the_block_goes_before_it() {
+    let ed = |existing: Option<&[u8]>, want| ed_as(Bom::Text, existing, want);
+    // No marker: the block first, then every byte of the file, the BOM included (the user's
+    // first line reads as it did, and the block's lines parse).
+    let file = [BOM, b"echo first\n"].concat();
+    let written = write_of(ed(Some(&file), Some("a\n")));
+    assert_eq!(written, [blk("a\n").as_bytes(), file.as_slice()].concat());
+    assert_eq!(ed(Some(&written), Some("a\n")), Edit::Keep);
+    assert_eq!(ed(Some(&written), None), Edit::Write(file.clone()));
+    assert_eq!(ed(Some(&file), None), Edit::Keep);
+    // A BOM and only white space after the block is the user's: kept, not deleted.
+    let only = [blk("a\n").as_bytes(), BOM, b"\n"].concat();
+    assert_eq!(ed(Some(&only), None), Edit::Write([BOM, b"\n"].concat()));
+    // A BOM + BEGIN first line is not a marker line: the END after it has no BEGIN.
+    let resaved = [BOM, blk("a\n").as_bytes(), b"mine\n"].concat();
+    assert_eq!(ed(Some(&resaved), Some("b\n")), Edit::Damaged);
+    assert_eq!(ed(Some(&resaved), None), Edit::Damaged);
+}
+
+#[test]
 fn a_utf16_file_gets_no_block() {
-    for file in [
-        &b"\xff\xfeS\x00e\x00t\x00\r\x00\n\x00"[..],
-        b"\xfe\xff\x00S\x00e\x00t\x00\n",
-        b"\xff\xfe",
-    ] {
-        assert_eq!(ed(Some(file), Some("a\n")), Edit::Damaged, "{file:?}");
-        assert_eq!(ed(Some(file), None), Edit::Keep, "{file:?}");
+    for bom in [Bom::Mark, Bom::Text] {
+        for file in [
+            &b"\xff\xfeS\x00e\x00t\x00\r\x00\n\x00"[..],
+            b"\xfe\xff\x00S\x00e\x00t\x00\n",
+            b"\xff\xfe",
+        ] {
+            assert_eq!(
+                ed_as(bom, Some(file), Some("a\n")),
+                Edit::Utf16,
+                "{bom:?} {file:?}"
+            );
+            assert_eq!(ed_as(bom, Some(file), None), Edit::Keep, "{bom:?} {file:?}");
+        }
     }
 }
 
@@ -235,8 +295,12 @@ impl Rng {
     }
 }
 
-fn has_marker_line(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
+/// A marker line as `bom` reads the file: for [`Bom::Mark`] after a BOM at byte 0.
+fn has_marker_line(bytes: &[u8], bom: Bom) -> bool {
+    let bytes = match bom {
+        Bom::Mark => bytes.strip_prefix(BOM).unwrap_or(bytes),
+        Bom::Text => bytes,
+    };
     let (b, e) = (begin("#"), end("#"));
     lines(bytes).iter().any(|l| {
         let t = comparable(&bytes[l.start..l.end]);
@@ -246,8 +310,8 @@ fn has_marker_line(bytes: &[u8]) -> bool {
 
 /// Random bytes with no marker line: line ends of both kinds, spaces, the marker's own words in
 /// pieces, invalid UTF-8, NUL, a UTF-8 BOM (at the start too); never a UTF-16 BOM first, which
-/// gets no block.
-fn random_file(rng: &mut Rng) -> Vec<u8> {
+/// gets no block. "No marker line" as `bom` reads the file.
+fn random_file(rng: &mut Rng, bom: Bom) -> Vec<u8> {
     const PIECES: [&[u8]; 17] = [
         b"\xEF\xBB\xBF",
         b"a",
@@ -272,7 +336,7 @@ fn random_file(rng: &mut Rng) -> Vec<u8> {
         for _ in 0..rng.below(24) {
             out.extend_from_slice(PIECES[rng.below(PIECES.len())]);
         }
-        if !has_marker_line(&out) && !out.starts_with(b"\xff\xfe") {
+        if !has_marker_line(&out, bom) && !out.starts_with(b"\xff\xfe") {
             return out;
         }
     }
@@ -280,13 +344,15 @@ fn random_file(rng: &mut Rng) -> Vec<u8> {
 
 const DEFAULT_SEEDS: u64 = 300;
 
-/// Only ASCII white space after a UTF-8 BOM, if any: what is left is deleted.
-fn is_blank(bytes: &[u8]) -> bool {
-    bytes
-        .strip_prefix(BOM)
-        .unwrap_or(bytes)
-        .iter()
-        .all(u8::is_ascii_whitespace)
+/// Only ASCII white space (after a UTF-8 BOM at byte 0, for [`Bom::Mark`]): what is left is
+/// deleted.
+fn is_blank(bytes: &[u8], bom: Bom) -> bool {
+    match bom {
+        Bom::Mark => bytes.strip_prefix(BOM).unwrap_or(bytes),
+        Bom::Text => bytes,
+    }
+    .iter()
+    .all(u8::is_ascii_whitespace)
 }
 
 #[test]
@@ -294,37 +360,54 @@ fn insert_then_remove_gives_the_bytes_back_and_inserting_twice_changes_nothing()
     let seeds = std::env::var("LUNETERM_BLOCKS_FUZZ_SEEDS").map_or(DEFAULT_SEEDS, |v| {
         v.parse().expect("LUNETERM_BLOCKS_FUZZ_SEEDS is a number")
     });
-    let (mut deleted, mut mid) = (0, 0);
+    for bom in [Bom::Mark, Bom::Text] {
+        property(seeds, bom);
+    }
+}
+
+/// The property test under one BOM mode.
+fn property(seeds: u64, bom: Bom) {
+    let ed = |existing: Option<&[u8]>, want| ed_as(bom, existing, want);
+    let (mut deleted, mut mid, mut bom_first) = (0, 0, 0);
     for seed in 0..seeds {
         let mut rng = Rng(seed);
-        let orig = random_file(&mut rng);
+        let orig = random_file(&mut rng, bom);
+        bom_first += usize::from(orig.starts_with(BOM));
         let text = if rng.below(2) == 0 {
             "x\n"
         } else {
             "line one\n\tline two\n"
         };
-        let blank = is_blank(&orig);
+        let blank = is_blank(&orig, bom);
         let written = write_of(ed(Some(&orig), Some(text)));
         assert_eq!(
             ed(Some(&written), Some(text)),
             Edit::Keep,
-            "seed {seed}: twice"
+            "{bom:?} seed {seed}: twice"
         );
         let removed = ed(Some(&written), None);
         if blank {
-            assert_eq!(removed, Edit::Delete, "seed {seed}: only white space left");
+            assert_eq!(
+                removed,
+                Edit::Delete,
+                "{bom:?} seed {seed}: only white space left"
+            );
             deleted += 1;
         } else {
             assert_eq!(
                 removed,
                 Edit::Write(orig.clone()),
-                "seed {seed}: round trip"
+                "{bom:?} seed {seed}: round trip"
             );
         }
         // A new text replaces the old one, and removing that gives the bytes back too.
         let other = write_of(ed(Some(&written), Some("other\n")));
-        assert_ne!(other, written, "seed {seed}");
-        assert_eq!(ed(Some(&other), Some("other\n")), Edit::Keep, "seed {seed}");
+        assert_ne!(other, written, "{bom:?} seed {seed}");
+        assert_eq!(
+            ed(Some(&other), Some("other\n")),
+            Edit::Keep,
+            "{bom:?} seed {seed}"
+        );
         let back = ed(Some(&other), None);
         assert_eq!(
             back,
@@ -335,24 +418,25 @@ fn insert_then_remove_gives_the_bytes_back_and_inserting_twice_changes_nothing()
             }
         );
         // The block in the middle of a file: the bytes either side stay.
-        let mut head = random_file(&mut rng);
+        let mut head = random_file(&mut rng, bom);
         if !head.is_empty() && head.last() != Some(&b'\n') {
             head.push(b'\n');
         }
-        let tail = random_file(&mut rng);
+        let tail = random_file(&mut rng, bom);
         let file = [head.as_slice(), blk(text).as_bytes(), tail.as_slice()].concat();
-        if has_marker_line(&[head.as_slice(), tail.as_slice()].concat()) {
+        if has_marker_line(&[head.as_slice(), tail.as_slice()].concat(), bom) {
             continue;
         }
         assert_eq!(
             ed(Some(&file), Some(text)),
             Edit::Keep,
-            "seed {seed}: middle"
+            "{bom:?} seed {seed}: middle"
         );
         let joined = [head.as_slice(), tail.as_slice()].concat();
-        // A BOM is skipped only at byte 0 of the file, that is at the start of `head`.
+        // A BOM is skipped only at byte 0 of the file, that is at the start of `head`, and only
+        // by a reader that takes it as a mark.
         let left_blank = if head.starts_with(BOM) {
-            is_blank(&joined)
+            is_blank(&joined, bom)
         } else {
             joined.iter().all(u8::is_ascii_whitespace)
         };
@@ -361,17 +445,25 @@ fn insert_then_remove_gives_the_bytes_back_and_inserting_twice_changes_nothing()
         } else {
             Edit::Write(joined)
         };
-        assert_eq!(ed(Some(&file), None), want, "seed {seed}: middle removal");
+        assert_eq!(
+            ed(Some(&file), None),
+            want,
+            "{bom:?} seed {seed}: middle removal"
+        );
         mid += 1;
         // Two blocks are damaged whatever is wanted.
         let two = [file.as_slice(), blk(text).as_bytes()].concat();
-        assert_eq!(ed(Some(&two), Some(text)), Edit::Damaged, "seed {seed}");
-        assert_eq!(ed(Some(&two), None), Edit::Damaged, "seed {seed}");
+        assert_eq!(
+            ed(Some(&two), Some(text)),
+            Edit::Damaged,
+            "{bom:?} seed {seed}"
+        );
+        assert_eq!(ed(Some(&two), None), Edit::Damaged, "{bom:?} seed {seed}");
     }
     if seeds >= DEFAULT_SEEDS {
         assert!(
-            deleted > 0 && mid > seeds / 2,
-            "deleted {deleted}, middle {mid}"
+            deleted > 0 && mid > seeds / 2 && bom_first > 0,
+            "{bom:?}: deleted {deleted}, middle {mid}, BOM first {bom_first}"
         );
     }
 }

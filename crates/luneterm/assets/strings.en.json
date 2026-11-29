@@ -287,6 +287,7 @@
     "profile.page.status.notFile": "Not changed: {0} is not a regular file",
     "profile.page.status.tooLarge": "Not changed: {0} is too large",
     "profile.page.status.damaged": "Not changed: {0} has damaged Luneterm markers",
+    "profile.page.status.utf16": "Not changed: {0} is saved as UTF-16; save it as UTF-8",
     "profile.page.status.failed": "Not changed: {0} could not be written",
     "profile.page.status.nested": "Sharing cannot be changed from a Luneterm started inside a profile",
     "profile.delete.title": "Delete profile \"{0}\"?",
