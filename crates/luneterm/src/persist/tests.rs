@@ -1165,9 +1165,10 @@ fn a_directory_with_only_profiles_is_still_a_new_install() {
 #[test]
 fn a_tab_of_a_profile_that_is_not_listed_is_not_restored() {
     let s = Scratch::new("profiles-restore");
+    // Tabs are told apart by title: a `cwd` of `/a` is not absolute on Windows and is dropped.
     let ws = br#"{"version":1,"active":2,"tabs":[
-        {"cwd":"/a"},{"cwd":"/b","profile":"gone1","group":"G"},
-        {"cwd":"/c","profile":"p7k2m","group":"H"},{"cwd":"/d","profile":"gone1"}],
+        {"title":"a"},{"title":"b","profile":"gone1","group":"G"},
+        {"title":"c","profile":"p7k2m","group":"H"},{"title":"d","profile":"gone1"}],
         "groups":[{"name":"G","color":"red","collapsed":false},{"name":"H","color":"blue","collapsed":true}]}"#;
     fs::write(s.0.join(WORKSPACE_FILE), ws).expect("write");
     // With the profile listed: the tabs of listed profiles stay, the active one is the same tab.
@@ -1178,12 +1179,12 @@ fn a_tab_of_a_profile_that_is_not_listed_is_not_restored() {
     .expect("write");
     let (_, start) = Persist::load(s.store());
     let restored = start.workspace.expect("a workspace");
-    let dirs: Vec<_> = restored
+    let titles: Vec<_> = restored
         .tabs
         .iter()
-        .map(|t| t.working_directory.as_deref().expect("cwd"))
+        .map(|t| t.manual_title.as_deref().expect("title"))
         .collect();
-    assert_eq!(dirs, ["/a", "/c"]);
+    assert_eq!(titles, ["a", "c"]);
     assert_eq!(restored.active, 1);
     assert_eq!(restored.tabs[1].profile.as_deref(), Some("p7k2m"));
     let groups: Vec<_> = restored.groups.iter().map(|g| g.name.as_str()).collect();
@@ -1198,7 +1199,7 @@ fn a_tab_of_a_profile_that_is_not_listed_is_not_restored() {
     // Only profile tabs, and none listed: no workspace, as for an empty one.
     fs::write(
         s.0.join(WORKSPACE_FILE),
-        br#"{"version":1,"tabs":[{"cwd":"/b","profile":"gone1"}]}"#,
+        br#"{"version":1,"tabs":[{"title":"b","profile":"gone1"}]}"#,
     )
     .expect("write");
     let (_, start) = Persist::load(s.store());
