@@ -834,6 +834,7 @@ fn every_shell_text_parses_in_the_shells_that_are_installed() {
 fn run(shell: &Path, args: &[&str], home: &Path, extra: &[(&str, &Path)]) -> String {
     let mut cmd = Command::new(shell);
     cmd.args(args)
+        .current_dir(home)
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
@@ -1084,8 +1085,11 @@ fn the_git_block_includes_the_real_files_first_so_the_profiles_own_settings_win(
     let d = dirs_of(&h.real, &h.config);
     let block_file = block_text(File::Gitconfig, &d, Os::Linux).expect("text");
     let ask = |home: &Path, key: &str| {
+        // In the home, not the checkout: a worktree's `.git` names a directory a container does
+        // not have, and git then fails before it reads any config.
         let out = Command::new(&git)
             .args(["config", "--global", "--includes", "--get", key])
+            .current_dir(home)
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
