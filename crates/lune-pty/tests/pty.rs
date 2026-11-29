@@ -374,7 +374,21 @@ echo job-ended"#;
         let job = poll("the job owning the terminal", || {
             s.pty.foreground_process().filter(|p| *p != shell)
         });
+        // The shell makes the job's group foreground before the child has run `trap`; only once
+        // it is `sleep` (the `exec` after the trap; ignored signals stay ignored across it) does
+        // it ignore SIGHUP for certain.
+        poll("the job past its trap", || is_sleep(job).then_some(()));
         (s, shell, job)
+    }
+
+    /// Whether `pid`'s command is `sleep` (`ps` gives a full path on macOS).
+    fn is_sleep(pid: u32) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let comm = String::from_utf8_lossy(&out.stdout);
+        comm.trim().rsplit('/').next() == Some("sleep")
     }
 
     /// The drop's ending, waited for: true only once the shell is reaped and the foreground job

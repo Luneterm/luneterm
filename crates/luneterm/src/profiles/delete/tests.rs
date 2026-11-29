@@ -542,7 +542,28 @@ echo job-ended"#;
         assert!(t.elapsed() < Duration::from_secs(10), "no foreground job");
         thread::sleep(Duration::from_millis(20));
     };
+    // The shell makes the job's group foreground before the child has run `trap`; only once it is
+    // `sleep` (the `exec` after the trap; ignored signals stay ignored across it) does it ignore
+    // SIGHUP for certain.
+    while !is_sleep(job) {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the job never reached its sleep"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     (crate::session::session_on(pty), job)
+}
+
+/// Whether `pid`'s command is `sleep` (`ps` gives a full path on macOS).
+#[cfg(unix)]
+fn is_sleep(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let comm = String::from_utf8_lossy(&out.stdout);
+    comm.trim().rsplit('/').next() == Some("sleep")
 }
 
 /// Plan 10.5 as amended (2026-11-30): the delete ends what a plain close ends. A foreground job
