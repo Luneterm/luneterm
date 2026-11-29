@@ -86,40 +86,52 @@ fn outcome_of(list: &[(Target, Outcome)], rel: &str) -> Outcome {
         .1
 }
 
+/// `path` as an absolute path of this system: on Windows a Unix-looking one gets a drive.
+fn p(path: &str) -> PathBuf {
+    PathBuf::from(abs_text(path))
+}
+
+fn abs_text(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
 const MARK: &str = "luneterm profile: shared from your home";
 
 // ------------------------------------------------------------------------------------ detect
 
 #[test]
 fn the_real_home_is_what_it_is_given_and_the_config_is_xdg_or_dot_config() {
-    let r =
-        RealPaths::detect(Path::new("/c"), Some("/Users/a".into()), None, None).expect("detect");
-    assert_eq!(r.home, Path::new("/Users/a"));
+    let r = RealPaths::detect(p("/c").as_path(), Some(p("/Users/a")), None, None).expect("detect");
+    assert_eq!(r.home, p("/Users/a"));
     assert_eq!(
         r.config,
-        Path::new("/Users/a/.config"),
+        p("/Users/a/.config"),
         "not Library/Application Support"
     );
     assert_eq!(r.documents, None);
     assert!(!r.nested);
     let r = RealPaths::detect(
-        Path::new("/c"),
-        Some("/Users/a".into()),
-        Some("/x/cfg".into()),
-        Some("/Users/a/Documents".into()),
+        p("/c").as_path(),
+        Some(p("/Users/a")),
+        Some(p("/x/cfg").into()),
+        Some(p("/Users/a/Documents")),
     )
     .expect("detect");
-    assert_eq!(r.config, Path::new("/x/cfg"));
+    assert_eq!(r.config, p("/x/cfg"));
     assert_eq!(
         r.documents.as_deref(),
-        Some(Path::new("/Users/a/Documents"))
+        Some(p("/Users/a/Documents").as_path())
     );
 }
 
 #[test]
 fn a_home_that_is_missing_relative_or_has_a_control_character_is_refused() {
     let detect = |home: Option<&str>| {
-        RealPaths::detect(Path::new("/c"), home.map(PathBuf::from), None, None)
+        RealPaths::detect(p("/c").as_path(), home.map(PathBuf::from), None, None)
     };
     assert_eq!(detect(None), Err(HomeError::NoHome));
     for bad in [
@@ -139,7 +151,7 @@ fn a_home_that_is_missing_relative_or_has_a_control_character_is_refused() {
         use std::os::unix::ffi::OsStringExt;
         let raw = PathBuf::from(OsString::from_vec(b"/a\xffb".to_vec()));
         assert_eq!(
-            RealPaths::detect(Path::new("/c"), Some(raw), None, None),
+            RealPaths::detect(p("/c").as_path(), Some(raw), None, None),
             Err(HomeError::BadPath)
         );
     }
@@ -150,25 +162,25 @@ fn a_home_that_is_missing_relative_or_has_a_control_character_is_refused() {
 #[test]
 fn an_xdg_config_home_that_is_not_usable_falls_back_to_dot_config() {
     let config = |x: OsString| {
-        RealPaths::detect(Path::new("/c"), Some("/h".into()), Some(x), None)
+        RealPaths::detect(p("/c").as_path(), Some(p("/h")), Some(x), None)
             .expect("detect")
             .config
     };
-    for bad in ["", "relative/cfg", "/a\nb"] {
-        assert_eq!(config(bad.into()), Path::new("/h/.config"), "{bad:?}");
+    for bad in ["", "relative/cfg", &abs_text("/a\nb")] {
+        assert_eq!(config(bad.into()), p("/h/.config"), "{bad:?}");
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
         assert_eq!(
             config(OsString::from_vec(b"/a\xffb".to_vec())),
-            Path::new("/h/.config")
+            p("/h/.config")
         );
     }
     // Documents: an unusable one is none.
     let r = RealPaths::detect(
-        Path::new("/c"),
-        Some("/h".into()),
+        p("/c").as_path(),
+        Some(p("/h")),
         None,
         Some("relative".into()),
     )
@@ -179,7 +191,7 @@ fn an_xdg_config_home_that_is_not_usable_falls_back_to_dot_config() {
 #[test]
 fn a_home_inside_the_profiles_folder_is_nested_by_components_not_by_prefix() {
     let nested = |config: &str, home: &str| {
-        RealPaths::detect(Path::new(config), Some(home.into()), None, None)
+        RealPaths::detect(&p(config), Some(p(home)), None, None)
             .expect("detect")
             .nested
     };
