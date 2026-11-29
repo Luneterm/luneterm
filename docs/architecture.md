@@ -37,7 +37,7 @@ are checked by `scripts/build-lunepack.{sh,ps1}`, not by this script ("Updates" 
 
 ## lune-ui (toolkit)
 
-The app and `lune-termview` use **luneui** (`https://github.com/lune-rs/luneui`, formerly luneui-rs; `lune-ui` 0.8.0, tag `v0.8.0`: `core`,
+The app and `lune-termview` use **luneui** (`https://github.com/lune-rs/luneui`, formerly luneui-rs; `lune-ui` 0.8.2, tag `v0.8.2`: `core`,
 `wgpu`, `winit`, `platform` crates behind one facade): its module map and component catalogue are in
 that repo's `docs/architecture.md` and `docs/components/INDEX.md`. What Luneterm found while being
 its first real consumer, and the two components it owes evidence for, is in
