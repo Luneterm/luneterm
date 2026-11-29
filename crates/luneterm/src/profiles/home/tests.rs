@@ -847,7 +847,7 @@ fn the_copy_from_the_real_home_reads_the_real_config_and_documents_folders() {
     let pwsh: Vec<_> = list
         .iter()
         .filter(|(p, _)| p.ends_with("Microsoft.PowerShell_profile.ps1"))
-        .map(|(_, o)| o.clone())
+        .map(|(_, o)| *o)
         .collect();
     assert_eq!(
         pwsh,
