@@ -15,6 +15,10 @@ use super::threads::lock;
 pub(crate) struct Probe {
     pub(crate) resizes: Mutex<Vec<PtySize>>,
     pub(crate) exit_code: Mutex<Option<i32>>,
+    /// `kill` makes the child exit (code 0), as a shell does on SIGHUP; else it ignores it.
+    pub(crate) exit_on_kill: AtomicBool,
+    /// Calls of `kill`.
+    pub(crate) kills: AtomicU64,
     pub(crate) dropped: AtomicBool,
     /// Every byte the writer accepted, in order.
     pub(crate) written: Mutex<Vec<u8>>,
@@ -249,6 +253,10 @@ impl Pty for FakePty {
     }
 
     fn kill(&mut self) -> io::Result<()> {
+        self.probe.kills.fetch_add(1, Ordering::SeqCst);
+        if self.probe.exit_on_kill.load(Ordering::SeqCst) {
+            lock(&self.probe.exit_code).get_or_insert(0);
+        }
         Ok(())
     }
 

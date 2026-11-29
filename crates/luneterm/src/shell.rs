@@ -432,11 +432,12 @@ pub const CLOSE_SESSION_TITLE: &str = "Close Terminal Session";
 /// The dialog the frame shows over everything, if any. The text and the colour are the app's
 /// state: the dialog edits them in place.
 pub enum Modal<'a> {
-    /// A close question: its title and message, and the "Don't ask again" box when the answer may
-    /// be remembered.
+    /// A close question: its title, message and confirm button ("Close", or "Delete Profile" for
+    /// a profile's delete), and the "Don't ask again" box when the answer may be remembered.
     Confirm {
         title: &'a str,
         message: &'a str,
+        confirm: &'a str,
         dont_ask: Option<&'a mut bool>,
     },
     /// Rename Tab: the field's text. `focus` asks to put the caret in the field (once, a frame
@@ -1551,13 +1552,14 @@ fn draw_modal(ui: &mut Ui<'_>, modal: Modal<'_>) -> (ModalOut, Option<Rect>) {
         Modal::Confirm {
             title,
             message,
+            confirm,
             dont_ask,
         } => {
             let dialog = Dialog {
                 title,
                 message,
                 extra_h: if dont_ask.is_some() { 34.0 } else { 0.0 },
-                confirm: "Close",
+                confirm,
                 cancel: Cancel::Default,
             };
             let r = ui.dialog_with("confirm-close", &dialog, &options, &glass, |ui, x, y, w| {
@@ -4082,6 +4084,7 @@ mod tests {
             let modal = Modal::Confirm {
                 title: "Close Group",
                 message: "m",
+                confirm: "Close",
                 dont_ask,
             };
             let (_, tree) = modal_frame(&mut store, &mut text, vec![], modal);

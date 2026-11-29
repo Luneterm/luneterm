@@ -79,11 +79,12 @@ use crate::pacing::{self, EventKind, Pacer, PresentAsk};
 use crate::palettes;
 use crate::pane::{self, PaneEdge, PaneEvent, PaneList, WidthDrag};
 use crate::persist::{
-    Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restore_dirs, restore_layout,
-    snapshot,
+    Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restorable, restore_dirs,
+    restore_layout, snapshot,
 };
 use crate::profile_form::ProfileForm;
 use crate::profiles::create::{self, Draft};
+use crate::profiles::delete;
 use crate::profiles::home::RealPaths;
 use crate::profiles::{self, Choice, ProfileId, Profiles};
 use crate::raise;
@@ -145,6 +146,8 @@ pub enum UserEvent {
     /// A `luneterm ctl` request from the control listener (`ctl::handler::Bridge`), answered on
     /// this thread.
     Control(Call),
+    /// The profile delete's worker: the commit, then the end (`profiles::delete`).
+    ProfileDelete(delete::Message),
 }
 
 /// The cursor blink phase. It runs only while the window is focused and the cursor blinks; when it
@@ -816,6 +819,12 @@ enum ModalState {
     },
     /// The New Profile dialog (step 9). `frames` as for the rename dialog.
     NewProfile { draft: Box<Draft>, frames: u32 },
+    /// The one question before a profile is deleted (step 10): its title and text as asked.
+    DeleteProfile {
+        id: ProfileId,
+        title: String,
+        message: String,
+    },
     /// The question before a group is closed: `ids` are the tabs it had when asked that are
     /// still in it, the ones the answer closes.
     CloseGroup {
@@ -1005,7 +1014,7 @@ fn modal_is_moot<T>(
             ids.retain(|id| tabs.get(*id).is_some());
             ids.is_empty()
         }
-        ModalState::NewProfile { .. } => false,
+        ModalState::NewProfile { .. } | ModalState::DeleteProfile { .. } => false,
         ModalState::GroupEditor { target, .. } => match *target {
             GroupTarget::NewTab => false,
             GroupTarget::Tab(id) => tabs.get(id).is_none(),
@@ -1236,6 +1245,21 @@ struct PendingLink {
     down: (f32, f32),
 }
 
+/// The saved tabs that can still be restored once `profiles` lost a profile at start (10.7): as
+/// `Persist::load` keeps them (D7), the groups left empty dropped; `None` when no tab is left.
+fn keep_listed(ws: Workspace, profiles: &Profiles) -> Option<Workspace> {
+    let (tabs, active) = restorable(ws.tabs, ws.active, profiles);
+    let mut groups = ws.groups;
+    groups.retain(|g| tabs.iter().any(|t| t.group.as_ref() == Some(&g.name)));
+    let ws = Workspace {
+        tabs,
+        active,
+        groups,
+        unknown: ws.unknown,
+    };
+    (!ws.tabs.is_empty()).then_some(ws)
+}
+
 /// Ends a session without keeping the UI thread: it stops in the background and the child is
 /// killed there. (The last session of the app is closed by [`App::shutdown`], which waits.)
 fn retire(session: Session) {
@@ -1421,10 +1445,22 @@ impl App {
         config_dir: Option<PathBuf>,
     ) -> App {
         let efficiency = Controller::new(HostOs::default(), settings.efficiency_mode);
-        let profile_count = profiles.list.len();
         let real = config_dir
             .as_deref()
             .and_then(|dir| RealPaths::from_env(dir).ok());
+        // 10.7: a delete that committed but whose list was not saved is finished before the
+        // restore reads the list; the renamed folders are erased on a thread.
+        let mut profiles = profiles;
+        let mut startup_workspace = startup_workspace;
+        if let Some(dir) = config_dir.as_deref() {
+            let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if !delete::replay_commits(&dir, &mut profiles).is_empty() {
+                persist.save_profiles(&profiles);
+                startup_workspace = startup_workspace.and_then(|ws| keep_listed(ws, &profiles));
+            }
+            delete::spawn_sweep(dir, real.clone());
+        }
+        let profile_count = profiles.list.len();
         App {
             real,
             profile_outcomes: HashMap::new(),
@@ -2309,6 +2345,153 @@ impl App {
         }
     }
 
+    /// The one question before profile `id` is deleted (D12', 10.6): how many tabs close and the
+    /// home folder that is erased. Nothing for Default (not a `ProfileId`), a profile not listed
+    /// or one being deleted, and without a config directory or a window.
+    #[expect(dead_code, reason = "Settings > Profiles (step 11) calls it")]
+    fn ask_delete_profile(&mut self, id: &ProfileId) {
+        let (Some(config), Some(stack)) = (self.config_dir.as_deref(), &self.stack) else {
+            return;
+        };
+        let Some(profile) = self.profiles.usable(id) else {
+            return;
+        };
+        let strings = stack.renderer.strings();
+        let tabs = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| t.profile() == Some(id))
+            .count();
+        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let real_home = self.real.as_ref().map(|r| r.home.as_path());
+        self.modal = Some(ModalState::DeleteProfile {
+            id: id.clone(),
+            title: delete::confirm_title(strings, &profile.name),
+            message: delete::confirm_message(strings, tabs, &config, id, real_home),
+        });
+        self.request_redraw();
+    }
+
+    /// The confirm of the delete question (10.4, UI step 1): refuse a Luneterm started inside the
+    /// profile at once; else mark it deleting, open a Default tab first when its tabs are all the
+    /// tabs, take its tabs out without a question and without `retire`, save the workspace, and
+    /// hand their sessions to the worker. The worker's messages come back as
+    /// [`UserEvent::ProfileDelete`].
+    fn begin_delete_profile(&mut self, id: &ProfileId, event_loop: &ActiveEventLoop) {
+        let Some(config) = self.config_dir.as_deref() else {
+            return;
+        };
+        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let Some(name) = self.profiles.get(id).map(|p| p.name.clone()) else {
+            return;
+        };
+        let tabs: Vec<(TabId, Option<&ProfileId>)> = self
+            .tabs
+            .iter()
+            .map(|(t, tab)| (t, tab.profile()))
+            .collect();
+        let plan = delete::begin(&mut self.profiles, id, &tabs, &config, self.real.as_ref());
+        let (close, open_default) = match plan {
+            delete::Begin::Nothing => return,
+            delete::Begin::Refused(why) => {
+                let message = self.stack.as_ref().map(|stack| {
+                    delete::not_deleted_notice(stack.renderer.strings(), &name, why, false)
+                });
+                if let Some(message) = message {
+                    self.toasts.push(
+                        ToastSpec::new(ToastKind::Warning, message),
+                        self.start.elapsed(),
+                    );
+                }
+                self.request_redraw();
+                return;
+            }
+            delete::Begin::Go {
+                close,
+                open_default,
+            } => (close, open_default),
+        };
+        // A new tab waiting for its directory check in this profile is not opened.
+        if self
+            .pending_new
+            .as_ref()
+            .is_some_and(|(_, _, p)| p.as_ref() == Some(id))
+        {
+            self.pending_new = None;
+        }
+        let before = self.tabs.active();
+        if open_default {
+            // The app stays: its last tabs are the profile's.
+            self.open_tab(None, None, &NewTabPlace::From(before), None);
+        }
+        let mut sessions = Vec::new();
+        for tab_id in &close {
+            if let Some(tab) = take_tab(&mut self.tabs, &mut self.guard, *tab_id)
+                && let Some(session) = tab.session
+            {
+                sessions.push(session);
+            }
+        }
+        if self.tabs.is_empty() {
+            // No Default tab could be opened (no window): the app leaves, the worker still runs
+            // until the process ends; nothing on disk changes before the children are seen gone.
+            event_loop.exit();
+        } else {
+            self.drop_overlays_of_gone_tabs();
+            self.active_changed(before);
+        }
+        self.workspace_changed(true);
+        self.flush_workspace(true);
+        let job = delete::Job {
+            config_dir: config,
+            id: id.clone(),
+            name: name.clone(),
+            real: self.real.clone(),
+            sessions,
+        };
+        let proxy = self.proxy.clone();
+        if let Err(e) = delete::spawn(job, move |m| {
+            let _ = proxy.send_event(UserEvent::ProfileDelete(m));
+        }) {
+            eprintln!("luneterm: profile delete thread: {:?}", e.kind());
+            let message = delete::Message::Done {
+                id: id.clone(),
+                name,
+                tabs_closed: !close.is_empty(),
+                done: delete::Done::NotDeleted(delete::NotDeleted::Io(e.kind())),
+            };
+            self.on_profile_delete(&message);
+        }
+        self.request_redraw();
+    }
+
+    /// A message of the delete's worker (10.4, UI steps 4 and 6): the commit takes the profile
+    /// out of the list and saves it; the end clears the mark and says what went wrong, if anything.
+    fn on_profile_delete(&mut self, message: &delete::Message) {
+        let strings = match &self.stack {
+            Some(stack) => stack.renderer.strings().clone(),
+            None => crate::strings::english(),
+        };
+        let real_home = self.real.as_ref().map(|r| r.home.clone());
+        match delete::on_message(&mut self.profiles, message, &strings, real_home.as_deref()) {
+            delete::Effect::Save => {
+                if let delete::Message::Committed(id) = message {
+                    self.profile_outcomes.remove(id);
+                }
+                self.persist.save_profiles(&self.profiles);
+                self.profiles_changed();
+            }
+            delete::Effect::Notice(text) => {
+                self.toasts.push(
+                    ToastSpec::new(ToastKind::Warning, text),
+                    self.start.elapsed(),
+                );
+                self.request_redraw();
+            }
+            delete::Effect::Nothing => self.request_redraw(),
+        }
+    }
+
     /// A new tab was asked for by `source`, from the active tab ([`NewTabPlace::From`]); its
     /// profile follows from the source ([`profile_for_new_tab`]).
     fn new_tab_request(&mut self, source: NewTabSource) {
@@ -2440,7 +2623,8 @@ impl App {
         // `prepare` and `reconcile` run here on the UI thread, beside the spawn (6.4a): a restore
         // batch brings one profile in line once.
         let reconcile = profile.as_ref().is_some_and(|id| self.batch.needed(id));
-        let listed = profile.as_ref().map(|id| self.profiles.get(id));
+        // A profile being deleted is as good as gone: no spawn (D20).
+        let listed = profile.as_ref().map(|id| self.profiles.usable(id));
         let real = self.real.as_ref();
         let settings = &self.settings;
         let config_dir = self.config_dir.as_deref();
@@ -3086,6 +3270,9 @@ impl App {
                 Some(ModalState::NewProfile { draft, frames }) => {
                     self.confirm_profile(draft, frames);
                 }
+                Some(ModalState::DeleteProfile { id, .. }) => {
+                    self.begin_delete_profile(&id, event_loop);
+                }
                 Some(ModalState::Confirm { ids, dont_ask, .. }) => {
                     if dont_ask {
                         self.settings.confirm_close = false;
@@ -3663,6 +3850,7 @@ impl App {
             _ => Vec::new(),
         };
         let close_group_title = stack.renderer.strings().tr("group.close.title").to_owned();
+        let delete_confirm = delete::confirm_button(stack.renderer.strings()).to_owned();
         // What the New Profile dialog lists: "Copy from"'s sources, and where the new home is.
         let (profile_sources, profile_home) = match &self.modal {
             Some(ModalState::NewProfile { draft, .. }) => {
@@ -3712,7 +3900,14 @@ impl App {
             }) => Some(Modal::Confirm {
                 title: shell::CLOSE_SESSION_TITLE,
                 message,
+                confirm: "Close",
                 dont_ask: Some(dont_ask),
+            }),
+            Some(ModalState::DeleteProfile { title, message, .. }) => Some(Modal::Confirm {
+                title,
+                message,
+                confirm: &delete_confirm,
+                dont_ask: None,
             }),
             Some(ModalState::Rename { text, frames, .. }) => {
                 let focus = *frames == 1;
@@ -3739,6 +3934,7 @@ impl App {
             Some(ModalState::CloseGroup { message, .. }) => Some(Modal::Confirm {
                 title: &close_group_title,
                 message,
+                confirm: "Close",
                 dont_ask: None,
             }),
             None => None,
@@ -4631,16 +4827,18 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Wake
             | UserEvent::Update(_)
             | UserEvent::UpdateRestart
-            | UserEvent::Control(_) => Callback::Wake,
+            | UserEvent::Control(_)
+            | UserEvent::ProfileDelete(_) => Callback::Wake,
             UserEvent::TraceSwitch(_) => Callback::Auto,
         };
         self.efficiency.tick(Instant::now());
         self.urgent_scope = pacing::is_urgent(match event {
             UserEvent::Wake => EventKind::Wake,
             UserEvent::TraceSwitch(_) => EventKind::TraceSwitch,
-            UserEvent::Update(_) | UserEvent::UpdateRestart | UserEvent::Control(_) => {
-                EventKind::Other
-            }
+            UserEvent::Update(_)
+            | UserEvent::UpdateRestart
+            | UserEvent::Control(_)
+            | UserEvent::ProfileDelete(_) => EventKind::Other,
         });
         self.user_event_inner(event_loop, event);
         self.urgent_scope = false;
@@ -4738,6 +4936,7 @@ impl App {
             }
             UserEvent::Update(state) => self.on_update_state(state),
             UserEvent::Control(call) => self.control(call, event_loop),
+            UserEvent::ProfileDelete(message) => self.on_profile_delete(&message),
             UserEvent::UpdateRestart => {
                 // The normal quit: `exiting` saves the workspace and settings and ends the
                 // sessions; the runtime applies the update once this process is gone.

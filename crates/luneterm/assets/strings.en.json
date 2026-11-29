@@ -254,6 +254,18 @@
     "profile.color.yellow": "Yellow",
     "profile.color.orange": "Orange",
     "profile.color.pink": "Pink",
-    "profile.color.purple": "Purple"
+    "profile.color.purple": "Purple",
+    "profile.delete.title": "Delete profile \"{0}\"?",
+    "profile.delete.message": "Its {1} open tabs will close, and its home folder is erased for good, with its shell history, keys and logins: {0}",
+    "profile.delete.messageOne": "Its 1 open tab will close, and its home folder is erased for good, with its shell history, keys and logins: {0}",
+    "profile.delete.messageNone": "Its home folder is erased for good, with its shell history, keys and logins: {0}",
+    "profile.delete.confirm": "Delete Profile",
+    "profile.delete.notDeleted": "Profile \"{0}\" was not deleted: {1}.",
+    "profile.delete.notDeletedClosed": "Profile \"{0}\" was not deleted: {1}. Its tabs were closed.",
+    "profile.delete.reason.running": "a program in it did not stop",
+    "profile.delete.reason.inUse": "its folder is in use",
+    "profile.delete.reason.unchecked": "its folder could not be checked",
+    "profile.delete.reason.inside": "this Luneterm was started inside it",
+    "profile.delete.leftover": "Profile \"{0}\" was deleted, but some files could not be erased: {1}"
   }
 }

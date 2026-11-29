@@ -141,7 +141,11 @@ pub fn parse_profiles(bytes: &[u8]) -> Result<ProfilesDoc, Reject> {
         .and_then(ProfileId::parse)
         .filter(|id| list.iter().any(|p| &p.id == id));
     Ok(ProfilesDoc {
-        profiles: Profiles { list, new_tab },
+        profiles: Profiles {
+            list,
+            new_tab,
+            deleting: Vec::new(),
+        },
         unknown: carried(members, &["version", "new_tab", "profiles"]),
     })
 }
@@ -374,6 +378,7 @@ mod tests {
                     .cloned()
                     .collect(),
                 new_tab: None,
+                deleting: Vec::new(),
             };
             assert_eq!(
                 others.valid_name(&p.name, None).as_deref(),

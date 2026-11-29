@@ -12,6 +12,7 @@
 
 pub mod blocks;
 pub mod create;
+pub mod delete;
 pub mod home;
 
 use std::fmt;
@@ -304,6 +305,9 @@ pub struct Profiles {
     pub list: Vec<Profile>,
     /// "Use for new tabs": a listed profile, else Default.
     pub new_tab: Option<ProfileId>,
+    /// Profiles being deleted (step 10): from the confirm until the delete is done or refused.
+    /// In memory only; plain new tabs, the position keys and spawns skip them.
+    pub deleting: Vec<ProfileId>,
 }
 
 /// `name` trimmed, when it passes the rules that need no list (D21).
@@ -400,6 +404,29 @@ impl Profiles {
         Some(self.list.remove(at))
     }
 
+    /// Marks a listed profile as being deleted; `false` when it is not listed or marked already.
+    pub fn mark_deleting(&mut self, id: &ProfileId) -> bool {
+        if self.get(id).is_none() || self.is_deleting(id) {
+            return false;
+        }
+        self.deleting.push(id.clone());
+        true
+    }
+
+    /// The delete is done or was refused: the mark goes (the profile stays listed if it is).
+    pub fn clear_deleting(&mut self, id: &ProfileId) {
+        self.deleting.retain(|d| d != id);
+    }
+
+    pub fn is_deleting(&self, id: &ProfileId) -> bool {
+        self.deleting.contains(id)
+    }
+
+    /// A listed profile a tab may start in: not one being deleted.
+    pub fn usable(&self, id: &ProfileId) -> Option<&Profile> {
+        self.get(id).filter(|_| !self.is_deleting(id))
+    }
+
     /// Chooses the profile new tabs open in (`None`: Default). `false`, and nothing changes, when
     /// `id` names no listed profile.
     pub fn set_new_tab(&mut self, id: Option<&ProfileId>) -> bool {
@@ -421,7 +448,7 @@ impl Profiles {
     pub fn new_tab_profile(&self) -> Option<ProfileId> {
         self.new_tab
             .as_ref()
-            .filter(|id| self.get(id).is_some())
+            .filter(|id| self.usable(id).is_some())
             .cloned()
     }
 
@@ -431,12 +458,17 @@ impl Profiles {
         self.list.iter().position(|p| &p.id == id).map(|i| i + 2)
     }
 
-    /// The place at position `n` (1 is Default); `None` past the end and for 0.
+    /// The place at position `n` (1 is Default); `None` past the end, for 0, and for a profile
+    /// being deleted (the positions of the others do not move while it is).
     pub fn at_position(&self, n: usize) -> Option<Choice> {
         match n {
             0 => None,
             1 => Some(Choice::Default),
-            n => self.list.get(n - 2).map(|p| Choice::Profile(p.id.clone())),
+            n => self
+                .list
+                .get(n - 2)
+                .filter(|p| !self.is_deleting(&p.id))
+                .map(|p| Choice::Profile(p.id.clone())),
         }
     }
 }

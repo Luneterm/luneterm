@@ -41,6 +41,7 @@ use crate::notices::{Admit, Inbox, TOAST_LIFE, ToastSlots};
 use crate::pane::{self, PaneEvent, PaneList};
 use crate::profile_form::ProfileForm;
 use crate::profiles::create::{Draft, Start};
+use crate::profiles::delete;
 use crate::profiles::{Choice, ProfileColor, ProfileId, Profiles, Share};
 use crate::render::{Content, InboxDraw, LinkTip, MenuDraw, MenusDraw, Renderer};
 use crate::settings::{DEFAULT_PANE_WIDTH, MAX_PANE_WIDTH, MIN_PANE_WIDTH};
@@ -77,6 +78,12 @@ enum Overlay {
     },
     /// The question before the group `name` and its `tabs` tabs are closed.
     CloseGroup {
+        name: &'static str,
+        tabs: usize,
+    },
+    /// The question before the staged profile `name` (Work, `w0rkk`) and its `tabs` tabs are
+    /// deleted, its home in a staged `~/.luneterm`.
+    ProfileDelete {
         name: &'static str,
         tabs: usize,
     },
@@ -1286,6 +1293,16 @@ const SCENES: &[Scene] = &[
         ..BASE
     },
     Scene {
+        name: "profile-delete@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileDelete {
+            name: "Work",
+            tabs: 2,
+        },
+        ..BASE
+    },
+    Scene {
         name: "group-close@2x.png",
         tabs: FOUR,
         overlay: Overlay::CloseGroup {
@@ -1962,9 +1979,19 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     let message = match scene.overlay {
         Overlay::Confirm(n) => confirm_message(n),
         Overlay::CloseGroup { name, tabs } => close_group_message(&strings, name, tabs),
+        Overlay::ProfileDelete { tabs, .. } => {
+            // Staged paths: nothing is looked up on this machine.
+            let home = Path::new("/Users/you");
+            let id = ProfileId::parse("w0rkk").expect("the staged id");
+            delete::confirm_message(&strings, tabs, &home.join(".luneterm"), &id, Some(home))
+        }
         _ => String::new(),
     };
     let close_group_title = strings.tr("group.close.title").to_owned();
+    let delete_title = match scene.overlay {
+        Overlay::ProfileDelete { name, .. } => delete::confirm_title(&strings, name),
+        _ => String::new(),
+    };
     let mut dont_ask = false;
     let mut name = String::new();
     // Set in each frame that draws the editor.
@@ -2122,11 +2149,19 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             Overlay::Confirm(_) => Some(Modal::Confirm {
                 title: CLOSE_SESSION_TITLE,
                 message: &message,
+                confirm: "Close",
                 dont_ask: Some(&mut dont_ask),
             }),
             Overlay::CloseGroup { .. } => Some(Modal::Confirm {
                 title: &close_group_title,
                 message: &message,
+                confirm: "Close",
+                dont_ask: None,
+            }),
+            Overlay::ProfileDelete { .. } => Some(Modal::Confirm {
+                title: &delete_title,
+                message: &message,
+                confirm: delete::confirm_button(&strings),
                 dont_ask: None,
             }),
             Overlay::GroupEditor {

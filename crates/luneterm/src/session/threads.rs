@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 use lune_pty::PtyWriter;
 
@@ -111,6 +112,9 @@ pub(crate) struct Inbox {
     pub(crate) ui_ready: bool,
     pub(crate) visible: bool,
     pub(crate) shutdown: bool,
+    /// A reaping shutdown: before it drops the `Pty` the engine kills the child and watches for
+    /// its exit until then (`Session::close_reaped`). The first ask's deadline stands.
+    pub(crate) reap_until: Option<Instant>,
 }
 
 impl Inbox {
@@ -132,6 +136,8 @@ pub(crate) struct Shared {
     pub(crate) mailbox: Mutex<Option<Update>>,
     pub(crate) wake_pending: AtomicBool,
     pub(crate) stats: Arc<Stats>,
+    /// A reaping shutdown saw the child exit (set by the engine thread before it ends).
+    pub(crate) reaped: AtomicBool,
 }
 
 impl Shared {
@@ -146,12 +152,14 @@ impl Shared {
                 ui_ready: true,
                 visible: true,
                 shutdown: false,
+                reap_until: None,
             }),
             inbox_cv: Condvar::new(),
             has_commands: AtomicBool::new(false),
             mailbox: Mutex::new(None),
             wake_pending: AtomicBool::new(false),
             stats,
+            reaped: AtomicBool::new(false),
         }
     }
 
@@ -188,6 +196,17 @@ impl Shared {
 
     pub(crate) fn shutdown(&self) {
         lock(&self.inbox).shutdown = true;
+        self.inbox_cv.notify_all();
+    }
+
+    /// Shutdown with the reap flag, in one lock: the engine reads both together. A shutdown the
+    /// engine has acted on already (a plain one) is not turned into a reaping one: `reaped` then
+    /// stays false.
+    pub(crate) fn shutdown_reaping(&self, deadline: Instant) {
+        let mut inbox = lock(&self.inbox);
+        inbox.reap_until.get_or_insert(deadline);
+        inbox.shutdown = true;
+        drop(inbox);
         self.inbox_cv.notify_all();
     }
 
@@ -406,6 +425,12 @@ pub(crate) fn engine_loop(mut core: EngineCore, shared: Arc<Shared>, waker: Box<
             let mut inbox = lock(&shared.inbox);
             loop {
                 if inbox.shutdown {
+                    let reap = inbox.reap_until;
+                    drop(inbox);
+                    if let Some(deadline) = reap {
+                        let seen = core.reap(deadline);
+                        shared.reaped.store(seen, Ordering::SeqCst);
+                    }
                     return;
                 }
                 let now = core.now();

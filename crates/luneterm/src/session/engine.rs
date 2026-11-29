@@ -44,6 +44,8 @@ pub(crate) const HIDDEN_INTERVAL: Duration = Duration::from_millis(100);
 /// After the output ends, the exit status is polled this often, for at most `EXIT_WAIT`.
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const EXIT_WAIT: Duration = Duration::from_secs(1);
+/// A reaping shutdown ([`EngineCore::reap`]) polls the exit this often.
+const REAP_POLL: Duration = Duration::from_millis(10);
 
 /// How often the PTY is probed (foreground process, line discipline; plan M10 D3): this often
 /// while output flowed in the last [`FLOWING`] or a command is running, [`PROBE_IDLE`] otherwise.
@@ -847,6 +849,24 @@ impl EngineCore {
             && !self.exit_reported
             && self.pending.is_empty()
             && now >= self.next_exit_poll
+    }
+
+    /// A reaping shutdown (`Session::close_reaped`), on the engine thread before it drops the
+    /// `Pty`: kills the child, then polls its exit every 10 ms until it is known or `deadline`
+    /// (real time) passes. `true` only when the exit was seen. `kill` never signals a child whose
+    /// exit is known (lune-pty), and the `Pty`'s `Drop` then skips its own kill.
+    pub(crate) fn reap(&mut self, deadline: Instant) -> bool {
+        let _ = self.pty.kill();
+        loop {
+            if matches!(self.pty.try_exit_code(), Ok(Some(_))) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(REAP_POLL.min(deadline - now));
+        }
     }
 
     /// I12: once the output has ended and been parsed, poll the exit code for up to 1 s.

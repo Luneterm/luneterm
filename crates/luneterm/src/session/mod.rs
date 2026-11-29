@@ -316,10 +316,74 @@ impl Session {
         self.signal_shutdown();
     }
 
+    /// Signals a reaping shutdown without waiting: before the engine thread drops its `Pty` it
+    /// kills the child and polls its exit every 10 ms until it is known or `deadline` passes.
+    /// The first deadline asked for stands; after a plain shutdown ([`Session::begin_close`],
+    /// `Drop`) it changes nothing, and [`Session::close_reaped`] then answers `false`.
+    pub fn begin_reap(&self, deadline: Instant) {
+        self.shared.shutdown_reaping(deadline);
+        self.out.shutdown();
+    }
+
+    /// Shutdown with the reap flag ([`Session::begin_reap`]), then a wait of up to `timeout` for
+    /// the engine and writer threads. `true` only if the engine saw the child exit and both
+    /// threads ended in time; on `false` the `Pty` is dropped as on any shutdown (its child
+    /// killed and reaped in the background). Grandchildren the child left running are not seen.
+    pub fn close_reaped(mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        self.begin_reap(deadline);
+        let handles = [self.engine.take(), self.writer.take()];
+        loop {
+            if handles.iter().flatten().all(JoinHandle::is_finished) {
+                for h in handles.into_iter().flatten() {
+                    let _ = h.join();
+                }
+                return self.shared.reaped.load(std::sync::atomic::Ordering::SeqCst);
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn signal_shutdown(&self) {
         self.shared.shutdown();
         self.out.shutdown();
     }
+}
+
+/// A session on a fake child (tests of other modules: the profile delete's worker). With
+/// `exits_at_kill` the child exits when it is killed, else it never exits. Its output stays open
+/// (as a live shell's) while the caller keeps the returned sender.
+#[cfg(test)]
+pub(crate) fn fake_session(
+    exits_at_kill: bool,
+) -> (
+    Session,
+    Arc<fake_pty::Probe>,
+    std::sync::mpsc::Sender<fake_pty::Script>,
+) {
+    let (pty, probe, tx) = fake_pty::FakePty::scripted(fake_pty::Gate::Open);
+    probe
+        .exit_on_kill
+        .store(exits_at_kill, std::sync::atomic::Ordering::SeqCst);
+    let config = SessionConfig {
+        geometry: Geometry {
+            cols: 20,
+            rows: 3,
+            cell_px: (10.0, 20.0),
+            pixel_size: (200, 60),
+        },
+        scrollback: 100,
+        xtversion: "Luneterm(0.1.0)".to_owned(),
+        clipboard_write: false,
+        windows_pty: None,
+        palette: HostPalette::from_theme(&lune_termview::TermTheme::lunegit_one_dark()),
+        focused: false,
+    };
+    let session = Session::start(pty, config, Box::new(|| {})).expect("a fake session");
+    (session, probe, tx)
 }
 
 impl Drop for Session {
