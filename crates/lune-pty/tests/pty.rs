@@ -347,6 +347,72 @@ mod unix {
     pub(super) fn long_running() -> SpawnOptions {
         sh("sleep 30")
     }
+
+    /// `ps`'s state letters for `pid`, or `None` once no such process exists.
+    fn state(pid: u32) -> Option<String> {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!state.is_empty()).then_some(state)
+    }
+
+    /// Gone, or a zombie left to a pid 1 that may never reap it (a container).
+    fn gone(pid: u32) -> bool {
+        state(pid).is_none_or(|s| s.starts_with('Z'))
+    }
+
+    /// A shell whose foreground job, in a group of its own, ignores SIGHUP and SIGTERM (the e2e
+    /// case E16's setup). Returns the session, the shell's and the job's pids.
+    fn shell_with_a_stubborn_job() -> (Session, u32, u32) {
+        let script = r#"set -m
+sh -c 'trap "" HUP TERM; exec sleep 300'
+echo job-ended"#;
+        let s = Session::spawn(&sh(script), size(80, 24));
+        let shell = s.pty.process_id().expect("shell pid");
+        let job = poll("the job owning the terminal", || {
+            s.pty.foreground_process().filter(|p| *p != shell)
+        });
+        (s, shell, job)
+    }
+
+    /// The drop's ending, waited for: true only once the shell is reaped and the foreground job
+    /// is gone, which needs the SIGKILL after the two grace periods.
+    #[test]
+    fn terminate_until_ends_a_foreground_job_that_ignores_hangups_and_says_so() {
+        let (mut s, shell, job) = shell_with_a_stubborn_job();
+        let t = std::time::Instant::now();
+        assert!(s.pty.terminate_until(t + Duration::from_secs(5)));
+        assert!(gone(job), "the job is {:?}", state(job));
+        assert!(matches!(s.pty.try_exit_code(), Ok(Some(_))));
+        assert!(state(shell).is_none(), "the shell is {:?}", state(shell));
+        // SIGHUP and SIGTERM were ignored: only the SIGKILL after 2 x 500 ms ended the job.
+        assert!(
+            t.elapsed() >= Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
+        // Already over: true again at once, and nothing is signalled.
+        assert!(s.pty.terminate_until(std::time::Instant::now()));
+    }
+
+    /// A deadline before the SIGKILL: false, the job still runs, and the drop finishes the
+    /// ladder (although the shell may already have died of the hangup).
+    #[test]
+    fn terminate_until_out_of_time_says_so_and_the_drop_ends_the_job() {
+        let (mut s, _shell, job) = shell_with_a_stubborn_job();
+        let t = std::time::Instant::now();
+        assert!(!s.pty.terminate_until(t + Duration::from_millis(200)));
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(!gone(job), "the job ended before the SIGKILL");
+        drop(s);
+        poll("the job gone after the drop", || gone(job).then_some(()));
+    }
 }
 
 #[cfg(windows)]

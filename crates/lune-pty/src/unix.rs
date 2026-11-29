@@ -93,8 +93,31 @@ pub(crate) const GRACE: Duration = Duration::from_millis(500);
 /// the second this runs) needs the pid space to wrap and is accepted. Background jobs in other
 /// groups get the shell's own hangup forwarding, as on a closed terminal elsewhere.
 pub(crate) fn terminate(child: &mut (dyn Child + Send + Sync), foreground: Option<u32>) {
+    end(child, foreground, None);
+}
+
+/// [`terminate`] with a `deadline`, for a caller that must know the PTY's processes ended (a
+/// reaping close): the same signals to the same groups under the same rules, then, after
+/// `SIGKILL`, a wait as well. `true` once the shell has exited and the foreground group is empty,
+/// `false` when `deadline` comes first (no further signal is sent then; the `Pty`'s drop runs
+/// [`terminate`] again). Blocks the calling thread until one of the two.
+pub(crate) fn terminate_until(
+    child: &mut (dyn Child + Send + Sync),
+    foreground: Option<u32>,
+    deadline: Instant,
+) -> bool {
+    end(child, foreground, Some(deadline))
+}
+
+/// The signal ladder of [`terminate`] and [`terminate_until`]. With no `deadline` it is exactly
+/// the drop's: it returns as soon as `SIGKILL` is sent, and the grace periods are not cut.
+fn end(
+    child: &mut (dyn Child + Send + Sync),
+    foreground: Option<u32>,
+    deadline: Option<Instant>,
+) -> bool {
     let Some(shell) = child.process_id().and_then(|pid| i32::try_from(pid).ok()) else {
-        return;
+        return matches!(try_exit_code(child), Ok(Some(_)));
     };
     let own = nix::unistd::getpgrp().as_raw();
     let group = |pgid: i32| (pgid > 1 && pgid != own).then(|| Pid::from_raw(pgid));
@@ -105,6 +128,7 @@ pub(crate) fn terminate(child: &mut (dyn Child + Send + Sync), foreground: Optio
         .and_then(group);
     let mut shell_alive = || matches!(try_exit_code(child), Ok(None));
     let has_members = |pgid: Pid| killpg(pgid, None).is_ok();
+    let past = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
 
     for signal in [Signal::SIGHUP, Signal::SIGTERM, Signal::SIGKILL] {
         let shell_running = shell_alive();
@@ -116,16 +140,35 @@ pub(crate) fn terminate(child: &mut (dyn Child + Send + Sync), foreground: Optio
         if let Some(pgid) = foreground {
             let _ = killpg(pgid, signal);
         }
-        if signal == Signal::SIGKILL || (!shell_running && !foreground.is_some_and(has_members)) {
-            return;
+        if !shell_running && !foreground.is_some_and(has_members) {
+            return true;
         }
-        let deadline = Instant::now() + GRACE;
-        while Instant::now() < deadline {
+        if signal == Signal::SIGKILL {
+            break;
+        }
+        let grace = Instant::now() + GRACE;
+        while Instant::now() < grace {
             if !shell_alive() && !foreground.is_some_and(has_members) {
-                return;
+                return true;
+            }
+            if past(deadline) {
+                return false;
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    // After SIGKILL: the drop's ladder ends here; a deadline waits for the exit it caused.
+    let Some(deadline) = deadline else {
+        return false;
+    };
+    loop {
+        if !shell_alive() && !foreground.is_some_and(has_members) {
+            return true;
+        }
+        if past(Some(deadline)) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

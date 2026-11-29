@@ -155,6 +155,8 @@ impl PtyBackend for PortablePtyBackend {
             master,
             pid,
             exit: None,
+            #[cfg(unix)]
+            unfinished_end: None,
         };
 
         #[cfg(windows)]
@@ -254,6 +256,11 @@ struct PortablePty {
     master: Master,
     pid: Option<u32>,
     exit: Option<i32>,
+    /// Unix: a [`Pty::terminate_until`] that met its deadline before the foreground group was
+    /// seen empty, with the group it read. The drop then ends that group although the shell's
+    /// exit is known (the shell may have died of the first hangup, its job not).
+    #[cfg(unix)]
+    unfinished_end: Option<Option<u32>>,
 }
 
 impl PortablePty {
@@ -327,6 +334,32 @@ impl Pty for PortablePty {
         self.child_mut()?.kill()
     }
 
+    fn terminate_until(&mut self, deadline: std::time::Instant) -> bool {
+        // An exit already known: nothing is signalled (its pid may be reused), as in the drop.
+        if matches!(self.try_exit_code(), Ok(Some(_))) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            // Read while the master is still ours, as the drop does.
+            let foreground = self.foreground_process();
+            let Ok(child) = self.child_mut() else {
+                return false;
+            };
+            let ended = crate::unix::terminate_until(child, foreground, deadline);
+            // Caches the exit the ladder reaped, so the drop sends nothing more when it is over.
+            let exited = matches!(self.try_exit_code(), Ok(Some(_)));
+            if !(ended && exited) {
+                self.unfinished_end = Some(foreground);
+            }
+            ended && exited
+        }
+        #[cfg(not(unix))]
+        {
+            crate::kill_then_poll(self, deadline)
+        }
+    }
+
     fn take_reader(&mut self) -> io::Result<Box<dyn Read + Send>> {
         match self.reader.take() {
             Some(reader) => Ok(Box::new(reader)),
@@ -362,8 +395,13 @@ impl Drop for PortablePty {
     fn drop(&mut self) {
         let exited = matches!(self.try_exit_code(), Ok(Some(_)));
         // Read while the master is still ours: the job the user sees, often in its own group.
+        // After a `terminate_until` that ran out of time, the group it read (the shell may be
+        // gone, and with it the terminal's foreground group) and the ladder runs again.
         #[cfg(unix)]
-        let foreground = self.foreground_process();
+        let (exited, foreground) = match self.unfinished_end.take() {
+            Some(foreground) => (false, foreground),
+            None => (exited, self.foreground_process()),
+        };
         let mut child = self.child.take();
         #[cfg(windows)]
         let master = Arc::clone(&self.master);

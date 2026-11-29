@@ -15,6 +15,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod portable;
 #[cfg(unix)]
@@ -137,6 +138,19 @@ pub trait Pty: Send {
     fn try_exit_code(&mut self) -> io::Result<Option<i32>>;
     /// Terminates the child. A no-op once its exit is known.
     fn kill(&mut self) -> io::Result<()>;
+    /// Ends what runs in the PTY as dropping it would, then waits until that is seen to have
+    /// ended or `deadline` passes: `true` once seen. Blocks the calling thread until one of the
+    /// two. For a caller that must not go on while the child runs (deleting the folder it works
+    /// in). [`PortablePtyBackend`] on Unix: the drop's signals (`SIGHUP`, `SIGTERM` after 500 ms,
+    /// `SIGKILL` after another 500 ms, to the shell's process group and the terminal's foreground
+    /// group, under the drop's rules against a reused id), and after `SIGKILL` a wait for the
+    /// shell's exit and an empty foreground group; `true` means both. Background jobs in other
+    /// groups are not waited for, as the drop does not end them. A drop afterwards sends nothing
+    /// once the exit is known. Default (and Windows): [`Pty::kill`], then
+    /// [`Pty::try_exit_code`] every 10 ms.
+    fn terminate_until(&mut self, deadline: Instant) -> bool {
+        kill_then_poll(self, deadline)
+    }
     /// Moves the blocking output reader out, for a dedicated read thread. `Ok(0)` from it means
     /// EOF. Only once: a second call fails, and so does [`Pty::read`] afterwards. Unix: keep
     /// reading it to EOF, also after the `Pty` is dropped, or the child's exit can wait forever
@@ -153,6 +167,21 @@ pub trait Pty: Send {
     /// Process id of the PTY's foreground process (group leader), if known.
     fn foreground_process(&self) -> Option<u32> {
         None
+    }
+}
+
+/// [`Pty::terminate_until`]'s default: `kill`, then the exit polled every 10 ms until `deadline`.
+pub(crate) fn kill_then_poll<P: Pty + ?Sized>(pty: &mut P, deadline: Instant) -> bool {
+    let _ = pty.kill();
+    loop {
+        if matches!(pty.try_exit_code(), Ok(Some(_))) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
     }
 }
 

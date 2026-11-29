@@ -498,6 +498,113 @@ fn a_child_that_never_exits_leaves_everything_in_place() {
     assert_eq!(fs::read(&history).expect("history"), b"ls\n");
 }
 
+/// `ps`'s state letters for `pid`; gone, or a zombie left to a pid 1 that may never reap it (a
+/// container), counts as gone.
+#[cfg(unix)]
+fn gone(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    state.is_empty() || state.starts_with('Z')
+}
+
+/// A real shell on a real PTY, working in the profile's home, whose foreground job (a group of
+/// its own, e2e E16's setup) ignores SIGHUP and SIGTERM. Returns its session and the job's pid.
+#[cfg(unix)]
+fn real_shell_with_a_stubborn_job(home: &Path) -> (Session, u32) {
+    use lune_pty::PtyBackend;
+    let script = r#"set -m
+sh -c 'trap "" HUP TERM; exec sleep 300'
+echo job-ended"#;
+    let options = lune_pty::SpawnOptions {
+        program: Some(PathBuf::from("/bin/sh")),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        cwd: Some(home.to_path_buf()),
+        ..lune_pty::SpawnOptions::default()
+    };
+    let size = lune_pty::PtySize {
+        columns: 20,
+        rows: 3,
+        pixel_width: 200,
+        pixel_height: 60,
+    };
+    let pty = lune_pty::PortablePtyBackend::new()
+        .spawn(&options, size)
+        .expect("spawn");
+    let shell = pty.process_id().expect("shell pid");
+    let t = Instant::now();
+    let job = loop {
+        if let Some(job) = pty.foreground_process().filter(|&p| p != shell) {
+            break job;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "no foreground job");
+        thread::sleep(Duration::from_millis(20));
+    };
+    (crate::session::session_on(pty), job)
+}
+
+/// Plan 10.5 as amended (2026-11-30): the delete ends what a plain close ends. A foreground job
+/// that ignores SIGHUP and SIGTERM is killed (the SIGKILL after the two 500 ms grace periods,
+/// well inside [`EXIT_WAIT`]), and the rename comes only after: at `Committed` the job is
+/// already gone.
+#[cfg(unix)]
+#[test]
+fn a_real_shell_and_its_stubborn_foreground_job_end_before_the_rename() {
+    let (_s, config, _profiles, real, pid) = setup("real-pty");
+    let (session, job) = real_shell_with_a_stubborn_job(&home_dir(&config, &pid));
+    let mut gone_at_commit = None;
+    let mut got = Vec::new();
+    run(job_of(&config, &pid, &real, session), EXIT_WAIT, &mut |m| {
+        if matches!(m, Message::Committed(_)) {
+            gone_at_commit = Some(gone(job));
+        }
+        got.push(m);
+    });
+    assert_eq!(done_of(&got), &Done::Deleted);
+    assert_eq!(
+        gone_at_commit,
+        Some(true),
+        "the rename came before the job ended"
+    );
+    assert!(listing(&config).is_empty());
+}
+
+/// The same with too little time for the SIGKILL: nothing on disk changes, and the job still
+/// ends (the `Pty`'s drop finishes what the reaping close began).
+#[cfg(unix)]
+#[test]
+fn a_real_stubborn_job_out_of_time_leaves_the_disk_and_still_ends() {
+    let (s, config, _profiles, real, pid) = setup("real-pty-short");
+    let history = s.file("cfg/profiles/p7k2m/home/.zsh_history", b"ls\n");
+    let (session, job) = real_shell_with_a_stubborn_job(&home_dir(&config, &pid));
+    let messages = run_job(
+        job_of(&config, &pid, &real, session),
+        Duration::from_millis(300),
+    );
+    assert_eq!(
+        done_of(&messages),
+        &Done::NotDeleted(NotDeleted::StillRunning)
+    );
+    assert!(!committed(&messages));
+    assert_eq!(listing(&config), vec!["p7k2m".to_owned()]);
+    assert_eq!(fs::read(&history).expect("history"), b"ls\n");
+    let t = Instant::now();
+    while !gone(job) {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the job outlived the close"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn job_of(config: &Path, pid: &ProfileId, real: &RealPaths, session: Session) -> Job {
+    job(config, pid, real, vec![session])
+}
+
 /// Links inside the home are removed as links: what they point at, outside, stays byte for byte.
 #[test]
 fn links_inside_the_home_are_deleted_as_links_and_their_targets_survive() {

@@ -159,7 +159,9 @@ and `conpty_build()` (D17, below).
   shell's own hangup forwarding. The host must keep reading a taken reader to EOF after the drop
   (a reader never taken is drained by the crate): the shell is a session leader, and its exit
   waits for the tty's output to drain. Windows: `TerminateProcess`. Tests: `tests/teardown.rs`,
-  the app's e2e case E16.
+  the app's e2e case E16. `Pty::terminate_until(deadline)` is the same ending, blocking, for a
+  caller that must know it is over (Delete Profile's reaping close): after `SIGKILL` it waits for
+  the shell's exit and an empty foreground group, and answers `false` if the deadline comes first.
 - **Validation fails closed:** `columns` and `rows` must be 1..=32767, `cwd` an existing directory,
   and `args` need a `program`.
 - **Environment:** the child gets the inherited environment plus `SpawnOptions.env`; the crate

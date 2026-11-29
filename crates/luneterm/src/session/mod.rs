@@ -317,7 +317,9 @@ impl Session {
     }
 
     /// Signals a reaping shutdown without waiting: before the engine thread drops its `Pty` it
-    /// kills the child and polls its exit every 10 ms until it is known or `deadline` passes.
+    /// ends what a plain close ends (the child and, on Unix, its process group and the terminal's
+    /// foreground group, lune-pty `Pty::terminate_until`) and watches every 10 ms until they are
+    /// seen gone or `deadline` passes.
     /// The first deadline asked for stands; after a plain shutdown ([`Session::begin_close`],
     /// `Drop`) it changes nothing, and [`Session::close_reaped`] then answers `false`.
     pub fn begin_reap(&self, deadline: Instant) {
@@ -326,9 +328,11 @@ impl Session {
     }
 
     /// Shutdown with the reap flag ([`Session::begin_reap`]), then a wait of up to `timeout` for
-    /// the engine and writer threads. `true` only if the engine saw the child exit and both
-    /// threads ended in time; on `false` the `Pty` is dropped as on any shutdown (its child
-    /// killed and reaped in the background). Grandchildren the child left running are not seen.
+    /// the engine and writer threads. `true` only if the engine saw the child exit (on Unix also
+    /// the terminal's foreground group empty) and both threads ended in time; on `false` the
+    /// `Pty` is dropped as on any shutdown (its child killed and reaped in the background).
+    /// Background jobs in other process groups, which a plain close does not end either, are not
+    /// seen.
     pub fn close_reaped(mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         self.begin_reap(deadline);
@@ -368,6 +372,12 @@ pub(crate) fn fake_session(
     probe
         .exit_on_kill
         .store(exits_at_kill, std::sync::atomic::Ordering::SeqCst);
+    (session_on(pty), probe, tx)
+}
+
+/// A session on `pty` with a small fixed configuration (tests of other modules).
+#[cfg(test)]
+pub(crate) fn session_on(pty: Box<dyn Pty>) -> Session {
     let config = SessionConfig {
         geometry: Geometry {
             cols: 20,
@@ -382,8 +392,7 @@ pub(crate) fn fake_session(
         palette: HostPalette::from_theme(&lune_termview::TermTheme::lunegit_one_dark()),
         focused: false,
     };
-    let session = Session::start(pty, config, Box::new(|| {})).expect("a fake session");
-    (session, probe, tx)
+    Session::start(pty, config, Box::new(|| {})).expect("a test session")
 }
 
 impl Drop for Session {

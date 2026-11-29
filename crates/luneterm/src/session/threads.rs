@@ -112,8 +112,9 @@ pub(crate) struct Inbox {
     pub(crate) ui_ready: bool,
     pub(crate) visible: bool,
     pub(crate) shutdown: bool,
-    /// A reaping shutdown: before it drops the `Pty` the engine kills the child and watches for
-    /// its exit until then (`Session::close_reaped`). The first ask's deadline stands.
+    /// A reaping shutdown: before it drops the `Pty` the engine ends the child (and the terminal's
+    /// foreground job) and watches for their exit until then (`Session::close_reaped`). The first
+    /// ask's deadline stands.
     pub(crate) reap_until: Option<Instant>,
 }
 
