@@ -44,8 +44,12 @@ mod windows {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            let dir =
-                std::env::temp_dir().join(format!("luneterm-pw-{}-{tag}", std::process::id()));
+            // The time too: a process id is reused, and a failed run can leave a directory.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir()
+                .join(format!("luneterm-pw-{}-{nanos}-{tag}", std::process::id()));
             assert!(!dir.exists(), "{} already exists", dir.display());
             fs::create_dir_all(&dir).expect("scratch");
             Scratch(dir)
@@ -54,7 +58,13 @@ mod windows {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            // A child that was just killed can still hold its directory for a moment.
+            for _ in 0..50 {
+                if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
@@ -66,6 +76,18 @@ mod windows {
             share,
             unknown: Vec::new(),
             share_unknown: Vec::new(),
+        }
+    }
+
+    /// Kills the child and waits (a few seconds at most) until it has gone.
+    fn stop(pty: &mut dyn lune_pty::Pty) {
+        let _ = pty.kill();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            if pty.try_exit_code().is_ok_and(|c| c.is_some()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -204,7 +226,7 @@ mod windows {
                 break;
             }
             if started.elapsed() > PROMPT_WAIT {
-                let _ = pty.kill();
+                stop(&mut *pty);
                 return Err(format!(
                     "no prompt in {PROMPT_WAIT:?}; tail: {:?}",
                     tail(&seen)
@@ -224,7 +246,7 @@ mod windows {
                 break text;
             }
             if started.elapsed() > ANSWER_WAIT {
-                let _ = pty.kill();
+                stop(&mut *pty);
                 return Err(format!(
                     "no answer in {ANSWER_WAIT:?}; tail: {:?}",
                     tail(&seen)
@@ -251,7 +273,7 @@ mod windows {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        let _ = pty.kill();
+        stop(&mut *pty);
         let parts: Vec<&str> = answer.split('|').collect();
         if parts.len() != 7 {
             return Err(format!("the answer has {} fields", parts.len()));
