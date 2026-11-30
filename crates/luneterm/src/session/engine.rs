@@ -849,6 +849,16 @@ impl EngineCore {
             && now >= self.next_exit_poll
     }
 
+    /// A reaping shutdown (`Session::close_reaped`), on the engine thread before it drops the
+    /// `Pty`: ends what runs in it as the `Pty`'s drop would (on Unix the shell's group and the
+    /// terminal's foreground group, `SIGHUP`, `SIGTERM`, `SIGKILL`; lune-pty
+    /// `Pty::terminate_until`) and waits until the shell has exited and that foreground group is
+    /// empty, or `deadline` (real time) passes. `true` only when that was seen. The `Pty`'s drop
+    /// then sends nothing more, since the exit is known.
+    pub(crate) fn reap(&mut self, deadline: Instant) -> bool {
+        self.pty.terminate_until(deadline)
+    }
+
     /// I12: once the output has ended and been parsed, poll the exit code for up to 1 s.
     fn poll_exit(&mut self, now: Duration) {
         if !self.exit_poll_due(now) {

@@ -33,6 +33,25 @@ It needs glibc {glibc} or newer, an X11 or Wayland session, a Vulkan or OpenGL E
 `libxkbcommon-x11` (Debian: `libxkbcommon-x11-0`).
 Linux has no glass effect: it uses an opaque dark theme.
 
+## Profiles
+
+A tab can run in a profile: a home folder of its own, with its own dotfiles, shell history and git
+identity. Create one in Settings > Profiles, then pick it from the arrow beside New Tab. A new
+profile loads your shell startup files (Windows: your PowerShell profile) from your real home unless
+you choose otherwise; git and cloud sharing stay off until you turn them on.
+
+A profile is **not a security boundary**. Every tab runs as your user and can read your real home,
+and the system keychain, ssh (`~/.ssh`), most of the environment Luneterm was started with (access
+tokens included) and, on Windows, `%APPDATA%` are shared by every profile. A variable that a shared startup file builds from `$HOME`
+and exports still points into your real home.
+
+A tool installed under your home may not be found in a profile tab. For Rust, add this line to your
+real `~/.zshenv` (or your shell's own shared startup file):
+
+    export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
+
+Delete Profile erases the profile's home folder, with its history, keys and logins.
+
 ## Checking a download
 
 Each setup file has a `.sha256` file beside it. Put both in one directory, then:

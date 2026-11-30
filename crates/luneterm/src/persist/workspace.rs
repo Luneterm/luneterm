@@ -13,6 +13,11 @@
 //! top-level `groups` it does not know. A file without a group is written without `groups`. What a
 //! file gets wrong about its groups is repaired on read, never refused ([`parse_workspace`]).
 //!
+//! A profile tab carries `"profile": "<id>"`, written only for a profile tab and an addition inside
+//! version 1: an older build drops it and reopens the tab in Default. A saved tab whose profile is
+//! not listed is not restored ([`restorable`]), never reopened in the real home under another
+//! identity.
+//!
 //! A tab that runs a program given to `luneterm ctl` is not saved.
 //!
 //! **Ledger 12: the file only ever describes tabs that really started.** [`SaveGuard`] suppresses
@@ -31,6 +36,7 @@ use super::{Reject, read_version};
 use crate::ctl::{MAX_GROUP_CHARS, label_ok};
 use crate::cwd;
 use crate::groups::{Group, GroupColor, default_color};
+use crate::profiles::{ProfileId, Profiles};
 use crate::tabs::{TabId, TabSet};
 use crate::title;
 
@@ -40,6 +46,8 @@ pub const WORKSPACE_VERSION: i64 = 1;
 pub const MAX_TABS: usize = 32;
 /// Characters of a title read (it is then sanitized, and at most [`title::MAX_NAME_CHARS`]).
 pub const MAX_TITLE_CHARS: usize = 256;
+/// Bytes of a tab's `profile` kept: the longest id is 16.
+pub const MAX_PROFILE_BYTES: usize = 16;
 /// A tab whose child exits within this long of its start counts as a failed start.
 pub const STARTUP_GRACE: Duration = Duration::from_secs(3);
 
@@ -54,6 +62,10 @@ pub struct TabState {
     pub manual_title: Option<String>,
     /// The name of its group, one of [`Workspace::groups`].
     pub group: Option<String>,
+    /// The id of the profile it ran in; `None` for a Default tab. A key that is there but not a
+    /// string of at most [`MAX_PROFILE_BYTES`] bytes reads as `Some("")`, which is no profile's
+    /// id: the tab is then not restored ([`restorable`]), not opened in Default.
+    pub profile: Option<String>,
 }
 
 /// The saved tabs and the active one.
@@ -93,6 +105,17 @@ fn title_text(members: &[(String, Value)]) -> Option<String> {
 fn group_text(members: &[(String, Value)]) -> Option<String> {
     let raw = string_member(members, "group")?;
     label_ok(raw, MAX_GROUP_CHARS).then(|| raw.to_owned())
+}
+
+/// A tab's profile key, kept as text (it is checked against the list at restore, not here). A key
+/// that is `null` or missing is no profile; one of another type, or over [`MAX_PROFILE_BYTES`], is
+/// the empty text, which names no profile, so the tab is not restored in the real home.
+fn profile_text(members: &[(String, Value)]) -> Option<String> {
+    match members.iter().find(|(k, _)| k == "profile") {
+        None | Some((_, Value::Null)) => None,
+        Some((_, Value::String(s))) if s.len() <= MAX_PROFILE_BYTES => Some(s.clone()),
+        Some(_) => Some(String::new()),
+    }
 }
 
 /// The groups `tabs` name, in the order of their first tab. Colour and collapsed state come from
@@ -184,6 +207,7 @@ pub fn parse_workspace(bytes: &[u8]) -> Result<Workspace, Reject> {
                     current_directory: dir_text(tab, "live_cwd"),
                     manual_title: title_text(tab),
                     group: group_text(tab),
+                    profile: profile_text(tab),
                 }),
                 _ => None,
             })
@@ -236,6 +260,13 @@ pub fn render_workspace(workspace: &Workspace) -> Result<String, WriteError> {
                 ("live_cwd", fit(&t.current_directory)),
                 ("title", fit(&t.manual_title)),
                 ("group", fit(&t.group)),
+                (
+                    "profile",
+                    t.profile
+                        .as_ref()
+                        .filter(|p| p.len() <= MAX_PROFILE_BYTES)
+                        .map(|p| Json::Str(p.clone())),
+                ),
             ] {
                 if let Some(v) = value {
                     members.push((key.to_owned(), v));
@@ -267,6 +298,36 @@ pub fn render_workspace(workspace: &Workspace) -> Result<String, WriteError> {
     }
     members.extend(workspace.unknown.iter().cloned());
     Json::Object(members).to_text()
+}
+
+/// The tabs of `tabs` that may be restored, and where `active` is among them. A tab whose
+/// `profile` is present must name a listed profile ([`ProfileId::parse`] and
+/// [`Profiles::get`]); one that does not is dropped (D7). `active` follows its tab when that
+/// survives, else it is the nearest earlier survivor, else the first. The groups of the kept tabs
+/// are left as they are for the existing repair (a group none of them names is never used).
+pub fn restorable(
+    tabs: Vec<TabState>,
+    active: usize,
+    profiles: &Profiles,
+) -> (Vec<TabState>, usize) {
+    let listed = |t: &TabState| match &t.profile {
+        None => true,
+        Some(text) => ProfileId::parse(text)
+            .and_then(|id| profiles.get(&id))
+            .is_some(),
+    };
+    let mut kept = Vec::with_capacity(tabs.len());
+    let mut new_active = 0;
+    for (i, tab) in tabs.into_iter().enumerate() {
+        if listed(&tab) {
+            // Every survivor at or before `active` moves the answer; the last such one stays.
+            if i <= active {
+                new_active = kept.len();
+            }
+            kept.push(tab);
+        }
+    }
+    (kept, new_active)
 }
 
 /// Which directory each saved tab starts in: its live directory, else the one it was started in,
@@ -317,6 +378,8 @@ pub struct TabInfo {
     pub program: bool,
     /// The group it is in, as it is now.
     pub group: Option<Group>,
+    /// The profile it runs in; `None` for a Default tab.
+    pub profile: Option<String>,
 }
 
 /// The workspace to save for `tabs` (in order) with the tab at `active` active, or `None` when the
@@ -351,6 +414,7 @@ pub fn snapshot(
                 current_directory: t.live_dir.clone(),
                 manual_title: t.title.clone(),
                 group: t.group.as_ref().map(|g| g.name.clone()),
+                profile: t.profile.clone(),
             })
             .collect(),
         active,
@@ -431,6 +495,7 @@ mod tests {
             current_directory: live.map(Into::into),
             manual_title: title.map(Into::into),
             group: None,
+            profile: None,
         }
     }
 
@@ -815,6 +880,7 @@ mod tests {
                 current_directory: Some(format!("{hostile}x{hostile}")),
                 manual_title: Some("t".into()),
                 group: None,
+                profile: None,
             }],
             active: 0,
             ..Workspace::default()
@@ -970,5 +1036,156 @@ mod tests {
             }
         }
         assert!(ok > 0 && rejected > 0, "ok {ok}, rejected {rejected}");
+    }
+
+    // ------------------------------------------------------------------- the profile key
+
+    fn profiles_of(ids: &[&str]) -> Profiles {
+        use crate::profiles::{ProfileColor, Share};
+        let mut p = Profiles::default();
+        for (n, id) in ids.iter().enumerate() {
+            p.create(
+                ProfileId::parse(id).expect("an id"),
+                &format!("P{n}"),
+                ProfileColor::Blue,
+                Share::default(),
+            )
+            .expect("room");
+        }
+        p
+    }
+
+    fn tab_of(profile: Option<&str>, cwd: &str) -> TabState {
+        TabState {
+            working_directory: Some(abs(cwd)),
+            profile: profile.map(Into::into),
+            ..TabState::default()
+        }
+    }
+
+    #[test]
+    fn a_profile_key_is_written_only_for_a_profile_tab_and_read_back() {
+        let ws = Workspace {
+            tabs: vec![tab_of(None, "/a"), tab_of(Some("p7k2m"), "/b")],
+            active: 1,
+            ..Workspace::default()
+        };
+        let text = render_workspace(&ws).expect("writes");
+        assert_eq!(text.matches("\"profile\"").count(), 1, "{text}");
+        assert!(text.contains(r#""profile":"p7k2m"}"#), "{text}");
+        assert_eq!(parse_workspace(text.as_bytes()), Ok(ws));
+    }
+
+    #[test]
+    fn a_profile_key_of_another_type_or_over_16_bytes_reads_as_a_name_no_profile_has() {
+        let doc = |profile: &str| {
+            let dir = json_abs("/a");
+            format!(r#"{{"version":1,"tabs":[{{"cwd":"{dir}","profile":{profile}}}]}}"#)
+        };
+        let read = |profile: &str| {
+            parse_workspace(doc(profile).as_bytes()).expect("read").tabs[0]
+                .profile
+                .clone()
+        };
+        assert_eq!(read(r#""p7k2m""#).as_deref(), Some("p7k2m"));
+        assert_eq!(
+            read(r#""aaaaaaaaaaaaaaaa""#).as_deref(),
+            Some("aaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(read("null"), None);
+        for bad in [r#""aaaaaaaaaaaaaaaaa""#, "7", "true", "[]", "{}", r#""""#] {
+            let got = read(bad);
+            assert_eq!(got.as_deref(), Some(""), "{bad}");
+            // Whatever it reads as, it is not a listed profile.
+            let (kept, _) = restorable(
+                vec![tab_of(got.as_deref(), "/a")],
+                0,
+                &profiles_of(&["p7k2m"]),
+            );
+            assert!(kept.is_empty(), "{bad}");
+        }
+        // A tab with no key is a Default tab.
+        let none = format!(r#"{{"version":1,"tabs":[{{"cwd":"{}"}}]}}"#, json_abs("/a"));
+        assert_eq!(
+            parse_workspace(none.as_bytes()).expect("read").tabs[0].profile,
+            None
+        );
+        // Writing leaves out one over the bound.
+        let ws = Workspace {
+            tabs: vec![tab_of(Some(&"a".repeat(17)), "/a")],
+            ..Workspace::default()
+        };
+        assert!(!render_workspace(&ws).expect("writes").contains("profile"));
+    }
+
+    #[test]
+    fn restorable_keeps_default_tabs_and_tabs_of_listed_profiles() {
+        let profiles = profiles_of(&["p7k2m", "q8n3p"]);
+        let tabs = vec![
+            tab_of(None, "/a"),
+            tab_of(Some("p7k2m"), "/b"),
+            tab_of(Some("q8n3p"), "/c"),
+        ];
+        let (kept, active) = restorable(tabs.clone(), 2, &profiles);
+        assert_eq!((kept, active), (tabs, 2));
+    }
+
+    #[test]
+    fn restorable_drops_a_tab_whose_profile_is_not_listed() {
+        let profiles = profiles_of(&["p7k2m"]);
+        let tabs = vec![
+            tab_of(Some("gone1"), "/a"),
+            tab_of(None, "/b"),
+            tab_of(Some("../../"), "/c"),
+            tab_of(Some("p7k2m"), "/d"),
+            tab_of(Some("default"), "/e"),
+            tab_of(Some("P7K2M"), "/f"),
+        ];
+        let (kept, _) = restorable(tabs, 0, &profiles);
+        let dirs: Vec<_> = kept
+            .iter()
+            .map(|t| t.working_directory.clone().expect("cwd"))
+            .collect();
+        assert_eq!(dirs, [abs("/b"), abs("/d")]);
+        // With no profile at all, only Default tabs stay.
+        let (kept, _) = restorable(
+            vec![tab_of(None, "/a"), tab_of(Some("p7k2m"), "/b")],
+            1,
+            &Profiles::default(),
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn restorable_moves_active_to_its_tab_else_the_nearest_earlier_one_else_the_first() {
+        let profiles = profiles_of(&["p7k2m"]);
+        let tabs = |profiles: [Option<&str>; 5]| -> Vec<TabState> {
+            profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| tab_of(*p, &format!("/t{i}")))
+                .collect()
+        };
+        let at = |kept: &[TabState], i: usize| kept[i].working_directory.clone().expect("cwd");
+        // Tabs 1 and 3 are dropped; the active one survives: it is the same tab.
+        let list = tabs([None, Some("x1234"), None, Some("x1234"), Some("p7k2m")]);
+        let (kept, active) = restorable(list.clone(), 4, &profiles);
+        assert_eq!((kept.len(), at(&kept, active)), (3, abs("/t4")));
+        let (kept, active) = restorable(list.clone(), 2, &profiles);
+        assert_eq!(at(&kept, active), abs("/t2"));
+        // The active one is dropped: the nearest earlier survivor.
+        let (kept, active) = restorable(list.clone(), 3, &profiles);
+        assert_eq!(at(&kept, active), abs("/t2"));
+        let (kept, active) = restorable(list, 1, &profiles);
+        assert_eq!(at(&kept, active), abs("/t0"));
+        // Nothing earlier survives: the first.
+        let list = tabs([Some("x1234"), Some("x1234"), None, None, None]);
+        let (kept, active) = restorable(list.clone(), 1, &profiles);
+        assert_eq!((kept.len(), at(&kept, active)), (3, abs("/t2")));
+        // The only tab is dropped: nothing is left, and `active` is 0.
+        let (kept, active) = restorable(vec![tab_of(Some("x1234"), "/a")], 0, &profiles);
+        assert_eq!((kept.len(), active), (0, 0));
+        let (kept, active) = restorable(Vec::new(), 0, &profiles);
+        assert_eq!((kept.len(), active), (0, 0));
     }
 }

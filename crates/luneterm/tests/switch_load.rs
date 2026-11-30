@@ -168,6 +168,7 @@ fn start(mode: &str, cols: usize, rows: usize) -> LoadTab {
         args: args_of(mode),
         cwd: None,
         env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
+        env_remove: Vec::new(),
     };
     let size = PtySize {
         columns: cols as u16,
@@ -236,6 +237,7 @@ fn draw(
             title: t,
             progress: None,
             attention: false,
+            profile: None,
         })
         .collect();
     let mut grid = None;
@@ -257,8 +259,10 @@ fn draw(
     }
     let content = Content {
         title: None,
+        profile: None,
         tabs: &strip,
         active_tab: Some(active as TabId),
+        new_tab_arrow: None,
         pane_list: None,
         modal: None,
         maximized: false,

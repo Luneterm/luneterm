@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use lune_pty::{Pty, PtyBackend, PtySize, SpawnOptions};
 use lune_vt::services::options_service::{PtyBackendKind, WindowsPty};
 
+use crate::profiles::Profile;
+use crate::profiles::blocks::Target;
+use crate::profiles::home::{self, HomeError, Outcome, RealPaths};
 use crate::settings::Settings;
 use crate::shell_integration::{self, ShellKind};
 use crate::tabs::TabId;
@@ -88,6 +91,7 @@ pub fn candidates(settings: &Settings, os: Os) -> Vec<SpawnOptions> {
         args,
         cwd: cwd.clone(),
         env: Vec::new(),
+        env_remove: Vec::new(),
     };
     let shell = settings.shell.trim();
     if !shell.is_empty() {
@@ -216,6 +220,289 @@ fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+// ------------------------------------------------------------------------------- profile tabs
+
+/// Variables removed from a profile tab's child (D10): each names a location that would lead a tool
+/// back to the real home. `ZDOTDIR` is given back by zsh integration, which sets it itself.
+const PROFILE_REMOVED: [&str; 6] = [
+    "ZDOTDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "GIT_CONFIG_GLOBAL",
+];
+
+/// The cloud and Kubernetes variables (D5): shared by pointing them at the real files, else removed.
+const CLOUD_VARS: [&str; 4] = [
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "KUBECONFIG",
+    "CLOUDSDK_CONFIG",
+];
+
+/// What a profile tab runs in (D20): every path is absolute and UTF-8 or the spawn is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSpawn {
+    /// `<config>/profiles/<id>/home`: `HOME` of the child.
+    pub home: PathBuf,
+    /// The app's config directory, absolute: `LUNETERM_CONFIG_DIR` of the child.
+    pub config_dir: PathBuf,
+    /// The real home and config directory; `None` when they could not be found.
+    pub real: Option<RealPaths>,
+    /// The profile shares the cloud and Kubernetes configuration (D5).
+    pub cloud: bool,
+}
+
+/// How a profile changes a child's environment: `set` replaces, `remove` is taken out of what the
+/// child inherits (before `set` is added).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnvChange {
+    pub set: Vec<(String, String)>,
+    pub remove: Vec<String>,
+}
+
+/// Why a profile tab has no environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileEnvError {
+    /// A path is relative, not UTF-8, or has a control character.
+    BadPath,
+}
+
+/// Whether `text` is an absolute path of `os` with no control character. Judged on the text, so a
+/// Windows path is judged the same on every host.
+fn usable(os: Os, text: &str) -> bool {
+    let absolute = if os == Os::Windows {
+        let b = text.as_bytes();
+        text.starts_with("\\\\")
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/'))
+    } else {
+        text.starts_with('/')
+    };
+    absolute && !text.chars().any(|c| c < '\u{20}' || c == '\u{7f}')
+}
+
+/// `base` and `parts` joined with the separator of `os`, as text.
+fn join_text(os: Os, base: &str, parts: &[&str]) -> String {
+    let sep = if os == Os::Windows { '\\' } else { '/' };
+    let mut out = base.trim_end_matches(sep).to_owned();
+    for part in parts {
+        out.push(sep);
+        out.push_str(part);
+    }
+    out
+}
+
+/// A path as the text of an environment value: absolute and clean, else [`ProfileEnvError::BadPath`].
+fn env_text(os: Os, path: &Path) -> Result<&str, ProfileEnvError> {
+    path.to_str()
+        .filter(|t| usable(os, t))
+        .ok_or(ProfileEnvError::BadPath)
+}
+
+/// The environment change of a profile tab (D5, D10, D13, D23). `lookup` reads the app's
+/// environment (a variable set to the empty string counts as unset).
+///
+/// macOS and Linux: `HOME` and `LUNETERM_CONFIG_DIR` are set; [`PROFILE_REMOVED`] is removed. With
+/// `cloud` off the four of [`CLOUD_VARS`] are removed too; with it on each the app's environment
+/// does not set is pointed at the real file, and one it does set is left as it is. With no real
+/// paths, or a Luneterm started inside a profile (its "real home" is a profile's), none is set.
+///
+/// Windows: `USERPROFILE` and `HOME` are the profile's home (`USERPROFILE` is what PowerShell
+/// follows), `HOMEDRIVE` and `HOMEPATH` too when the home has a drive letter and are removed when it
+/// has not, `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` are removed. Cloud as above for the three
+/// files; `CLOUDSDK_CONFIG` is left alone (gcloud keeps its directory under `%APPDATA%`, which is
+/// never moved), and so are `APPDATA` and `LOCALAPPDATA`.
+pub fn profile_env(
+    os: Os,
+    profile: &ProfileSpawn,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<EnvChange, ProfileEnvError> {
+    let home = env_text(os, &profile.home)?;
+    let config = env_text(os, &profile.config_dir)?;
+    let windows = os == Os::Windows;
+    let mut change = EnvChange::default();
+    if windows {
+        change.set.push(("USERPROFILE".to_owned(), home.to_owned()));
+    }
+    change.set.push(("HOME".to_owned(), home.to_owned()));
+    change
+        .set
+        .push((CONFIG_DIR_VAR.to_owned(), config.to_owned()));
+    let remove: &[&str] = if windows {
+        &["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"]
+    } else {
+        &PROFILE_REMOVED
+    };
+    change.remove = remove.iter().map(|k| (*k).to_owned()).collect();
+    if windows {
+        let b = home.as_bytes();
+        if b[1] == b':' {
+            change
+                .set
+                .push(("HOMEDRIVE".to_owned(), home[..2].to_owned()));
+            change
+                .set
+                .push(("HOMEPATH".to_owned(), home[2..].to_owned()));
+        } else {
+            change.remove.push("HOMEDRIVE".to_owned());
+            change.remove.push("HOMEPATH".to_owned());
+        }
+    }
+    // gcloud's directory is under `%APPDATA%` on Windows, which is not moved.
+    let cloud: &[&str] = if windows {
+        &CLOUD_VARS[..3]
+    } else {
+        &CLOUD_VARS
+    };
+    if !profile.cloud {
+        change.remove.extend(cloud.iter().map(|k| (*k).to_owned()));
+        return Ok(change);
+    }
+    let Some(real) = profile.real.as_ref().filter(|r| !r.nested) else {
+        return Ok(change);
+    };
+    let real_home = env_text(os, &real.home)?;
+    let mut files = vec![
+        join_text(os, real_home, &[".aws", "config"]),
+        join_text(os, real_home, &[".aws", "credentials"]),
+        join_text(os, real_home, &[".kube", "config"]),
+    ];
+    if !windows {
+        files.push(join_text(os, env_text(os, &real.config)?, &["gcloud"]));
+    }
+    for (key, file) in cloud.iter().zip(files) {
+        if lookup(key).is_none_or(|v| v.is_empty()) {
+            change.set.push(((*key).to_owned(), file));
+        }
+    }
+    Ok(change)
+}
+
+/// Whether two environment names are the same variable on this system (Windows ignores case).
+fn same_key(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Puts `change` on one spawn: a variable of `set` replaces any the spawn has; what is to be
+/// removed is every name of `remove` the spawn does not set itself (zsh integration's `ZDOTDIR`).
+fn apply_change(options: &mut SpawnOptions, change: &EnvChange) {
+    options
+        .env
+        .retain(|(k, _)| !change.set.iter().any(|(s, _)| same_key(s, k)));
+    options.env.extend(change.set.iter().cloned());
+    options.env_remove = change
+        .remove
+        .iter()
+        .filter(|k| !options.env.iter().any(|(set, _)| same_key(set, k)))
+        .cloned()
+        .collect();
+}
+
+/// The failure of a profile tab that must not start: only a kind and the words "profile home",
+/// never a path (D20).
+fn profile_failure(kind: io::ErrorKind) -> SpawnFailure {
+    SpawnFailure {
+        kind,
+        program: "profile home".to_owned(),
+    }
+}
+
+/// A profile tab whose profile is not listed (deleted since), or that has no config directory to
+/// keep its home in: it does not start (D20).
+pub fn profile_unavailable() -> SpawnFailure {
+    profile_failure(io::ErrorKind::NotFound)
+}
+
+fn home_failure(error: HomeError) -> SpawnFailure {
+    profile_failure(match error {
+        HomeError::Io(kind) => kind,
+        HomeError::NotOwned | HomeError::Writable => io::ErrorKind::PermissionDenied,
+        HomeError::NoHome => io::ErrorKind::NotFound,
+        HomeError::BadPath | HomeError::NotADirectory | HomeError::Link => {
+            io::ErrorKind::InvalidInput
+        }
+    })
+}
+
+fn env_failure(error: ProfileEnvError) -> SpawnFailure {
+    match error {
+        ProfileEnvError::BadPath => profile_failure(io::ErrorKind::InvalidInput),
+    }
+}
+
+/// A profile tab to start: the profile and what it needs of the app.
+#[derive(Debug, Clone, Copy)]
+pub struct ProfileStart<'a> {
+    pub profile: &'a Profile,
+    pub real: Option<&'a RealPaths>,
+    /// Bring the profile's dotfiles in line with its sharing before the spawn (always for an
+    /// interactive tab; once per profile in a restore batch, 6.4a).
+    pub reconcile: bool,
+}
+
+/// What `reconcile` did to each target of a profile's dotfiles (kept for the Profiles page).
+pub type Outcomes = Vec<(Target, Outcome)>;
+
+/// Makes the profile's home (`prepare`), brings its dotfiles in line with its sharing when asked
+/// (`reconcile`; a skipped target never blocks the tab), and gives what the spawn needs. A home
+/// that cannot be made or checked is a failure, never a spawn in the real home (D20).
+pub fn prepare_profile(
+    config_dir: &Path,
+    start: &ProfileStart<'_>,
+    os: Os,
+) -> Result<(ProfileSpawn, Option<Outcomes>), SpawnFailure> {
+    let config_dir = std::path::absolute(config_dir).map_err(|e| profile_failure(e.kind()))?;
+    let home = home::prepare(&config_dir, &start.profile.id).map_err(home_failure)?;
+    let outcomes = start
+        .reconcile
+        .then(|| home::reconcile(&home, start.profile.share, start.real, os));
+    Ok((
+        ProfileSpawn {
+            home,
+            config_dir,
+            real: start.real.cloned(),
+            cloud: start.profile.share.cloud,
+        },
+        outcomes,
+    ))
+}
+
+/// [`launch_with`] for a tab of a profile: [`prepare_profile`] first; if it fails nothing is
+/// spawned. The outcomes of `reconcile` come back whatever the spawn does.
+pub fn launch_in_profile(
+    backend: &dyn PtyBackend,
+    settings: &Settings,
+    size: PtySize,
+    cwd: Option<&Path>,
+    config_dir: &Path,
+    tab: &[(String, String)],
+    start: &ProfileStart<'_>,
+) -> (Launched, Option<Outcomes>) {
+    match prepare_profile(config_dir, start, Os::HOST) {
+        Err(failure) => (Err(failure), None),
+        Ok((profile, outcomes)) => {
+            let launched = launch_with(
+                backend,
+                settings,
+                size,
+                cwd,
+                Some(&profile.config_dir),
+                tab,
+                Some(&profile),
+            );
+            (launched, outcomes)
+        }
+    }
+}
+
 /// Why no shell started: the error's kind and the last program tried. Not the error's text, which
 /// can carry paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +545,9 @@ pub fn first_spawned<T>(
     Err(failure)
 }
 
+/// What a launch gives: the PTY and the name of the program that started, or why none did.
+pub type Launched = Result<(Box<dyn Pty>, String), SpawnFailure>;
+
 /// Spawns the shell the settings ask for on `backend`, at `size`, with the app's environment.
 /// Returns the PTY and the name of the program that started.
 pub fn launch(
@@ -276,13 +566,18 @@ pub fn launch_in(
     size: PtySize,
     cwd: Option<&Path>,
 ) -> Result<(Box<dyn Pty>, String), SpawnFailure> {
-    launch_with(backend, settings, size, cwd, None, &[])
+    launch_with(backend, settings, size, cwd, None, &[], None)
 }
 
 /// [`launch_in`] with shell integration when the setting is on and `config_dir` (the app's
 /// config directory) is given: the scripts are installed under it on first need, and a shell
 /// that has them is started through them. Any problem with them leaves the spawn as it would be
 /// without integration. `tab` is added to the environment ([`tab_env`]).
+///
+/// With `profile` the child is a profile tab's (D10, D20): its environment is changed by
+/// [`profile_env`], zsh integration reads the profile's home as the user's directory, and the
+/// directory is `cwd`, else the settings', else the profile's home. If the environment cannot be
+/// made nothing is spawned. `None` is exactly the spawn of a Default tab.
 pub fn launch_with(
     backend: &dyn PtyBackend,
     settings: &Settings,
@@ -290,8 +585,16 @@ pub fn launch_with(
     cwd: Option<&Path>,
     config_dir: Option<&Path>,
     tab: &[(String, String)],
+    profile: Option<&ProfileSpawn>,
 ) -> Result<(Box<dyn Pty>, String), SpawnFailure> {
-    let env = child_env(settings, &process_env, Os::HOST, tab);
+    let mut env = child_env(settings, &process_env, Os::HOST, tab);
+    let change = profile
+        .map(|p| profile_env(Os::HOST, p, &process_env).map_err(env_failure))
+        .transpose()?;
+    if let Some(change) = &change {
+        env.retain(|(k, _)| !change.set.iter().any(|(s, _)| same_key(s, k)));
+        env.extend(change.set.iter().cloned());
+    }
     let mut installed: Option<Option<shell_integration::Install>> = None;
     let mut install = || {
         installed
@@ -308,14 +611,41 @@ pub fn launch_with(
             })
             .clone()
     };
-    let list = spawn_list(
-        settings,
-        Os::HOST,
-        &env,
-        cwd,
-        &shell_integration::process_var,
-        &mut install,
-    );
+    // What integration reads of the environment: for a profile, the one the child is given (no
+    // `ZDOTDIR`, `HOME` the profile's), so the wrappers source the profile's own files.
+    let var = |name: &str| match (profile, name) {
+        (Some(_), "ZDOTDIR") => shell_integration::Var::Unset,
+        (Some(p), "HOME") => p
+            .home
+            .to_str()
+            .map_or(shell_integration::Var::Invalid, |h| {
+                shell_integration::Var::Set(h.to_owned())
+            }),
+        _ => shell_integration::process_var(name),
+    };
+    let mut list = spawn_list(settings, Os::HOST, &env, cwd, &var, &mut install);
+    if let (Some(change), Some(profile)) = (&change, profile) {
+        let originals = candidates(settings, Os::HOST);
+        let scripts = settings.shell_integration.then(&mut install).flatten();
+        for (options, original) in list.iter_mut().zip(&originals) {
+            apply_change(options, change);
+            if options.cwd.is_none() {
+                options.cwd = Some(profile.home.clone());
+            }
+            // Windows PowerShell with no arguments loads the profile's own profile (D13).
+            if let Some(home) = profile.home.to_str()
+                && let Some(args) = shell_integration::profile_powershell(
+                    original.program.as_deref().and_then(Path::to_str),
+                    &original.args,
+                    home,
+                    scripts.as_ref(),
+                    Os::HOST,
+                )
+            {
+                options.args = args;
+            }
+        }
+    }
     first_spawned(&list, |options| backend.spawn(options, size))
 }
 
@@ -410,21 +740,32 @@ pub enum ProgramFailure {
 ///   program. The directory and each word are arguments of their own.
 /// - Unix with any other shell: the program itself.
 /// - Windows: the program itself, by the absolute path found here. Batch files are refused.
+///
+/// `profile` changes the environment as a profile tab's is (no caller gives one in this task: a
+/// program tab is never a profile tab, D16).
 pub fn program_spawn(
     settings: &Settings,
     os: Os,
     lookup: &dyn Fn(&str) -> Option<String>,
     spec: &ProgramSpec,
     env: &[(String, String)],
+    profile: Option<&EnvChange>,
 ) -> Result<SpawnOptions, Refused> {
     let Some((program, rest)) = spec.argv.split_first().filter(|(p, _)| !p.is_empty()) else {
         return Err(Refused::NotFound);
     };
-    let options = |program: PathBuf, args: Vec<String>| SpawnOptions {
-        program: Some(program),
-        args,
-        cwd: Some(spec.cwd.clone()),
-        env: env.to_vec(),
+    let options = |program: PathBuf, args: Vec<String>| {
+        let mut options = SpawnOptions {
+            program: Some(program),
+            args,
+            cwd: Some(spec.cwd.clone()),
+            env: env.to_vec(),
+            env_remove: Vec::new(),
+        };
+        if let Some(change) = profile {
+            apply_change(&mut options, change);
+        }
+        options
     };
     if os == Os::Windows {
         let found = windows_program(program, lookup, env)?;
@@ -536,7 +877,7 @@ fn is_batch_file(path: &str) -> bool {
 }
 
 /// Starts a program tab's program on `backend`, at `size`, with the app's environment and `tab`
-/// ([`tab_env`]). Returns the PTY and the name of what was started (the shell, when it goes
+/// ([`tab_env`]); `profile` as for [`launch_with`]. Returns the PTY and the name of what was started (the shell, when it goes
 /// through one).
 pub fn launch_program(
     backend: &dyn PtyBackend,
@@ -544,10 +885,22 @@ pub fn launch_program(
     size: PtySize,
     spec: &ProgramSpec,
     tab: &[(String, String)],
+    profile: Option<&ProfileSpawn>,
 ) -> Result<(Box<dyn Pty>, String), ProgramFailure> {
     let env = child_env(settings, &process_env, Os::HOST, tab);
-    let options = program_spawn(settings, Os::HOST, &process_env, spec, &env)
-        .map_err(ProgramFailure::Refused)?;
+    let change = profile
+        .map(|p| profile_env(Os::HOST, p, &process_env))
+        .transpose()
+        .map_err(|e| ProgramFailure::Spawn(env_failure(e)))?;
+    let options = program_spawn(
+        settings,
+        Os::HOST,
+        &process_env,
+        spec,
+        &env,
+        change.as_ref(),
+    )
+    .map_err(ProgramFailure::Refused)?;
     first_spawned(&[options], |o| backend.spawn(o, size)).map_err(ProgramFailure::Spawn)
 }
 
@@ -904,8 +1257,15 @@ mod tests {
         ] {
             for os in [Os::Macos, Os::Linux] {
                 let set = [("SHELL", shell)];
-                let got = program_spawn(&with_args, os, &lookup(&set), &spec(cwd, &WORDS), &env)
-                    .expect("spawn");
+                let got = program_spawn(
+                    &with_args,
+                    os,
+                    &lookup(&set),
+                    &spec(cwd, &WORDS),
+                    &env,
+                    None,
+                )
+                .expect("spawn");
                 let mut want = vec!["-l", "-i", "-c"];
                 if shell.ends_with("fish") {
                     want.push("cd -- $argv[1]; or exit 127; set -e argv[1]; exec $argv");
@@ -932,6 +1292,7 @@ mod tests {
                 &lookup(set),
                 &spec("/", &["prog"]),
                 &[],
+                None,
             )
             .expect("spawn");
             got.program.expect("a program").display().to_string()
@@ -965,6 +1326,7 @@ mod tests {
                 &lookup(&[]),
                 &spec("/work", &["-odd", "a b", ""]),
                 &env,
+                None,
             )
             .expect("spawn");
             assert_eq!(got.program.as_deref(), Some(Path::new("-odd")), "{shell}");
@@ -983,6 +1345,7 @@ mod tests {
                 &lookup(&[]),
                 &spec("/", argv),
                 &[],
+                None,
             )
             .map(|_| ())
         };
@@ -996,6 +1359,7 @@ mod tests {
                 &lookup(&[]),
                 &spec("/", &[""]),
                 &[],
+                None,
             );
             assert_eq!(got.map(|_| ()), Err(Refused::NotFound), "{os:?}");
         }
@@ -1009,7 +1373,14 @@ mod tests {
             cwd: PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec())),
             argv: vec!["prog".into()],
         };
-        let got = program_spawn(&Settings::default(), Os::Linux, &lookup(&[]), &spec, &[]);
+        let got = program_spawn(
+            &Settings::default(),
+            Os::Linux,
+            &lookup(&[]),
+            &spec,
+            &[],
+            None,
+        );
         assert_eq!(got.map(|_| ()), Err(Refused::Directory));
     }
 
@@ -1039,6 +1410,7 @@ mod tests {
             &lookup(set),
             &spec("/work", &[program, "a b", "%PATH%", ""]),
             env,
+            None,
         )
     }
 
@@ -1232,7 +1604,7 @@ mod tests {
             cwd: cwd.clone(),
             argv: vec![program.to_str().expect("utf-8").to_owned()],
         };
-        let got = launch_program(&backend, &settings, SIZE, &spec, &tab);
+        let got = launch_program(&backend, &settings, SIZE, &spec, &tab, None);
         assert!(
             matches!(got, Err(ProgramFailure::Spawn(ref f)) if f.kind == io::ErrorKind::NotFound)
         );
@@ -1250,7 +1622,7 @@ mod tests {
         }
         let none = ProgramSpec { cwd, argv: vec![] };
         let backend = Refusing::default();
-        let got = launch_program(&backend, &settings, SIZE, &none, &tab);
+        let got = launch_program(&backend, &settings, SIZE, &none, &tab, None);
         assert!(matches!(
             got,
             Err(ProgramFailure::Refused(Refused::NotFound))
@@ -1266,7 +1638,7 @@ mod tests {
             ..Settings::default()
         };
         let tab = tab_env("/opt/lt", "token-0123456789", 4);
-        let got = launch_with(&backend, &settings, SIZE, None, None, &tab);
+        let got = launch_with(&backend, &settings, SIZE, None, None, &tab, None);
         assert!(got.is_err());
         let asked = backend.0.borrow();
         assert_eq!(asked.len(), candidates(&settings, Os::HOST).len());
@@ -1434,5 +1806,451 @@ mod tests {
         let mut none = || None;
         let list = spawn_list(&on("", ""), Os::Macos, &env, None, &var, &mut none);
         assert_eq!(list[0].env, env);
+    }
+
+    // ------------------------------------------------------------------------- profile tabs
+
+    /// The Windows arm is text: it runs, and is pinned, on every host.
+    mod profile_windows {
+        use super::*;
+        use crate::profiles::home::RealPaths;
+
+        fn spawn_for(home: &str, cloud: bool, real: Option<RealPaths>) -> ProfileSpawn {
+            ProfileSpawn {
+                home: PathBuf::from(home),
+                config_dir: PathBuf::from("C:\\Users\\ann\\.luneterm"),
+                real,
+                cloud,
+            }
+        }
+
+        fn real() -> RealPaths {
+            RealPaths {
+                home: PathBuf::from("C:\\Users\\ann"),
+                config: PathBuf::from("C:\\Users\\ann\\.config"),
+                documents: Some(PathBuf::from("C:\\Users\\ann\\Documents")),
+                nested: false,
+            }
+        }
+
+        const HOME: &str = "C:\\Users\\ann\\.luneterm\\profiles\\p7k2m\\home";
+
+        #[test]
+        fn the_windows_environment_is_exactly_these_keys() {
+            let got =
+                profile_env(Os::Windows, &spawn_for(HOME, false, None), &|_| None).expect("env");
+            assert_eq!(
+                got.set,
+                pairs(&[
+                    ("USERPROFILE", HOME),
+                    ("HOME", HOME),
+                    ("LUNETERM_CONFIG_DIR", "C:\\Users\\ann\\.luneterm"),
+                    ("HOMEDRIVE", "C:"),
+                    ("HOMEPATH", "\\Users\\ann\\.luneterm\\profiles\\p7k2m\\home"),
+                ])
+            );
+            assert_eq!(
+                got.remove,
+                [
+                    "XDG_CONFIG_HOME",
+                    "GIT_CONFIG_GLOBAL",
+                    "AWS_CONFIG_FILE",
+                    "AWS_SHARED_CREDENTIALS_FILE",
+                    "KUBECONFIG"
+                ]
+            );
+            // APPDATA, LOCALAPPDATA and gcloud's directory are never touched.
+            for key in ["APPDATA", "LOCALAPPDATA", "CLOUDSDK_CONFIG"] {
+                assert!(!got.set.iter().any(|(k, _)| k == key), "{key}");
+                assert!(!got.remove.iter().any(|k| k == key), "{key}");
+            }
+        }
+
+        #[test]
+        fn a_home_with_no_drive_letter_removes_the_drive_variables() {
+            let unc = "\\\\server\\share\\home";
+            let got =
+                profile_env(Os::Windows, &spawn_for(unc, false, None), &|_| None).expect("env");
+            assert!(
+                !got.set
+                    .iter()
+                    .any(|(k, _)| k == "HOMEDRIVE" || k == "HOMEPATH")
+            );
+            assert!(got.remove.iter().any(|k| k == "HOMEDRIVE"));
+            assert!(got.remove.iter().any(|k| k == "HOMEPATH"));
+            assert_eq!(value(&got.set, "USERPROFILE"), Some(unc));
+        }
+
+        #[test]
+        fn cloud_sharing_points_three_files_at_the_real_ones_and_leaves_gcloud_alone() {
+            let got = profile_env(Os::Windows, &spawn_for(HOME, true, Some(real())), &|k| {
+                (k == "KUBECONFIG").then(|| "D:\\kube".to_owned())
+            })
+            .expect("env");
+            assert_eq!(
+                value(&got.set, "AWS_CONFIG_FILE"),
+                Some("C:\\Users\\ann\\.aws\\config")
+            );
+            assert_eq!(
+                value(&got.set, "AWS_SHARED_CREDENTIALS_FILE"),
+                Some("C:\\Users\\ann\\.aws\\credentials")
+            );
+            assert_eq!(value(&got.set, "KUBECONFIG"), None, "the app's own stays");
+            assert_eq!(got.remove, ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"]);
+            assert!(!got.set.iter().any(|(k, _)| k == "CLOUDSDK_CONFIG"));
+        }
+    }
+
+    #[cfg(unix)]
+    mod profile {
+        use super::*;
+        use crate::profiles::{ProfileColor, ProfileId, Share};
+
+        fn id() -> ProfileId {
+            ProfileId::parse("p7k2m").expect("an id")
+        }
+
+        fn profile(share: Share) -> Profile {
+            Profile {
+                id: id(),
+                name: "Work".to_owned(),
+                color: ProfileColor::Blue,
+                share,
+                unknown: Vec::new(),
+                share_unknown: Vec::new(),
+            }
+        }
+
+        fn real(nested: bool) -> RealPaths {
+            RealPaths {
+                home: PathBuf::from("/Users/ann"),
+                config: PathBuf::from("/Users/ann/.config"),
+                documents: None,
+                nested,
+            }
+        }
+
+        fn spawn_for(cloud: bool, real: Option<RealPaths>) -> ProfileSpawn {
+            ProfileSpawn {
+                home: PathBuf::from("/cfg/profiles/p7k2m/home"),
+                config_dir: PathBuf::from("/cfg"),
+                real,
+                cloud,
+            }
+        }
+
+        fn keys(list: &[(String, String)]) -> Vec<&str> {
+            list.iter().map(|(k, _)| k.as_str()).collect()
+        }
+
+        const REMOVED: [&str; 6] = [
+            "ZDOTDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "GIT_CONFIG_GLOBAL",
+        ];
+        const CLOUD: [&str; 4] = [
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "KUBECONFIG",
+            "CLOUDSDK_CONFIG",
+        ];
+
+        #[test]
+        fn the_environment_of_a_profile_tab_is_exactly_these_keys() {
+            // Cloud off: HOME and the config directory set; the location variables and the four
+            // cloud ones removed. `real` makes no difference.
+            for real in [Some(real(false)), None] {
+                let got =
+                    profile_env(Os::Linux, &spawn_for(false, real), &lookup(&[])).expect("env");
+                assert_eq!(
+                    got.set,
+                    pairs(&[
+                        ("HOME", "/cfg/profiles/p7k2m/home"),
+                        ("LUNETERM_CONFIG_DIR", "/cfg")
+                    ])
+                );
+                let want: Vec<&str> = REMOVED.iter().chain(&CLOUD).copied().collect();
+                assert_eq!(got.remove, want);
+            }
+            // Cloud on: the four point at the real files; only the location variables go.
+            let got = profile_env(Os::Macos, &spawn_for(true, Some(real(false))), &lookup(&[]))
+                .expect("env");
+            assert_eq!(
+                got.set,
+                pairs(&[
+                    ("HOME", "/cfg/profiles/p7k2m/home"),
+                    ("LUNETERM_CONFIG_DIR", "/cfg"),
+                    ("AWS_CONFIG_FILE", "/Users/ann/.aws/config"),
+                    ("AWS_SHARED_CREDENTIALS_FILE", "/Users/ann/.aws/credentials"),
+                    ("KUBECONFIG", "/Users/ann/.kube/config"),
+                    ("CLOUDSDK_CONFIG", "/Users/ann/.config/gcloud"),
+                ])
+            );
+            assert_eq!(got.remove, REMOVED);
+            // One the app sets is left as it is; an empty one counts as unset.
+            let got = profile_env(
+                Os::Linux,
+                &spawn_for(true, Some(real(false))),
+                &lookup(&[("KUBECONFIG", "/elsewhere"), ("AWS_CONFIG_FILE", "")]),
+            )
+            .expect("env");
+            assert!(!keys(&got.set).contains(&"KUBECONFIG"));
+            assert!(keys(&got.set).contains(&"AWS_CONFIG_FILE"));
+            assert!(!got.remove.iter().any(|k| k == "KUBECONFIG"));
+            // No real paths, or a Luneterm started inside a profile: none of the four is set.
+            for real in [None, Some(real(true))] {
+                let got =
+                    profile_env(Os::Linux, &spawn_for(true, real), &lookup(&[])).expect("env");
+                assert_eq!(keys(&got.set), ["HOME", "LUNETERM_CONFIG_DIR"]);
+                assert_eq!(got.remove, REMOVED);
+            }
+        }
+
+        #[test]
+        fn a_path_that_cannot_be_an_environment_value_is_refused() {
+            // Windows judges a path as Windows text, on any host.
+            for home in [
+                "/cfg/home",
+                "relative\\home",
+                "C:",
+                "C:home",
+                "C:\\h\\ome\u{7f}",
+            ] {
+                let mut p = spawn_for(false, None);
+                p.home = PathBuf::from(home);
+                p.config_dir = PathBuf::from("C:\\cfg");
+                assert_eq!(
+                    profile_env(Os::Windows, &p, &lookup(&[])),
+                    Err(ProfileEnvError::BadPath),
+                    "{home:?}"
+                );
+            }
+            for (home, config) in [
+                ("relative/home", "/cfg"),
+                ("/cfg/home\n", "/cfg"),
+                ("/cfg/home", "cfg"),
+                ("/cfg/home", "/cfg\u{7f}"),
+            ] {
+                let mut p = spawn_for(false, None);
+                p.home = PathBuf::from(home);
+                p.config_dir = PathBuf::from(config);
+                assert_eq!(
+                    profile_env(Os::Linux, &p, &lookup(&[])),
+                    Err(ProfileEnvError::BadPath),
+                    "{home:?} {config:?}"
+                );
+            }
+        }
+
+        fn scratch(tag: &str) -> PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("luneterm-spawn-{}-{tag}", std::process::id()));
+            assert!(!dir.exists(), "{} already exists", dir.display());
+            std::fs::create_dir_all(&dir).expect("create scratch");
+            std::fs::canonicalize(&dir).expect("canonicalize")
+        }
+
+        fn off() -> Settings {
+            Settings {
+                shell_integration: false,
+                ..Settings::default()
+            }
+        }
+
+        #[test]
+        fn a_profile_tab_is_started_with_the_changed_environment_and_its_home_as_directory() {
+            let p = spawn_for(false, None);
+            let tab = tab_env("/opt/lt", "token-0123456789", 9);
+            let backend = Refusing::default();
+            let _ = launch_with(&backend, &off(), SIZE, None, None, &tab, Some(&p));
+            let asked = backend.0.borrow();
+            assert!(!asked.is_empty());
+            for o in asked.iter() {
+                assert_eq!(value(&o.env, "HOME"), Some("/cfg/profiles/p7k2m/home"));
+                assert_eq!(value(&o.env, "LUNETERM_CONFIG_DIR"), Some("/cfg"));
+                assert_eq!(value(&o.env, "LUNETERM_TAB_ID"), Some("9"));
+                assert_eq!(value(&o.env, "TERM"), Some("xterm-256color"));
+                let want: Vec<&str> = REMOVED.iter().chain(&CLOUD).copied().collect();
+                assert_eq!(o.env_remove, want);
+                // Always passed, and never the real home.
+                assert_eq!(o.cwd.as_deref(), Some(p.home.as_path()));
+                // Each key is set once.
+                let mut names = keys(&o.env);
+                names.sort_unstable();
+                names.dedup();
+                assert_eq!(names.len(), o.env.len());
+            }
+            drop(asked);
+            // The directory asked for wins; so does a settings directory that exists.
+            let dir = std::env::temp_dir();
+            let backend = Refusing::default();
+            let _ = launch_with(&backend, &off(), SIZE, Some(&dir), None, &tab, Some(&p));
+            assert!(
+                backend
+                    .0
+                    .borrow()
+                    .iter()
+                    .all(|o| o.cwd.as_deref() == Some(dir.as_path()))
+            );
+            let with_default = Settings {
+                default_cwd: dir.to_str().expect("utf-8").to_owned(),
+                ..off()
+            };
+            let backend = Refusing::default();
+            let _ = launch_with(&backend, &with_default, SIZE, None, None, &tab, Some(&p));
+            assert!(
+                backend
+                    .0
+                    .borrow()
+                    .iter()
+                    .all(|o| o.cwd.as_deref() == Some(dir.as_path()))
+            );
+            // A Default tab is untouched: nothing removed, no home set, the directory as before.
+            let backend = Refusing::default();
+            let _ = launch_with(&backend, &off(), SIZE, None, None, &tab, None);
+            for o in backend.0.borrow().iter() {
+                assert!(o.env_remove.is_empty());
+                assert_eq!(value(&o.env, "HOME"), None);
+                assert_eq!(o.cwd, None);
+            }
+        }
+
+        #[test]
+        fn zsh_integration_reads_the_profile_home_whatever_the_apps_zdotdir_and_home_are() {
+            let cfg = scratch("zsh-cfg");
+            let p = ProfileSpawn {
+                home: cfg.join("profiles/p7k2m/home"),
+                config_dir: cfg.clone(),
+                real: None,
+                cloud: false,
+            };
+            let backend = Refusing::default();
+            let settings = Settings {
+                shell: "/bin/zsh".to_owned(),
+                ..Settings::default()
+            };
+            let _ = launch_with(&backend, &settings, SIZE, None, Some(&cfg), &[], Some(&p));
+            let asked = backend.0.borrow();
+            assert_eq!(asked.len(), 1);
+            let o = &asked[0];
+            let home = p.home.to_str().expect("utf-8");
+            assert_eq!(value(&o.env, "LUNETERM_USER_ZDOTDIR"), Some(home));
+            assert_ne!(
+                value(&o.env, "ZDOTDIR"),
+                Some(home),
+                "the wrappers' directory"
+            );
+            assert!(
+                value(&o.env, "ZDOTDIR")
+                    .is_some_and(|z| z.starts_with(cfg.to_str().expect("utf-8")))
+            );
+            // ZDOTDIR is set by integration, so it is not also removed.
+            assert!(!o.env_remove.iter().any(|k| k == "ZDOTDIR"));
+            assert!(o.env_remove.iter().any(|k| k == "XDG_CONFIG_HOME"));
+            drop(asked);
+            std::fs::remove_dir_all(&cfg).expect("remove scratch");
+        }
+
+        #[test]
+        fn a_program_tabs_shell_gets_the_same_change_when_given_a_profile() {
+            let change =
+                profile_env(Os::Linux, &spawn_for(false, None), &lookup(&[])).expect("env");
+            let env = pairs(&[("TERM", "xterm-256color"), ("HOME", "/real")]);
+            let got = program_spawn(
+                &settings("/bin/bash", "", ""),
+                Os::Linux,
+                &lookup(&[]),
+                &spec("/work", &["prog"]),
+                &env,
+                Some(&change),
+            )
+            .expect("spawn");
+            assert_eq!(value(&got.env, "HOME"), Some("/cfg/profiles/p7k2m/home"));
+            assert_eq!(value(&got.env, "LUNETERM_CONFIG_DIR"), Some("/cfg"));
+            assert_eq!(value(&got.env, "TERM"), Some("xterm-256color"));
+            assert_eq!(got.env.iter().filter(|(k, _)| k == "HOME").count(), 1);
+            assert_eq!(got.env_remove, change.remove);
+            assert_eq!(got.cwd.as_deref(), Some(Path::new("/work")));
+            // Without one it is as before.
+            let plain = program_spawn(
+                &settings("/bin/bash", "", ""),
+                Os::Linux,
+                &lookup(&[]),
+                &spec("/work", &["prog"]),
+                &env,
+                None,
+            )
+            .expect("spawn");
+            assert_eq!(plain.env, env);
+            assert!(plain.env_remove.is_empty());
+        }
+
+        #[test]
+        fn a_home_that_cannot_be_made_spawns_nothing_and_names_no_path() {
+            let cfg = scratch("blocked");
+            // A file where `profiles` should be.
+            std::fs::write(cfg.join("profiles"), b"x").expect("write");
+            let profile = profile(Share::recommended());
+            let start = ProfileStart {
+                profile: &profile,
+                real: None,
+                reconcile: true,
+            };
+            let backend = Refusing::default();
+            let (got, outcomes) =
+                launch_in_profile(&backend, &off(), SIZE, None, &cfg, &[], &start);
+            assert!(backend.0.borrow().is_empty(), "no spawn call");
+            assert!(outcomes.is_none());
+            let Err(failure) = got else {
+                panic!("a failure")
+            };
+            assert_eq!(failure.program, "profile home");
+            let shown = failure_lines(&failure).join(" ");
+            assert!(!shown.contains(cfg.to_str().expect("utf-8")), "{shown}");
+            std::fs::remove_dir_all(&cfg).expect("remove scratch");
+        }
+
+        #[test]
+        fn a_skipped_dotfile_never_blocks_the_tab() {
+            let cfg = scratch("skipped");
+            let profile = profile(Share::recommended());
+            // No real paths: every target is skipped, and the tab still starts in its home.
+            let start = ProfileStart {
+                profile: &profile,
+                real: None,
+                reconcile: true,
+            };
+            let backend = Refusing::default();
+            let (_, outcomes) = launch_in_profile(&backend, &off(), SIZE, None, &cfg, &[], &start);
+            let outcomes = outcomes.expect("reconciled");
+            assert!(!outcomes.is_empty());
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|(_, o)| matches!(o, Outcome::Skipped(home::Why::BadPath)))
+            );
+            let asked = backend.0.borrow();
+            assert!(!asked.is_empty(), "the spawn was asked for");
+            let home = crate::profiles::home_dir(&cfg, &id());
+            assert!(
+                asked
+                    .iter()
+                    .all(|o| o.cwd.as_deref() == Some(home.as_path()))
+            );
+            drop(asked);
+            // Not asked to reconcile (the rest of a restore batch): no outcomes, still starts.
+            let start = ProfileStart {
+                reconcile: false,
+                ..start
+            };
+            let backend = Refusing::default();
+            let (_, outcomes) = launch_in_profile(&backend, &off(), SIZE, None, &cfg, &[], &start);
+            assert!(outcomes.is_none());
+            assert!(!backend.0.borrow().is_empty());
+            std::fs::remove_dir_all(&cfg).expect("remove scratch");
+        }
     }
 }

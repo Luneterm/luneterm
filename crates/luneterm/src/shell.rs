@@ -28,6 +28,7 @@ use lune_ui::widgets::button::{IconButton, IconButtonExtras};
 use lune_ui::widgets::caption::{CaptionButton, CaptionOptions};
 use lune_ui::widgets::dialog::{Cancel, Dialog, DialogGlass, DialogOptions};
 use lune_ui::widgets::field::FieldOptions;
+use lune_ui::widgets::menu::MenuMark;
 use lune_ui::widgets::message_list::{self, HEADER_HEIGHT, MessageListOptions, MessageRow};
 use lune_ui::widgets::popover::{PlaceAlign, PopoverOptions, Side};
 use lune_ui::widgets::scrollbar::{self, ThumbGeometry, thumb_geometry};
@@ -41,8 +42,11 @@ use lune_ui::widgets::tone::Tone;
 use lune_ui::window::{EDGE_BORDER, ResizeEdge, edge_at};
 
 use crate::groups::{self, GroupColor, NameProblem};
+use crate::menus;
 use crate::notices::{self, Age, Inbox, NoticeKind};
 use crate::pane::{self, PaneEdge, PaneEvent, PaneList, PaneRects};
+use crate::profile_form::{self, ProfileForm};
+use crate::profiles::{Profile, mark_letter};
 use crate::settings::Theme as LookTheme;
 
 /// The title band's height.
@@ -423,6 +427,19 @@ pub struct StripTab<'a> {
     /// The tab has an unread notice and is not the active one: luneui draws its attention cue (a
     /// dot before the title, a bright title). Independent of `progress`: a tab may have both.
     pub attention: bool,
+    /// The profile the tab runs in: the strip draws its mark before the title (after the dot);
+    /// `None` for a Default tab, which has no mark.
+    pub profile: Option<BandProfile<'a>>,
+}
+
+/// The arrow beside a New Tab button (the strip's `+`, the pane footer's New Tab) that opens the
+/// New Tab picker. There is one only while a profile exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewTabArrow<'a> {
+    /// The arrow's accessible name.
+    pub name: &'a str,
+    /// The picker it opened is open: the arrow rests on its hover fill.
+    pub open: bool,
 }
 
 /// The title of the question before a running session is closed (Lunegit's copy).
@@ -431,11 +448,12 @@ pub const CLOSE_SESSION_TITLE: &str = "Close Terminal Session";
 /// The dialog the frame shows over everything, if any. The text and the colour are the app's
 /// state: the dialog edits them in place.
 pub enum Modal<'a> {
-    /// A close question: its title and message, and the "Don't ask again" box when the answer may
-    /// be remembered.
+    /// A close question: its title, message and confirm button ("Close", or "Delete Profile" for
+    /// a profile's delete), and the "Don't ask again" box when the answer may be remembered.
     Confirm {
         title: &'a str,
         message: &'a str,
+        confirm: &'a str,
         dont_ask: Option<&'a mut bool>,
     },
     /// Rename Tab: the field's text. `focus` asks to put the caret in the field (once, a frame
@@ -452,6 +470,8 @@ pub enum Modal<'a> {
         look: LookTheme,
         focus: bool,
     },
+    /// New Profile: the draft the dialog edits (step 9).
+    NewProfile(ProfileForm<'a>),
 }
 
 impl std::fmt::Debug for Modal<'_> {
@@ -461,6 +481,7 @@ impl std::fmt::Debug for Modal<'_> {
             Modal::Confirm { .. } => "Confirm",
             Modal::Rename { .. } => "Rename",
             Modal::GroupEditor { .. } => "GroupEditor",
+            Modal::NewProfile(_) => "NewProfile",
         })
     }
 }
@@ -680,6 +701,8 @@ impl<'a> NoticeTexts<'a> {
 pub struct ShellView<'a> {
     /// The active tab's own label (name or program title); `None` shows the app's name alone.
     pub title: Option<&'a str>,
+    /// The profile the active tab runs in, for the band's title; `None` for a Default tab.
+    pub profile: Option<BandProfile<'a>>,
     pub maximized: bool,
     /// The window has keyboard focus (inactive caption glyphs are dimmer).
     pub focused: bool,
@@ -696,6 +719,9 @@ pub struct ShellView<'a> {
     pub pane_button_name: &'a str,
     pub tabs: &'a [StripTab<'a>],
     pub active_tab: Option<u64>,
+    /// The arrow beside the view's New Tab button; `None` while no profile exists (the strip is
+    /// then drawn as without profiles).
+    pub new_tab_arrow: Option<NewTabArrow<'a>>,
     /// The side pane's tab list, drawn in the pane view; `None` draws no list.
     pub pane_list: Option<PaneList<'a>>,
     pub modal: Option<Modal<'a>>,
@@ -791,6 +817,9 @@ pub struct ShellOut {
     pub inbox_clicked: bool,
     /// A tab asked for its context menu (a right-click or the assistive "show menu" action).
     pub tab_context: Option<TabContext>,
+    /// The strip asked for the New Tab picker, to open at this rect: its arrow (the arrow's
+    /// rect), or a right-click on the `+` or the arrow (the whole button's).
+    pub strip_menu: Option<Rect>,
     /// What the toasts reported: the button pressed (the toast leaves with it).
     pub toast: ToastResponse,
     /// The show or hide button of the side pane was pressed.
@@ -881,24 +910,62 @@ pub fn band_command(
     }
 }
 
+/// The profile a tab runs in, as the window shows it: in the band's title for the active tab
+/// (D24), and as the mark on the tab's pane row or on its tab in the top bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandProfile<'a> {
+    pub name: &'a str,
+    /// The profile's colour, opaque.
+    pub color: Rgba,
+}
+
+impl<'a> BandProfile<'a> {
+    /// `profile`'s name and colour.
+    pub fn of(profile: &'a Profile) -> BandProfile<'a> {
+        let [r, g, b] = profile.color.rgb();
+        BandProfile {
+            name: &profile.name,
+            color: [r, g, b, 0xFF],
+        }
+    }
+}
+
 /// The band's title: `<tab>  ·  Luneterm` in two runs when the tab has a label of its own, the
-/// app's name alone otherwise.
-fn band_title(label: Option<&str>, theme: &lune_ui::theme::Theme) -> Spec {
-    match label {
-        Some(name) => Spec {
+/// app's name alone otherwise. In a profile (D24) the profile's name, in its colour, follows the
+/// label: `<tab>  ·  <profile>  ·  Luneterm` in four runs; with no label of its own
+/// `<profile>  ·  Luneterm` in two.
+fn band_title(
+    label: Option<&str>,
+    profile: Option<BandProfile<'_>>,
+    theme: &lune_ui::theme::Theme,
+) -> Spec {
+    let label_style = Style::ui(12.0, theme.fg_secondary).medium();
+    let dim = Style::ui(12.0, theme.fg_tertiary);
+    match (label, profile) {
+        (Some(name), None) => Spec {
             runs: vec![
-                (
-                    name.to_owned(),
-                    Style::ui(12.0, theme.fg_secondary).medium(),
-                ),
-                (
-                    "  \u{b7}  Luneterm".to_owned(),
-                    Style::ui(12.0, theme.fg_tertiary),
-                ),
+                (name.to_owned(), label_style),
+                ("  \u{b7}  Luneterm".to_owned(), dim),
             ],
             wrap: None,
         },
-        None => Spec::plain("Luneterm", Style::ui(12.0, theme.fg_secondary).medium()),
+        (None, None) => Spec::plain("Luneterm", label_style),
+        (Some(name), Some(p)) => Spec {
+            runs: vec![
+                (name.to_owned(), label_style),
+                ("  \u{b7}  ".to_owned(), dim),
+                (p.name.to_owned(), Style::ui(12.0, p.color)),
+                ("  \u{b7}  Luneterm".to_owned(), dim),
+            ],
+            wrap: None,
+        },
+        (None, Some(p)) => Spec {
+            runs: vec![
+                (p.name.to_owned(), Style::ui(12.0, p.color)),
+                ("  \u{b7}  Luneterm".to_owned(), dim),
+            ],
+            wrap: None,
+        },
     }
 }
 
@@ -1044,7 +1111,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
                 (clip, Rect::new(0.0, 0.0, win.w, TITLE_BAND))
             }
         };
-        let spec = band_title(view.title, &theme);
+        let spec = band_title(view.title, view.profile, &theme);
         p.set_clip(Some(clip));
         // Optically centred: the line box's centre is 2 pt above the cap block's (room for
         // descenders), so the box moves down 2 pt. Measured on a 2x screenshot: caps 9 pt from
@@ -1139,6 +1206,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
     let mut overflow = None;
     let mut inbox_clicked = false;
     let mut tab_context = None;
+    let mut strip_menu = None;
     let mut pane_toggle = false;
     let mut pane_edge = None;
     let mut pane_events = Vec::new();
@@ -1156,14 +1224,17 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         (overflow, inbox_clicked) =
             header_buttons(ui, &layout, view.overflow_name, view.inbox_button);
         if let Some(list) = &view.pane_list {
-            let out = pane::list(ui, pane, list);
+            let out = pane::list(ui, pane, list, view.new_tab_arrow.is_some());
             pane_events = out.events;
             tab_context = out.tab_context;
         }
-        // After the list, which says whether a drag is under way.
-        let dragging = pane_events.contains(&PaneEvent::Dragging);
-        if pane::new_tab_button(ui, pane, view.inbox_button.is_some(), dragging) {
+        let footer =
+            pane::new_tab_button(ui, pane, view.inbox_button.is_some(), view.new_tab_arrow);
+        if footer.clicked {
             pane_events.push(PaneEvent::NewTab);
+        }
+        if let Some(rect) = footer.menu {
+            pane_events.push(PaneEvent::ProfileMenu(rect));
         }
     } else if !view.page_open {
         // The header of the card drags the window where no tab or button is: its region goes in
@@ -1211,8 +1282,36 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
             .filter(|t| t.attention)
             .map(|t| TabKey(t.id))
             .collect();
-        let extras = TabStripExtras::new().with_attention(&attention);
-        let strip = ui.tab_strip_with("strip", layout.strip, &tabs, &opts, &extras);
+        // The marked tabs and their letters, which the toolkit's marks borrow.
+        let marked: Vec<(TabKey, Rgba, String)> = view
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let profile = t.profile?;
+                let letter = mark_letter(profile.name)
+                    .map(String::from)
+                    .unwrap_or_default();
+                Some((TabKey(t.id), profile.color, letter))
+            })
+            .collect();
+        let marks: Vec<(TabKey, MenuMark<'_>)> = marked
+            .iter()
+            .map(|(key, color, letter)| (*key, menus::swatch_mark(*color, letter)))
+            .collect();
+        let mut extras = TabStripExtras::new()
+            .with_attention(&attention)
+            .with_marks(&marks);
+        if let Some(arrow) = view.new_tab_arrow {
+            extras = extras
+                .with_new_menu(arrow.name)
+                .with_new_menu_open(arrow.open);
+        }
+        // A click on the `+` is `TabEvent::New`, a plain new tab. An activation of the arrow
+        // (`new_menu`) and a right-click on the `+` or the arrow (`new_context`, also while no
+        // profile exists) ask for the picker.
+        let report = ui.tab_strip_report("strip", layout.strip, &tabs, &opts, &extras);
+        strip_menu = report.new_menu.or(report.new_context);
+        let strip = report.response;
         tab_events = strip.events;
         tab_context = strip.context.map(|(key, rect)| TabContext {
             id: key.0,
@@ -1267,6 +1366,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         overflow,
         inbox_clicked,
         tab_context,
+        strip_menu,
         toast,
         pane_toggle,
         pane_edge,
@@ -1519,13 +1619,14 @@ fn draw_modal(ui: &mut Ui<'_>, modal: Modal<'_>) -> (ModalOut, Option<Rect>) {
         Modal::Confirm {
             title,
             message,
+            confirm,
             dont_ask,
         } => {
             let dialog = Dialog {
                 title,
                 message,
                 extra_h: if dont_ask.is_some() { 34.0 } else { 0.0 },
-                confirm: "Close",
+                confirm,
                 cancel: Cancel::Default,
             };
             let r = ui.dialog_with("confirm-close", &dialog, &options, &glass, |ui, x, y, w| {
@@ -1582,6 +1683,7 @@ fn draw_modal(ui: &mut Ui<'_>, modal: Modal<'_>) -> (ModalOut, Option<Rect>) {
                 ime,
             )
         }
+        Modal::NewProfile(form) => profile_form::draw(ui, form, &options, &glass),
         Modal::GroupEditor {
             editing,
             text,
@@ -2051,12 +2153,14 @@ mod tests {
         title: "zsh",
         progress: None,
         attention: false,
+        profile: None,
     };
     const TAB_B: StripTab<'static> = StripTab {
         id: 2,
         title: "cargo build",
         progress: None,
         attention: false,
+        profile: None,
     };
 
     fn frame_with(
@@ -2098,6 +2202,7 @@ mod tests {
         };
         let view = ShellView {
             title: None,
+            profile: None,
             maximized,
             focused: true,
             scroll: None,
@@ -2106,6 +2211,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs,
             active_tab: tabs.first().map(|t| t.id),
@@ -2152,6 +2258,7 @@ mod tests {
         let tabs = [TAB_A, TAB_B];
         let view = ShellView {
             title: None,
+            profile: None,
             maximized: false,
             focused: true,
             scroll: None,
@@ -2160,6 +2267,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs: &tabs,
             active_tab: Some(1),
@@ -2468,6 +2576,8 @@ mod tests {
         tier: MotionTier,
         maximized: bool,
         size: (f32, f32),
+        /// A profile exists: the New Tab buttons have their arrows.
+        arrow: bool,
     }
 
     impl PaneShell {
@@ -2483,6 +2593,7 @@ mod tests {
                 tier: MotionTier::Off,
                 maximized: false,
                 size: (1040.0, 660.0),
+                arrow: false,
             }
         }
 
@@ -2517,6 +2628,7 @@ mod tests {
             let tabs = [TAB_A, TAB_B];
             let view = ShellView {
                 title: None,
+                profile: None,
                 maximized: self.maximized,
                 focused: true,
                 scroll: None,
@@ -2525,6 +2637,10 @@ mod tests {
                 view: self.view,
                 show_pane_button: self.show_pane_button,
                 pane_button_name: "Pane",
+                new_tab_arrow: self.arrow.then_some(NewTabArrow {
+                    name: "New Tab in Profile",
+                    open: false,
+                }),
                 pane_list: self.list.map(|rows| PaneList {
                     rows,
                     look: LookTheme::Luneterm,
@@ -2650,6 +2766,7 @@ mod tests {
             unread: false,
             active: false,
             group: None,
+            profile: None,
         }),
         PaneRow::Tab(TabRow {
             id: 8,
@@ -2658,6 +2775,7 @@ mod tests {
             unread: false,
             active: false,
             group: None,
+            profile: None,
         }),
     ];
 
@@ -2681,6 +2799,188 @@ mod tests {
                 assert!(down.commands.is_empty() && up.commands.is_empty());
             }
         }
+    }
+
+    /// With a profile the strip's `+` is a split button: its main part is a plain new tab, its
+    /// arrow asks for the picker at the arrow and opens no tab; without one the shell asks for
+    /// neither.
+    #[test]
+    fn the_strips_arrow_asks_for_the_picker_and_its_plus_for_a_plain_tab() {
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
+        let bar = |arrow| PaneShell {
+            view: View::Bar,
+            inbox: false,
+            arrow,
+            ..PaneShell::pane(LINUX_CHROME)
+        };
+        // Two tabs of 108 with a gap of 5 from the strip's left end at 231; the `+` is 20 wide,
+        // 6 after them, and the arrow 14 after it.
+        let plus = (layout.strip.x + 227.0 + 10.0, 50.0);
+        let arrow = (layout.strip.x + 227.0 + 27.0, 50.0);
+        for with in [true, false] {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let (_, up) = bar(with).press(&mut store, &mut text, plus);
+            assert_eq!(up.tab_events, [TabEvent::New], "{with}");
+            assert_eq!(up.strip_menu, None, "{with}");
+        }
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = bar(true).press(&mut store, &mut text, arrow);
+        let rect = up.strip_menu.expect("the arrow asked");
+        assert!(rect.contains(arrow) && rect.w == 14.0, "{rect:?}");
+        assert!(down.tab_events.is_empty() && up.tab_events.is_empty());
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = bar(false).press(&mut store, &mut text, arrow);
+        assert_eq!((down.strip_menu, up.strip_menu), (None, None));
+    }
+
+    /// A right-click on the strip's `+` asks for the picker at the whole button, with or without a
+    /// profile, and opens no tab; with one the arrow's right-click asks for the same (15.3).
+    #[test]
+    fn a_right_click_on_the_strips_plus_or_arrow_asks_for_the_picker() {
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
+        let bar = |arrow| PaneShell {
+            view: View::Bar,
+            inbox: false,
+            arrow,
+            ..PaneShell::pane(LINUX_CHROME)
+        };
+        let plus = (layout.strip.x + 227.0 + 10.0, 50.0);
+        let arrow = (layout.strip.x + 227.0 + 27.0, 50.0);
+        let ask = |with, at| {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let mut run = |events| bar(with).run(&mut store, &mut text, events);
+            run(vec![]);
+            run(vec![Event::PointerMoved { pos: at }]);
+            run(vec![]);
+            let frames = [true, false].map(|pressed| {
+                run(vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                }])
+            });
+            assert!(frames.iter().all(|f| f.tab_events.is_empty()), "{with}");
+            let asked: Vec<Rect> = frames.iter().filter_map(|f| f.strip_menu).collect();
+            asked
+        };
+        let bare = ask(false, plus);
+        let [bare] = bare[..] else {
+            panic!("{bare:?}");
+        };
+        assert!(bare.contains(plus) && bare.w == 20.0, "{bare:?}");
+        for at in [plus, arrow] {
+            let asked = ask(true, at);
+            let [whole] = asked[..] else {
+                panic!("{at:?}: {asked:?}");
+            };
+            assert_eq!((whole.x, whole.w), (bare.x, bare.w + 14.0), "{at:?}");
+        }
+        // Without a profile nothing stands where the arrow would.
+        assert!(ask(false, arrow).is_empty());
+    }
+
+    /// A profile tab is given its mark: its tab is the mark and its gap wider, so the `+` stands
+    /// 22 further right; a Default tab's strip is the one without profiles (15.2).
+    #[test]
+    fn a_profile_tab_in_the_strip_has_room_for_its_mark() {
+        // Wide enough that the mark is not hidden by a tab's smallest width.
+        const LONG: StripTab<'static> = StripTab {
+            title: "cargo build --release --locked",
+            ..TAB_B
+        };
+        let marked = StripTab {
+            profile: Some(BandProfile {
+                name: "Work",
+                color: [0x4f, 0xb8, 0xb0, 0xFF],
+            }),
+            ..LONG
+        };
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
+        // Where the `+` stands: the first spot along the strip's row that answers a right-click.
+        let plus_left = |second: StripTab<'static>| {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let mut run = |events| {
+                frame_with(
+                    &mut store,
+                    &mut text,
+                    events,
+                    LINUX_CHROME,
+                    false,
+                    &[TAB_A, second],
+                )
+            };
+            run(vec![]);
+            let mut x = layout.strip.x;
+            while x < layout.strip.right() {
+                let at = (x, 50.0);
+                run(vec![Event::PointerMoved { pos: at }]);
+                let secondary = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                };
+                let down = run(vec![secondary(true)]).strip_menu;
+                let up = run(vec![secondary(false)]).strip_menu;
+                if let Some(rect) = down.or(up) {
+                    return rect.x;
+                }
+                x += 4.0;
+            }
+            panic!("no `+` on the strip");
+        };
+        let moved = plus_left(marked) - plus_left(LONG);
+        assert!((moved - 22.0).abs() < 0.01, "{moved}");
+    }
+
+    /// The pane footer's picker asks reach the app: a secondary click on the button with or
+    /// without a profile, the arrow's click only with one.
+    #[test]
+    fn the_panes_footer_picker_asks_reach_the_app() {
+        let scene = |arrow| PaneShell {
+            inbox: false,
+            list: Some(TWO_ROWS),
+            arrow,
+            ..PaneShell::pane(MACOS_CHROME)
+        };
+        // The button's whole rect, as its secondary click reports it.
+        let whole = |with| {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let secondary = |pressed| Event::PointerButton {
+                pos: NEW_TAB_POINT,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::default(),
+            };
+            let mut run = |events| scene(with).run(&mut store, &mut text, events);
+            run(vec![]);
+            run(vec![Event::PointerMoved { pos: NEW_TAB_POINT }]);
+            run(vec![]);
+            let asked: Vec<PaneEvent> = [true, false]
+                .into_iter()
+                .flat_map(|down| run(vec![secondary(down)]).pane_events)
+                .collect();
+            let [PaneEvent::ProfileMenu(at)] = asked[..] else {
+                panic!("{with}: {asked:?}");
+            };
+            at
+        };
+        let (with, without) = (whole(true), whole(false));
+        assert_eq!((with.x, without.x, with.w), (12.0, 12.0, without.w + 16.0));
+        // The arrow is the button's last 16: its click asks for the picker there, and without a
+        // profile nothing stands there.
+        let arrow = (with.right() - 8.0, NEW_TAB_POINT.1);
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = scene(true).press(&mut store, &mut text, arrow);
+        assert!(down.pane_events.is_empty(), "{:?}", down.pane_events);
+        let [PaneEvent::ProfileMenu(at)] = up.pane_events[..] else {
+            panic!("{:?}", up.pane_events);
+        };
+        assert_eq!((at.w, at.right()), (16.0, with.right()));
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        let (down, up) = scene(false).press(&mut store, &mut text, arrow);
+        assert!(down.pane_events.is_empty() && up.pane_events.is_empty());
     }
 
     /// A row dragged onto the footer's New Tab button and released there makes no tab: it drops at
@@ -2720,6 +3020,7 @@ mod tests {
         unread: false,
         active: false,
         group: None,
+        profile: None,
     })];
 
     /// The tab list is the pane view's: in it a row reports itself, over the settings page too
@@ -3104,6 +3405,7 @@ mod tests {
                 tier: MotionTier::Off,
                 maximized: false,
                 size: (1040.0, 660.0),
+                arrow: false,
             };
             for page_open in [false, true] {
                 let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
@@ -3295,12 +3597,47 @@ mod tests {
     #[test]
     fn the_band_shows_the_app_name_alone_or_after_the_tab_label() {
         let theme = THEME;
-        assert_eq!(band_title(None, &theme).runs.len(), 1);
-        assert_eq!(band_title(None, &theme).runs[0].0, "Luneterm");
-        let two = band_title(Some("zsh"), &theme);
+        assert_eq!(band_title(None, None, &theme).runs.len(), 1);
+        assert_eq!(band_title(None, None, &theme).runs[0].0, "Luneterm");
+        let two = band_title(Some("zsh"), None, &theme);
         assert_eq!(two.runs.len(), 2);
         assert_eq!(two.runs[0].0, "zsh");
         assert_eq!(two.runs[1].0, "  \u{b7}  Luneterm");
+    }
+
+    #[test]
+    fn a_profile_tabs_band_names_the_profile_in_its_colour_between_the_label_and_the_app() {
+        let theme = THEME;
+        let blue = [0x7a, 0xa2, 0xf7, 0xff];
+        let profile = Some(BandProfile {
+            name: "Work",
+            color: blue,
+        });
+        let four = band_title(Some("zsh"), profile, &theme);
+        let texts: Vec<&str> = four.runs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(texts, ["zsh", "  \u{b7}  ", "Work", "  \u{b7}  Luneterm"]);
+        let colours: Vec<_> = four.runs.iter().map(|r| r.1.color).collect();
+        assert_eq!(
+            colours,
+            [
+                theme.fg_secondary,
+                theme.fg_tertiary,
+                blue,
+                theme.fg_tertiary
+            ]
+        );
+        // The label keeps its medium weight, as in a Default tab.
+        assert_eq!(
+            four.runs[0].1,
+            band_title(Some("zsh"), None, &theme).runs[0].1
+        );
+        // With no label of its own the profile leads.
+        let two = band_title(None, profile, &theme);
+        let texts: Vec<&str> = two.runs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(texts, ["Work", "  \u{b7}  Luneterm"]);
+        assert_eq!(two.runs[0].1.color, blue);
+        // A Default tab is exactly today's.
+        assert_eq!(band_title(Some("zsh"), None, &theme).runs.len(), 2);
     }
 
     // -------------------------------------------------------------------------- the inbox
@@ -3532,6 +3869,7 @@ mod tests {
         let tabs = [TAB_A, TAB_B];
         let view = ShellView {
             title: None,
+            profile: None,
             maximized: false,
             focused: true,
             scroll: None,
@@ -3540,6 +3878,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs: &tabs,
             active_tab: Some(1),
@@ -3787,6 +4126,7 @@ mod tests {
         let tabs = [TAB_A];
         let view = ShellView {
             title: None,
+            profile: None,
             maximized: false,
             focused: true,
             scroll: None,
@@ -3795,6 +4135,7 @@ mod tests {
             view: View::Bar,
             show_pane_button: false,
             pane_button_name: "Pane",
+            new_tab_arrow: None,
             pane_list: None,
             tabs: &tabs,
             active_tab: Some(1),
@@ -4009,6 +4350,7 @@ mod tests {
             let modal = Modal::Confirm {
                 title: "Close Group",
                 message: "m",
+                confirm: "Close",
                 dont_ask,
             };
             let (_, tree) = modal_frame(&mut store, &mut text, vec![], modal);

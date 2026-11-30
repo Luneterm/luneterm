@@ -27,6 +27,7 @@
 //! URL this rejects is one the user can copy and open by hand.
 
 use std::io;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -51,6 +52,11 @@ pub enum Reject {
     /// The authority has non-ASCII text, userinfo, a bad host or a bad port.
     Authority,
     EmptyHost,
+    /// A folder to show ([`open_dir`]) that is not an absolute path, not UTF-8, or has a control
+    /// character.
+    DirPath,
+    /// A folder to show that is not an existing directory.
+    NotADirectory,
 }
 
 /// Why opening failed. Never carries the URL.
@@ -65,6 +71,9 @@ impl OpenError {
     /// What the user is told (no URL).
     pub fn message(self) -> &'static str {
         match self {
+            OpenError::Rejected(Reject::DirPath | Reject::NotADirectory) => {
+                "That folder cannot be shown."
+            }
             OpenError::Rejected(_) => {
                 "That link cannot be opened: only plain http and https addresses are."
             }
@@ -228,6 +237,32 @@ pub fn open_url(url: &str) -> Result<(), OpenError> {
     open_url_on(Os::HOST, &Process, url)
 }
 
+/// Shows the directory `path` in the system's file manager on `os` through `launch` (Finder,
+/// Explorer, the desktop's own). It must be absolute, UTF-8 with no control character, and an
+/// existing directory (followed: a linked home is shown); it is handed over as one argument,
+/// never through a shell (Windows: `ShellExecuteW`, so `launch` is not used there). The callers
+/// pass a profile home from `profiles::home_dir` or the real home. Never carries the path.
+pub fn open_dir_on(os: Os, launch: &dyn Launch, path: &Path) -> Result<(), OpenError> {
+    let text = path
+        .to_str()
+        .filter(|t| path.is_absolute() && !t.chars().any(char::is_control))
+        .ok_or(OpenError::Rejected(Reject::DirPath))?;
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(OpenError::Rejected(Reject::NotADirectory));
+    }
+    match opener_program(os) {
+        Some(program) => launch
+            .launch(program, &[text])
+            .map_err(|e| OpenError::Failed(e.kind())),
+        None => shell_open(text).map_err(|e| OpenError::Failed(e.kind())),
+    }
+}
+
+/// Shows `path` on this OS with the real launcher ([`open_dir_on`]).
+pub fn open_dir(path: &Path) -> Result<(), OpenError> {
+    open_dir_on(Os::HOST, &Process, path)
+}
+
 #[cfg(windows)]
 fn shell_open(url: &str) -> io::Result<()> {
     windows::shell_open(url)
@@ -265,8 +300,9 @@ mod windows {
         let file = wide(url);
         // SAFETY: `verb` and `file` are NUL-terminated UTF-16 buffers that live until the call
         // returns; the other pointer arguments are documented as optional and are null; the
-        // window handle is null (no owner). The URL is already checked (`check_url`): no control
-        // character, no quote, no backslash.
+        // window handle is null (no owner). A URL is already checked (`check_url`): no control
+        // character, no quote, no backslash; a folder (`open_dir_on`) is an absolute path of an
+        // existing directory with no control character.
         let result = unsafe {
             ShellExecuteW(
                 ptr::null_mut(),
@@ -538,6 +574,54 @@ mod tests {
         assert!(!format!("{err:?} {}", err.message()).contains("secret"));
         let rejected = OpenError::Rejected(Reject::Scheme);
         assert!(!rejected.message().is_empty());
+    }
+
+    #[test]
+    fn a_folder_is_one_argument_to_the_oss_opener_and_must_be_an_absolute_directory() {
+        let scratch = std::env::temp_dir().join(format!(
+            "luneterm-open-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir = scratch.join("a folder; $(not run) -x");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let file = scratch.join("file");
+        std::fs::write(&file, b"x").expect("file");
+        for os in [Os::Macos, Os::Linux] {
+            let r = Recorder::default();
+            assert_eq!(open_dir_on(os, &r, &dir), Ok(()));
+            let text = dir.to_str().expect("utf-8").to_owned();
+            assert_eq!(
+                *r.calls.borrow(),
+                vec![(opener_program(os).expect("program").to_owned(), vec![text])]
+            );
+            // Relative, missing, a file, a control character: nothing is launched.
+            for (path, why) in [
+                (Path::new("relative/dir").to_path_buf(), Reject::DirPath),
+                (scratch.join("missing"), Reject::NotADirectory),
+                (file.clone(), Reject::NotADirectory),
+                (scratch.join("a\nb"), Reject::DirPath),
+            ] {
+                let r = Recorder::default();
+                assert_eq!(open_dir_on(os, &r, &path), Err(OpenError::Rejected(why)));
+                assert!(r.calls.borrow().is_empty());
+            }
+            let failing = Recorder {
+                fail: true,
+                ..Recorder::default()
+            };
+            assert_eq!(
+                open_dir_on(os, &failing, &dir),
+                Err(OpenError::Failed(io::ErrorKind::NotFound))
+            );
+        }
+        assert_eq!(
+            OpenError::Rejected(Reject::NotADirectory).message(),
+            "That folder cannot be shown."
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

@@ -334,6 +334,22 @@ fn typable(text: &str) -> bool {
             .any(|c| c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c))
 }
 
+/// The digit (1 to 9) of a number-row key; the numpad's keys are not bound.
+pub fn number_row_digit(key: PhysicalKey) -> Option<u8> {
+    match key {
+        PhysicalKey::Code(KeyCode::Digit1) => Some(1),
+        PhysicalKey::Code(KeyCode::Digit2) => Some(2),
+        PhysicalKey::Code(KeyCode::Digit3) => Some(3),
+        PhysicalKey::Code(KeyCode::Digit4) => Some(4),
+        PhysicalKey::Code(KeyCode::Digit5) => Some(5),
+        PhysicalKey::Code(KeyCode::Digit6) => Some(6),
+        PhysicalKey::Code(KeyCode::Digit7) => Some(7),
+        PhysicalKey::Code(KeyCode::Digit8) => Some(8),
+        PhysicalKey::Code(KeyCode::Digit9) => Some(9),
+        _ => None,
+    }
+}
+
 /// Routes one key event (the order of the steps is the order of the rules in plan step 5).
 pub fn route_key(k: &KeyInput, ctx: &RouteCtx<'_>) -> KeyRoute {
     // 1. Releases, synthetic presses, IME key events and dead keys are not keystrokes.
@@ -344,6 +360,15 @@ pub fn route_key(k: &KeyInput, ctx: &RouteCtx<'_>) -> KeyRoute {
         return KeyRoute::Ignore;
     }
     // 2. App shortcuts, before the key router. A held paste chord would paste again and again.
+    //    The profile position keys come first: they are matched by the physical key.
+    if let Some(cmd) = number_row_digit(k.physical)
+        .and_then(|digit| ctx.shortcuts.position(digit, toolkit_mods(k.mods)))
+    {
+        if cmd.once_per_press() && k.repeat {
+            return KeyRoute::Ignore;
+        }
+        return KeyRoute::Shortcut(cmd);
+    }
     if let Some(cmd) =
         ctx.shortcuts
             .matching(&toolkit_key(&k.logical), toolkit_mods(k.mods), &ctx.keymap)
@@ -997,6 +1022,218 @@ mod tests {
                 (u32::from(want), true),
                 "{code:?}"
             );
+        }
+    }
+
+    // ------------------------------------------------------------------ the profile position keys
+
+    const SPACE: Key = Key::Named(NamedKey::Space);
+
+    fn route(macos: bool, table: &AppShortcuts, k: &KeyInput) -> KeyRoute {
+        route_key(k, &ctx(macos, false, table))
+    }
+
+    #[test]
+    fn with_no_profile_the_position_keys_and_the_picker_chord_are_the_terminals_on_windows_and_linux()
+     {
+        let today = AppShortcuts::standard(false);
+        let none = AppShortcuts::standard(false).with_profiles(0);
+        for (name, k) in [
+            (
+                "Ctrl+Shift+1 as a US layout makes it",
+                press(ch("!"), KeyCode::Digit1, Some("!"), CTRL | SHIFT),
+            ),
+            (
+                "Ctrl+Shift+1 as AZERTY makes it",
+                press(ch("1"), KeyCode::Digit1, Some("1"), CTRL | SHIFT),
+            ),
+            (
+                "Ctrl+Shift+Space",
+                press(SPACE, KeyCode::Space, Some(" "), CTRL | SHIFT),
+            ),
+            (
+                "Ctrl+Shift+2",
+                press(ch("@"), KeyCode::Digit2, Some("@"), CTRL | SHIFT),
+            ),
+        ] {
+            let got = route(false, &none, &k);
+            assert!(matches!(got, KeyRoute::Terminal(_)), "{name}: {got:?}");
+            assert_eq!(got, route(false, &today, &k), "{name}: as today");
+        }
+        // The existing fixture's bytes stay: Ctrl+Shift+2 is `2` with Ctrl and Shift.
+        assert_eq!(
+            route(
+                false,
+                &none,
+                &press(ch("@"), KeyCode::Digit2, Some("@"), CTRL | SHIFT)
+            ),
+            chr('2', '@', '\0', or(S, C), true)
+        );
+    }
+
+    #[test]
+    fn with_two_profiles_ctrl_shift_digits_one_to_three_open_a_tab_whatever_the_layout() {
+        let two = AppShortcuts::standard(false).with_profiles(2);
+        let at = |logical: Key, code, text: &str| {
+            route(false, &two, &press(logical, code, Some(text), CTRL | SHIFT))
+        };
+        let open = |n| KeyRoute::Shortcut(AppCommand::NewTabInProfile(n));
+        assert_eq!(at(ch("!"), KeyCode::Digit1, "!"), open(1), "US layout");
+        assert_eq!(at(ch("1"), KeyCode::Digit1, "1"), open(1), "AZERTY layout");
+        assert_eq!(at(ch("@"), KeyCode::Digit2, "@"), open(2));
+        assert_eq!(at(ch("#"), KeyCode::Digit3, "#"), open(3));
+        // Default and two profiles are three positions: the fourth is the terminal's.
+        assert!(matches!(
+            at(ch("$"), KeyCode::Digit4, "$"),
+            KeyRoute::Terminal(_)
+        ));
+        assert_eq!(
+            at(SPACE, KeyCode::Space, " "),
+            KeyRoute::Shortcut(AppCommand::ProfileMenu)
+        );
+        // The numpad's digits are not position keys.
+        let pad = numpad(press(ch("1"), KeyCode::Numpad1, Some("1"), CTRL | SHIFT));
+        assert!(!matches!(
+            route(false, &two, &pad),
+            KeyRoute::Shortcut(AppCommand::NewTabInProfile(_))
+        ));
+        // A held key does not open a tab again and again.
+        let mut held = press(ch("!"), KeyCode::Digit1, Some("!"), CTRL | SHIFT);
+        held.repeat = true;
+        assert_eq!(route(false, &two, &held), KeyRoute::Ignore);
+        // Without exactly Ctrl+Shift: Alt+1 still selects the first tab, plain Ctrl+1 is the
+        // terminal's.
+        assert_eq!(
+            route(
+                false,
+                &two,
+                &press(ch("1"), KeyCode::Digit1, Some("1"), ALT)
+            ),
+            KeyRoute::Shortcut(AppCommand::SelectTab(0))
+        );
+        assert!(matches!(
+            route(
+                false,
+                &two,
+                &press(ch("1"), KeyCode::Digit1, Some("1"), CTRL)
+            ),
+            KeyRoute::Terminal(_)
+        ));
+        assert!(!matches!(
+            route(
+                false,
+                &two,
+                &press(ch("!"), KeyCode::Digit1, Some("!"), CTRL | SHIFT | ALT)
+            ),
+            KeyRoute::Shortcut(_)
+        ));
+        // Nine positions at most, whatever the count.
+        let many = AppShortcuts::standard(false).with_profiles(40);
+        assert_eq!(
+            route(
+                false,
+                &many,
+                &press(ch("("), KeyCode::Digit9, Some("("), CTRL | SHIFT)
+            ),
+            open(9)
+        );
+    }
+
+    #[test]
+    fn on_macos_ctrl_cmd_digits_open_a_profile_tab_and_cmd_digits_still_select() {
+        let two = AppShortcuts::standard(true).with_profiles(2);
+        assert_eq!(
+            route(
+                true,
+                &two,
+                &press(ch("1"), KeyCode::Digit1, None, CTRL | SUPER)
+            ),
+            KeyRoute::Shortcut(AppCommand::NewTabInProfile(1))
+        );
+        assert_eq!(
+            route(true, &two, &press(ch("1"), KeyCode::Digit1, None, SUPER)),
+            KeyRoute::Shortcut(AppCommand::SelectTab(0))
+        );
+        assert_eq!(
+            route(
+                true,
+                &two,
+                &press(ch("3"), KeyCode::Digit3, None, CTRL | SUPER)
+            ),
+            KeyRoute::Shortcut(AppCommand::NewTabInProfile(3))
+        );
+        // The fourth position does not exist; a Cmd chord is never the shell's.
+        assert_eq!(
+            route(
+                true,
+                &two,
+                &press(ch("4"), KeyCode::Digit4, None, CTRL | SUPER)
+            ),
+            KeyRoute::Ignore
+        );
+        // Shift or Option on top: not the position key.
+        assert_ne!(
+            route(
+                true,
+                &two,
+                &press(ch("1"), KeyCode::Digit1, None, CTRL | SUPER | SHIFT)
+            ),
+            KeyRoute::Shortcut(AppCommand::NewTabInProfile(1))
+        );
+        // Option+Cmd+T arrives as `t` (winit ignores Option under Cmd) and opens the picker.
+        assert_eq!(
+            route(
+                true,
+                &two,
+                &press(ch("t"), KeyCode::KeyT, None, ALT | SUPER)
+            ),
+            KeyRoute::Shortcut(AppCommand::ProfileMenu)
+        );
+        // With no profile the position keys are nobody's, as before.
+        let none = AppShortcuts::standard(true).with_profiles(0);
+        assert_eq!(
+            route(
+                true,
+                &none,
+                &press(ch("1"), KeyCode::Digit1, None, CTRL | SUPER)
+            ),
+            KeyRoute::Ignore
+        );
+    }
+
+    /// The picker's chord on macOS is always bound (with no profile and with some), whether
+    /// Option is Meta or not; Cmd+T stays New Tab.
+    #[test]
+    fn on_macos_option_cmd_t_opens_the_picker_and_cmd_t_is_still_a_new_tab() {
+        for count in [0, 2] {
+            let table = AppShortcuts::standard(true).with_profiles(count);
+            for option_as_meta in [true, false] {
+                let ctx = ctx(true, option_as_meta, &table);
+                assert_eq!(
+                    route_key(&press(ch("t"), KeyCode::KeyT, None, ALT | SUPER), &ctx),
+                    KeyRoute::Shortcut(AppCommand::ProfileMenu),
+                    "{count} profiles, option as meta {option_as_meta}"
+                );
+                assert_eq!(
+                    route_key(&press(ch("t"), KeyCode::KeyT, None, SUPER), &ctx),
+                    KeyRoute::Shortcut(AppCommand::NewTab),
+                    "{count} profiles, option as meta {option_as_meta}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_number_row_digits_are_the_physical_keys_one_to_nine() {
+        for (code, digit) in [
+            (KeyCode::Digit1, 1),
+            (KeyCode::Digit5, 5),
+            (KeyCode::Digit9, 9),
+        ] {
+            assert_eq!(number_row_digit(PhysicalKey::Code(code)), Some(digit));
+        }
+        for code in [KeyCode::Digit0, KeyCode::Numpad1, KeyCode::KeyA] {
+            assert_eq!(number_row_digit(PhysicalKey::Code(code)), None);
         }
     }
 }

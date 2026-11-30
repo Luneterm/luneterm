@@ -39,6 +39,8 @@ mod tests {
         keys.extend(crate::notices::required_keys());
         keys.extend(crate::notices::update_required_keys());
         keys.extend(crate::shell::inbox_required_keys());
+        keys.extend(crate::profile_form::required_keys());
+        keys.extend(crate::profiles::delete::required_keys());
         assert!(keys.len() > 60, "{} keys", keys.len());
         for key in keys {
             let text = table.get(&key);

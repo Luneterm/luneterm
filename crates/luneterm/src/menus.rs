@@ -7,15 +7,19 @@
 //! menu, which stays open, beside it ([`submenu_place`]). What a frame's reports of the two come
 //! to is [`menu_step`].
 
+use lune_ui::color::Rgba;
 use lune_ui::icon;
 use lune_ui::paint::Rect;
 use lune_ui::strings::StringTable;
-use lune_ui::widgets::menu::{MenuItem, MenuPlace, MenuResponse, MenuRow};
+use lune_ui::widgets::menu::{
+    MenuItem, MenuItemExtras, MenuLine, MenuMark, MenuPlace, MenuResponse, MenuRow,
+};
 use lune_ui::widgets::popover::{PlaceAlign, Side};
 
 use crate::groups::GroupId;
 use crate::input::{AppCommand, AppShortcuts};
 use crate::pane;
+use crate::profiles::{MARK_INK, Profiles, mark_letter};
 use crate::tabs::TabId;
 
 /// What a picked row asks of the app.
@@ -42,6 +46,14 @@ pub enum MenuAction {
     /// Close every tab of the menu's group, after asking.
     CloseGroup,
     NewTabInGroup,
+    /// The app menu's row that opens the submenu of profiles.
+    NewTabInProfileMenu,
+    /// Open the New Profile dialog.
+    NewProfile,
+    /// Open Settings on the Profiles page.
+    ManageProfiles,
+    /// A new tab in the profile at this position (1 is Default, the list follows; D14, D15).
+    NewTabIn(usize),
     CollapseGroup,
     ExpandGroup,
     /// Drop the group and keep its tabs.
@@ -69,6 +81,7 @@ impl MenuAction {
             MenuAction::ShowSidePane | MenuAction::HideSidePane => Some(AppCommand::TogglePane),
             MenuAction::Copy => Some(AppCommand::Copy),
             MenuAction::Paste => Some(AppCommand::Paste),
+            MenuAction::NewTabIn(n) => Some(AppCommand::NewTabInProfile(n)),
             _ => None,
         }
     }
@@ -80,7 +93,10 @@ impl MenuAction {
             MenuAction::NewTabGroup => "menu.newTabGroup",
             MenuAction::AddToGroupMenu => "menu.addToGroupMenu",
             MenuAction::AddToNewGroup => "menu.newGroup",
-            MenuAction::AddToGroup(_) => return None,
+            MenuAction::AddToGroup(_) | MenuAction::NewTabIn(_) => return None,
+            MenuAction::NewTabInProfileMenu => "menu.newTabInProfile",
+            MenuAction::NewProfile => "menu.newProfile",
+            MenuAction::ManageProfiles => "menu.manageProfiles",
             MenuAction::RemoveFromGroup => "menu.removeFromGroup",
             MenuAction::EditGroup => "menu.editGroup",
             MenuAction::CloseGroup => "menu.closeGroup",
@@ -114,7 +130,11 @@ impl MenuAction {
             MenuAction::NewTabGroup | MenuAction::AddToGroupMenu | MenuAction::AddToNewGroup => {
                 Some(ICON_GROUP)
             }
-            MenuAction::AddToGroup(_) => None,
+            MenuAction::AddToGroup(_)
+            | MenuAction::NewTabIn(_)
+            | MenuAction::NewProfile
+            | MenuAction::ManageProfiles => None,
+            MenuAction::NewTabInProfileMenu => Some(icon::ACCOUNT),
             MenuAction::RemoveFromGroup | MenuAction::Ungroup => Some(ICON_UNGROUP),
             MenuAction::EditGroup => Some(ICON_SYMBOL_COLOR),
             MenuAction::CloseGroup => Some(ICON_TRASH),
@@ -177,7 +197,9 @@ pub fn menu_step(
     let (model, report) = menu;
     if let Some(i) = report.picked {
         return match model.action_at(i) {
-            Some(MenuAction::AddToGroupMenu) => MenuStep::OpenSubmenu,
+            Some(MenuAction::AddToGroupMenu | MenuAction::NewTabInProfileMenu) => {
+                MenuStep::OpenSubmenu
+            }
             action => MenuStep::Close(action),
         };
     }
@@ -243,6 +265,39 @@ pub fn hint(action: MenuAction, macos: bool) -> &'static str {
     }
 }
 
+/// The hint of a new tab in the profile at position `n`: Ctrl+Cmd+n on macOS, Ctrl+Shift+n
+/// elsewhere (D14). Written by hand as [`hint`] is: `Chord::hint` would print the matched
+/// character, which with Shift held is not the digit.
+pub fn position_hint(n: usize, macos: bool) -> String {
+    if macos {
+        format!("\u{2303}\u{2318}{n}")
+    } else {
+        format!("Ctrl+Shift+{n}")
+    }
+}
+
+/// The hint of the new-tab picker: Option+Cmd+T on macOS, Ctrl+Shift+Space elsewhere (D14).
+pub fn profile_menu_hint(macos: bool) -> &'static str {
+    if macos {
+        "\u{2325}\u{2318}T"
+    } else {
+        "Ctrl+Shift+Space"
+    }
+}
+
+/// The shortcut text a row of `action` shows: [`hint`], or for a profile row the plain new
+/// tab's hint on the profile a new tab opens in (`new_tab`, its position) and the position key's
+/// on the others.
+fn shortcut_text(action: MenuAction, new_tab: usize, macos: bool) -> String {
+    match action {
+        MenuAction::NewTabIn(n) if n == new_tab => hint(MenuAction::NewTab, macos).to_owned(),
+        // Only the first nine positions have a key.
+        MenuAction::NewTabIn(n) if n <= 9 => position_hint(n, macos),
+        MenuAction::NewTabIn(_) => String::new(),
+        _ => hint(action, macos).to_owned(),
+    }
+}
+
 /// Which menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
@@ -257,6 +312,13 @@ pub enum MenuKind {
     /// The submenu of a tab menu's `Add Tab to Group` row, open beside the tab menu: the groups
     /// its tab can join, and a new one. It has no shortcut hints.
     AddToGroup,
+    /// The submenu of the app menu's `New Tab in Profile` row: Default, each profile, `New
+    /// Profile...` and `Manage Profiles...`. Its rows carry the profiles' marks and their keys.
+    NewTabInProfile,
+    /// The New Tab picker the split New Tab buttons open: a section line, the same profile rows as
+    /// [`MenuKind::NewTabInProfile`], `New Profile...` and `Manage Profiles...`. `pane` is the side
+    /// pane's variant, opened from its footer or a card's `+`: `Manage Profiles...` only.
+    NewTabPicker { pane: bool },
     /// A group's own menu (the side pane's card header); `collapsed` picks Collapse or Expand.
     Group { collapsed: bool },
 }
@@ -284,14 +346,109 @@ impl std::fmt::Debug for MenuGroups {
 /// One row of a menu.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// `None` is a separator.
+    /// `None` is a separator, or a section label ([`Entry::section`]).
     pub action: Option<MenuAction>,
+    /// The row is a label over the rows under it: never lit or picked.
+    pub section: bool,
     pub glyph: Option<&'static str>,
     pub text: String,
     pub shortcut: String,
     pub disabled: bool,
     /// The row leads to a submenu.
     pub chevron: bool,
+    /// A profile's mark in place of the icon.
+    pub mark: Option<EntryMark>,
+}
+
+/// A profile's mark on a menu row (D21): the colour and the letter, or the dashed outline of
+/// Default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryMark {
+    /// `None` draws the dashed outline.
+    pub fill: Option<[u8; 3]>,
+    /// The letter, empty for none.
+    pub letter: String,
+}
+
+/// A profile's filled mark as the toolkit draws it, on a menu row and on a tab of the top bar
+/// (D21): `fill` with `letter` in [`MARK_INK`].
+pub fn swatch_mark(fill: Rgba, letter: &str) -> MenuMark<'_> {
+    let [r, g, b] = MARK_INK;
+    MenuMark::swatch(fill)
+        .with_ink([r, g, b, 0xFF])
+        .with_letter(letter)
+}
+
+/// The profiles a menu about them offers, as they were when it opened.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MenuProfiles {
+    /// Each profile a tab may start in, in the list's order (one being deleted is left out).
+    pub list: Vec<MenuProfile>,
+    /// The position of the profile a plain new tab opens in; `None` is Default.
+    pub new_tab: Option<usize>,
+}
+
+/// A profile as a menu shows it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MenuProfile {
+    /// Where it is for the position keys: Default is 1, the list follows.
+    pub position: usize,
+    pub name: String,
+    pub color: [u8; 3],
+    /// The mark's letter, empty for none.
+    pub letter: String,
+}
+
+impl MenuProfiles {
+    /// The list of `profiles`.
+    pub fn of(profiles: &Profiles) -> MenuProfiles {
+        MenuProfiles {
+            list: profiles
+                .list
+                .iter()
+                .filter(|p| profiles.usable(&p.id).is_some())
+                .filter_map(|p| {
+                    Some(MenuProfile {
+                        position: profiles.position(&p.id)?,
+                        name: p.name.clone(),
+                        color: p.color.rgb(),
+                        letter: mark_letter(&p.name).map(String::from).unwrap_or_default(),
+                    })
+                })
+                .collect(),
+            new_tab: profiles
+                .new_tab_profile()
+                .and_then(|id| profiles.position(&id)),
+        }
+    }
+
+    /// The position of the profile a plain new tab opens in: Default is 1.
+    fn new_tab_position(&self) -> usize {
+        self.new_tab.unwrap_or(1)
+    }
+
+    /// The profile at `position`.
+    fn at(&self, position: usize) -> Option<&MenuProfile> {
+        self.list.iter().find(|p| p.position == position)
+    }
+}
+
+impl std::fmt::Debug for MenuProfile {
+    /// The position only: a name is the user's text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MenuProfile")
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for MenuProfiles {
+    /// A count only: a name is the user's text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MenuProfiles")
+            .field("list", &self.list.len())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for Entry {
@@ -301,6 +458,7 @@ impl std::fmt::Debug for Entry {
             .field("action", &self.action)
             .field("text_chars", &self.text.chars().count())
             .field("disabled", &self.disabled)
+            .field("marked", &self.mark.is_some())
             .finish()
     }
 }
@@ -319,6 +477,7 @@ fn actions(kind: MenuKind, groups: &MenuGroups) -> Vec<Option<MenuAction>> {
     match kind {
         MenuKind::App { pane } => vec![
             Some(NewTab),
+            Some(NewTabInProfileMenu),
             Some(NewTabGroup),
             SEPARATOR,
             Some(Close),
@@ -381,6 +540,8 @@ fn actions(kind: MenuKind, groups: &MenuGroups) -> Vec<Option<MenuAction>> {
             rows.push(Some(AddToNewGroup));
             rows
         }
+        // Built by `profile_actions`: they depend on the profiles.
+        MenuKind::NewTabInProfile | MenuKind::NewTabPicker { .. } => Vec::new(),
         MenuKind::Group { collapsed } => vec![
             Some(EditGroup),
             Some(if collapsed {
@@ -394,6 +555,18 @@ fn actions(kind: MenuKind, groups: &MenuGroups) -> Vec<Option<MenuAction>> {
             Some(CloseGroup),
         ],
     }
+}
+
+/// The rows of a menu about profiles: Default (position 1) and each profile, a separator,
+/// `New Profile...` (not in the picker's pane variant) and `Manage Profiles...`.
+fn profile_actions(profiles: &MenuProfiles, pane: bool) -> Vec<Option<MenuAction>> {
+    std::iter::once(1)
+        .chain(profiles.list.iter().map(|p| p.position))
+        .map(|n| Some(MenuAction::NewTabIn(n)))
+        .chain([SEPARATOR])
+        .chain((!pane).then_some(Some(MenuAction::NewProfile)))
+        .chain([Some(MenuAction::ManageProfiles)])
+        .collect()
 }
 
 impl MenuModel {
@@ -411,46 +584,93 @@ impl MenuModel {
         strings: &StringTable,
         macos: bool,
     ) -> MenuModel {
-        let hinted = matches!(kind, MenuKind::App { .. } | MenuKind::Terminal { .. });
-        let entries = actions(kind, groups)
-            .into_iter()
-            .map(|action| match action {
-                None => Entry {
-                    action: None,
-                    glyph: None,
-                    text: String::new(),
-                    shortcut: String::new(),
-                    disabled: false,
-                    chevron: false,
+        MenuModel::for_menu(kind, groups, &MenuProfiles::default(), strings, macos)
+    }
+
+    /// [`MenuModel::with_groups`] with the `profiles` a profiles submenu lists.
+    pub fn for_menu(
+        kind: MenuKind,
+        groups: &MenuGroups,
+        profiles: &MenuProfiles,
+        strings: &StringTable,
+        macos: bool,
+    ) -> MenuModel {
+        let hinted = matches!(
+            kind,
+            MenuKind::App { .. }
+                | MenuKind::Terminal { .. }
+                | MenuKind::NewTabInProfile
+                | MenuKind::NewTabPicker { .. }
+        );
+        let acts = match kind {
+            MenuKind::NewTabInProfile => profile_actions(profiles, false),
+            MenuKind::NewTabPicker { pane } => profile_actions(profiles, pane),
+            _ => actions(kind, groups),
+        };
+        let blank = |section: bool, text: String| Entry {
+            action: None,
+            section,
+            glyph: None,
+            text,
+            shortcut: String::new(),
+            disabled: false,
+            chevron: false,
+            mark: None,
+        };
+        let label = matches!(kind, MenuKind::NewTabPicker { .. })
+            .then(|| blank(true, strings.tr("menu.newTabIn").to_owned()));
+        let rows = acts.into_iter().map(|action| match action {
+            None => blank(false, String::new()),
+            Some(a) => Entry {
+                action,
+                section: false,
+                glyph: a.glyph(),
+                text: match a {
+                    MenuAction::AddToGroup(g) => groups
+                        .open
+                        .iter()
+                        .find(|(id, _)| *id == g)
+                        .map_or_else(String::new, |(_, n)| menu_name(n)),
+                    MenuAction::NewTabIn(1) => strings.tr("profile.default").to_owned(),
+                    MenuAction::NewTabIn(n) => profiles
+                        .at(n)
+                        .map_or_else(String::new, |p| menu_name(&p.name)),
+                    _ => a
+                        .key()
+                        .map_or_else(String::new, |k| strings.tr(k).to_owned()),
                 },
-                Some(a) => Entry {
-                    action,
-                    glyph: a.glyph(),
-                    text: match a {
-                        MenuAction::AddToGroup(g) => groups
-                            .open
-                            .iter()
-                            .find(|(id, _)| *id == g)
-                            .map_or_else(String::new, |(_, n)| menu_name(n)),
-                        _ => a
-                            .key()
-                            .map_or_else(String::new, |k| strings.tr(k).to_owned()),
-                    },
-                    shortcut: if hinted {
-                        hint(a, macos).to_owned()
-                    } else {
-                        String::new()
-                    },
-                    disabled: a == MenuAction::Copy
-                        && kind == (MenuKind::Terminal { selection: false }),
-                    chevron: a == MenuAction::AddToGroupMenu,
+                shortcut: if hinted {
+                    shortcut_text(a, profiles.new_tab_position(), macos)
+                } else {
+                    String::new()
                 },
-            })
-            .collect();
+                disabled: a == MenuAction::Copy
+                    && kind == (MenuKind::Terminal { selection: false }),
+                chevron: matches!(
+                    a,
+                    MenuAction::AddToGroupMenu | MenuAction::NewTabInProfileMenu
+                ),
+                mark: match a {
+                    MenuAction::NewTabIn(1) => Some(EntryMark {
+                        fill: None,
+                        letter: String::new(),
+                    }),
+                    MenuAction::NewTabIn(n) => profiles.at(n).map(|p| EntryMark {
+                        fill: Some(p.color),
+                        letter: p.letter.clone(),
+                    }),
+                    _ => None,
+                },
+            },
+        });
+        let entries = label.into_iter().chain(rows).collect();
         MenuModel { kind, entries }
     }
 
-    /// The toolkit's rows, in the order of `entries` (a pick's index is an index into both).
+    /// The toolkit's rows, in the order of `entries` (a pick's index is an index into both). A
+    /// section label has no row of its own and stands as a separator here: a menu with one is
+    /// drawn from [`MenuModel::lines`], and these rows then only give a submenu its place, which
+    /// no menu with a section has.
     pub fn rows(&self) -> Vec<MenuRow<'_>> {
         self.entries
             .iter()
@@ -466,6 +686,32 @@ impl MenuModel {
                 }),
             })
             .collect()
+    }
+
+    /// The toolkit's lines, one per entry in the same order: the rows, with the section label and
+    /// the profiles' marks on those that have one. A pick's index is an index into `entries` too.
+    pub fn lines(&self) -> Vec<MenuLine<'_>> {
+        self.rows()
+            .into_iter()
+            .zip(&self.entries)
+            .map(|(row, entry)| match (row, &entry.mark) {
+                _ if entry.section => MenuLine::Section(&entry.text),
+                (MenuRow::Entry(item), Some(mark)) => {
+                    let drawn = match mark.fill {
+                        Some([r, g, b]) => swatch_mark([r, g, b, 0xFF], &mark.letter),
+                        None => MenuMark::empty().with_letter(&mark.letter),
+                    };
+                    MenuLine::Entry(item, MenuItemExtras::new().with_mark(drawn))
+                }
+                (row, _) => MenuLine::Row(row),
+            })
+            .collect()
+    }
+
+    /// Whether the menu is drawn from [`MenuModel::lines`]: a row carries a mark, or a line is a
+    /// section label. Every other menu is drawn from [`MenuModel::rows`].
+    pub fn needs_lines(&self) -> bool {
+        self.entries.iter().any(|e| e.section || e.mark.is_some())
     }
 
     /// The action of the row picked at `index`; `None` for a separator or a disabled row.
@@ -484,22 +730,29 @@ impl MenuModel {
             MenuKind::Tab { .. } => "menu.tab.name",
             // The row it opens from names it.
             MenuKind::AddToGroup => "menu.addToGroupMenu",
+            MenuKind::NewTabInProfile | MenuKind::NewTabPicker { .. } => "menu.newTabInProfile",
             MenuKind::Group { .. } => "menu.group.name",
         }
     }
 
     /// Whether a pick in another menu opens this one ([`submenu_place`]).
     pub fn is_submenu(&self) -> bool {
-        self.kind == MenuKind::AddToGroup
+        matches!(self.kind, MenuKind::AddToGroup | MenuKind::NewTabInProfile)
+    }
+
+    /// Whether the key that opened the menu may still be held, so that its repeats must pick
+    /// nothing: a submenu (a pick opens it) and the picker (its arrow or its shortcut does).
+    pub fn ignores_held_keys(&self) -> bool {
+        self.is_submenu() || matches!(self.kind, MenuKind::NewTabPicker { .. })
     }
 
     /// The toolkit's key of the menu's overlay: a submenu has its own, so it is a second overlay
     /// over the menu it came from.
     pub fn overlay_key(&self) -> &'static str {
-        if self.is_submenu() {
-            "app-submenu"
-        } else {
-            "app-menu"
+        match self.kind {
+            MenuKind::NewTabPicker { .. } => "new-tab-menu",
+            _ if self.is_submenu() => "app-submenu",
+            _ => "app-menu",
         }
     }
 }
@@ -531,6 +784,8 @@ pub enum GroupOp {
     /// Close the group's tabs, after asking.
     Close(GroupId),
     NewTab(GroupId),
+    /// A new tab in the group, in the profile at this position (the picker's pick).
+    NewTabIn(GroupId, usize),
     SetCollapsed(GroupId, bool),
     Ungroup(GroupId),
 }
@@ -541,6 +796,7 @@ pub fn group_op(action: MenuAction, own: GroupId) -> Option<GroupOp> {
         MenuAction::EditGroup => Some(GroupOp::Edit(own)),
         MenuAction::CloseGroup => Some(GroupOp::Close(own)),
         MenuAction::NewTabInGroup => Some(GroupOp::NewTab(own)),
+        MenuAction::NewTabIn(n) => Some(GroupOp::NewTabIn(own, n)),
         MenuAction::CollapseGroup => Some(GroupOp::SetCollapsed(own, true)),
         MenuAction::ExpandGroup => Some(GroupOp::SetCollapsed(own, false)),
         MenuAction::Ungroup => Some(GroupOp::Ungroup(own)),
@@ -573,6 +829,9 @@ pub fn required_keys() -> Vec<String> {
         "menu.tab.name",
         "menu.group.name",
         "menu.more",
+        "menu.manageProfiles",
+        "menu.newTabIn",
+        "menu.newTabInProfile",
     ]
     .iter()
     .map(|k| (*k).to_owned())
@@ -595,6 +854,18 @@ pub fn required_keys() -> Vec<String> {
             keys.extend(a.key().map(str::to_owned));
         }
     }
+    // The profiles submenu has no fixed rows: one profile shows each of its kinds.
+    let one = MenuProfiles {
+        list: vec![MenuProfile {
+            position: 2,
+            ..MenuProfile::default()
+        }],
+        new_tab: None,
+    };
+    for a in profile_actions(&one, false).into_iter().flatten() {
+        keys.extend(a.key().map(str::to_owned));
+    }
+    keys.push("profile.default".to_owned());
     keys
 }
 
@@ -619,6 +890,7 @@ mod tests {
             texts,
             [
                 "New Tab",
+                "New Tab in Profile",
                 "New Tab Group\u{2026}",
                 "",
                 "Close",
@@ -635,23 +907,31 @@ mod tests {
                 "About Luneterm"
             ]
         );
-        assert_eq!(m.rows().len(), 15);
+        assert_eq!(m.rows().len(), 16);
         // A pick maps to its action; a separator picks nothing.
         assert_eq!(m.action_at(0), Some(MenuAction::NewTab));
-        assert_eq!(m.action_at(1), Some(MenuAction::NewTabGroup));
-        assert_eq!(m.action_at(2), None);
-        assert_eq!(m.action_at(11), Some(MenuAction::HideSidePane));
-        assert_eq!(m.action_at(13), Some(MenuAction::Settings));
-        assert_eq!(m.action_at(14), Some(MenuAction::About));
-        assert_eq!(m.entries[1].shortcut, "", "New Tab Group has no shortcut");
-        assert_eq!(m.entries[11].shortcut, "\u{2318}B");
+        assert_eq!(m.action_at(1), Some(MenuAction::NewTabInProfileMenu));
+        assert_eq!(m.action_at(2), Some(MenuAction::NewTabGroup));
+        assert_eq!(m.action_at(3), None);
+        assert_eq!(m.action_at(12), Some(MenuAction::HideSidePane));
+        assert_eq!(m.action_at(14), Some(MenuAction::Settings));
+        assert_eq!(m.action_at(15), Some(MenuAction::About));
+        assert_eq!(m.entries[2].shortcut, "", "New Tab Group has no shortcut");
+        assert_eq!(m.entries[12].shortcut, "\u{2318}B");
         assert_eq!(m.action_at(99), None);
+        // The profiles row opens a submenu: a chevron, and no other row has one.
+        assert!(m.entries[1].chevron);
+        assert_eq!(m.entries.iter().filter(|e| e.chevron).count(), 1);
+        assert_eq!(
+            m.entries[1].shortcut, "",
+            "the picker's key is bound only with profiles"
+        );
         // With the top bar the row shows the pane.
         let bar = model(MenuKind::App { pane: false }, false);
-        assert_eq!(bar.entries[11].text, "Show Side Pane");
-        assert_eq!(bar.entries[11].shortcut, "Ctrl+Shift+B");
-        assert_eq!(bar.action_at(11), Some(MenuAction::ShowSidePane));
-        assert_eq!(bar.entries.len(), 15);
+        assert_eq!(bar.entries[12].text, "Show Side Pane");
+        assert_eq!(bar.entries[12].shortcut, "Ctrl+Shift+B");
+        assert_eq!(bar.action_at(12), Some(MenuAction::ShowSidePane));
+        assert_eq!(bar.entries.len(), 16);
     }
 
     #[test]
@@ -688,6 +968,9 @@ mod tests {
             EditGroup,
             CloseGroup,
             NewTabInGroup,
+            NewTabInProfileMenu,
+            NewProfile,
+            ManageProfiles,
             CollapseGroup,
             ExpandGroup,
             Ungroup,
@@ -723,8 +1006,431 @@ mod tests {
         assert_eq!(hint(Clear, true), "");
         let m = model(MenuKind::App { pane: true }, true);
         assert_eq!(m.entries[0].shortcut, "\u{2318}T");
-        assert_eq!(m.entries[4].text, "Close Others");
-        assert_eq!(m.entries[4].shortcut, "", "Close Others has no shortcut");
+        assert_eq!(m.entries[5].text, "Close Others");
+        assert_eq!(m.entries[5].shortcut, "", "Close Others has no shortcut");
+    }
+
+    /// The profile hints are shown only for what a table built for the profile count binds.
+    #[test]
+    fn the_profile_hints_are_the_chords_and_each_is_bound_for_its_count() {
+        use crate::input::AppCommand;
+        use lune_ui::input::Modifiers;
+        assert_eq!(position_hint(1, true), "\u{2303}\u{2318}1");
+        assert_eq!(position_hint(9, true), "\u{2303}\u{2318}9");
+        assert_eq!(position_hint(3, false), "Ctrl+Shift+3");
+        assert_eq!(profile_menu_hint(true), "\u{2325}\u{2318}T");
+        assert_eq!(profile_menu_hint(false), "Ctrl+Shift+Space");
+        for macos in [true, false] {
+            // The modifiers the hint names: Ctrl+Cmd on macOS, Ctrl+Shift elsewhere.
+            let held = Modifiers {
+                shift: !macos,
+                control: true,
+                alt: false,
+                logo: macos,
+            };
+            for count in [0usize, 1, 9] {
+                let table = AppShortcuts::standard(macos).with_profiles(count);
+                let positions = if count == 0 { 0 } else { (count + 1).min(9) };
+                for n in 1..=9usize {
+                    let row = MenuAction::NewTabIn(n);
+                    assert_eq!(
+                        hint_is_bound(row, &table),
+                        n <= positions,
+                        "position {n}, {count} profiles, macos={macos}"
+                    );
+                    // The hint advertises the key `position` really answers to.
+                    assert_eq!(
+                        table.position(n as u8, held),
+                        (n <= positions).then_some(AppCommand::NewTabInProfile(n)),
+                        "position {n}, {count} profiles, macos={macos}"
+                    );
+                }
+                assert_eq!(
+                    table.binds(AppCommand::ProfileMenu),
+                    macos || count > 0,
+                    "the picker, {count} profiles, macos={macos}"
+                );
+            }
+        }
+    }
+
+    /// A row for a position shows that position's key, but for the profile a new tab opens in,
+    /// which shows the plain new tab's.
+    #[test]
+    fn a_profile_row_shows_its_position_key_or_new_tabs() {
+        assert_eq!(
+            shortcut_text(MenuAction::NewTabIn(2), 1, true),
+            "\u{2303}\u{2318}2"
+        );
+        assert_eq!(
+            shortcut_text(MenuAction::NewTabIn(2), 1, false),
+            "Ctrl+Shift+2"
+        );
+        assert_eq!(shortcut_text(MenuAction::NewTabIn(2), 2, true), "\u{2318}T");
+        assert_eq!(
+            shortcut_text(MenuAction::NewTabIn(1), 2, false),
+            "Ctrl+Shift+1"
+        );
+        assert_eq!(shortcut_text(MenuAction::NewTab, 1, false), "Ctrl+Shift+T");
+        assert_eq!(
+            MenuAction::NewTabIn(2).shortcut(),
+            Some(AppCommand::NewTabInProfile(2))
+        );
+    }
+
+    fn two_profiles() -> MenuProfiles {
+        use crate::profiles::{ProfileColor, ProfileId, Share};
+        let mut profiles = Profiles::default();
+        for (id, name, color) in [
+            ("aaaaa", "Work", ProfileColor::Teal),
+            ("bbbbb", "client B", ProfileColor::Orange),
+        ] {
+            profiles
+                .create(
+                    ProfileId::parse(id).expect("an id"),
+                    name,
+                    color,
+                    Share::default(),
+                )
+                .expect("a profile");
+        }
+        MenuProfiles::of(&profiles)
+    }
+
+    fn picker(profiles: &MenuProfiles, pane: bool, macos: bool) -> MenuModel {
+        MenuModel::for_menu(
+            MenuKind::NewTabPicker { pane },
+            &MenuGroups::default(),
+            profiles,
+            &crate::strings::english(),
+            macos,
+        )
+    }
+
+    #[test]
+    fn the_picker_has_a_section_each_choice_marked_and_the_variants_last_rows() {
+        let m = picker(&two_profiles(), false, true);
+        assert_eq!(
+            texts(&m),
+            [
+                "NEW TAB IN",
+                "Default",
+                "Work",
+                "client B",
+                "",
+                "New Profile\u{2026}",
+                "Manage Profiles\u{2026}"
+            ]
+        );
+        assert_eq!(
+            actions_of(&m),
+            [
+                None,
+                Some(MenuAction::NewTabIn(1)),
+                Some(MenuAction::NewTabIn(2)),
+                Some(MenuAction::NewTabIn(3)),
+                None,
+                Some(MenuAction::NewProfile),
+                Some(MenuAction::ManageProfiles),
+            ]
+        );
+        let hints: Vec<&str> = m.entries.iter().map(|e| e.shortcut.as_str()).collect();
+        assert_eq!(
+            hints,
+            [
+                "",
+                "\u{2318}T",
+                "\u{2303}\u{2318}2",
+                "\u{2303}\u{2318}3",
+                "",
+                "",
+                ""
+            ]
+        );
+        // The section is a label over the rows, not a separator and not pickable.
+        assert!(m.entries[0].section && !m.entries[4].section);
+        assert_eq!((m.action_at(0), m.action_at(4)), (None, None));
+        assert!(m.needs_lines() && m.ignores_held_keys() && !m.is_submenu());
+        assert_eq!(m.overlay_key(), "new-tab-menu");
+        assert_eq!(m.name_key(), "menu.newTabInProfile");
+        let lines = m.lines();
+        assert_eq!(lines.len(), m.entries.len());
+        assert!(matches!(lines[0], MenuLine::Section("NEW TAB IN")));
+        assert!(matches!(lines[1], MenuLine::Entry(..)));
+        assert!(matches!(lines[4], MenuLine::Row(MenuRow::Separator)));
+        assert!(matches!(lines[5], MenuLine::Row(MenuRow::Entry(_))));
+        let marks: Vec<_> = m
+            .entries
+            .iter()
+            .map(|e| e.mark.as_ref().map(|k| (k.fill, k.letter.as_str())))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                None,
+                Some((None, "")),
+                Some((Some([0x4f, 0xb8, 0xb0]), "W")),
+                Some((Some([0xe0, 0x97, 0x5a]), "C")),
+                None,
+                None,
+                None,
+            ]
+        );
+        // No icons on the last two rows (their text lines up with the names).
+        assert!(m.entries.iter().all(|e| e.glyph.is_none()));
+        // The pane's variant has `Manage Profiles...` only.
+        let pane = picker(&two_profiles(), true, true);
+        assert_eq!(
+            texts(&pane),
+            [
+                "NEW TAB IN",
+                "Default",
+                "Work",
+                "client B",
+                "",
+                "Manage Profiles\u{2026}"
+            ]
+        );
+        assert_eq!(pane.action_at(5), Some(MenuAction::ManageProfiles));
+        // With no profile (the footer's right-click, the macOS chord): Default alone.
+        let none = picker(&MenuProfiles::default(), true, false);
+        assert_eq!(
+            texts(&none),
+            ["NEW TAB IN", "Default", "", "Manage Profiles\u{2026}"]
+        );
+        assert_eq!(none.entries[1].shortcut, "Ctrl+Shift+T");
+    }
+
+    /// Whichever profile a new tab opens in shows New Tab's hint, every other its position's, and
+    /// each hint shown is bound in the table for that count.
+    #[test]
+    fn the_pickers_hints_follow_the_new_tab_profile_and_are_all_bound() {
+        use crate::input::AppCommand;
+        use crate::profiles::ProfileId;
+        let mut profiles = Profiles::default();
+        for (id, name, color) in two_staged() {
+            let id = ProfileId::parse(id).expect("an id");
+            profiles
+                .create(id, name, color, crate::profiles::Share::default())
+                .expect("a profile");
+        }
+        let work = profiles.list[0].id.clone();
+        profiles.set_new_tab(Some(&work));
+        let m = picker(&MenuProfiles::of(&profiles), false, true);
+        assert_eq!(m.entries[1].shortcut, "\u{2303}\u{2318}1", "Default");
+        assert_eq!(m.entries[2].shortcut, "\u{2318}T", "Work");
+        assert_eq!(m.entries[3].shortcut, "\u{2303}\u{2318}3");
+        for macos in [true, false] {
+            let table = AppShortcuts::standard(macos).with_profiles(profiles.list.len());
+            let m = picker(&MenuProfiles::of(&profiles), false, macos);
+            for e in m.entries.iter().filter(|e| !e.shortcut.is_empty()) {
+                let Some(MenuAction::NewTabIn(n)) = e.action else {
+                    panic!("{e:?} shows a hint");
+                };
+                let bound = if e.shortcut == hint(MenuAction::NewTab, macos) {
+                    table.binds(AppCommand::NewTab)
+                } else {
+                    assert_eq!(e.shortcut, position_hint(n, macos));
+                    table.binds(AppCommand::NewTabInProfile(n))
+                };
+                assert!(bound, "position {n}, macos={macos}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_being_deleted_is_left_out_and_the_others_keep_their_positions() {
+        use crate::profiles::ProfileId;
+        let mut profiles = Profiles::default();
+        for (id, name, color) in two_staged() {
+            let id = ProfileId::parse(id).expect("an id");
+            profiles
+                .create(id, name, color, crate::profiles::Share::default())
+                .expect("a profile");
+        }
+        let work = profiles.list[0].id.clone();
+        profiles.set_new_tab(Some(&work));
+        assert!(profiles.mark_deleting(&work));
+        let m = picker(&MenuProfiles::of(&profiles), false, false);
+        assert_eq!(
+            texts(&m),
+            [
+                "NEW TAB IN",
+                "Default",
+                "client B",
+                "",
+                "New Profile\u{2026}",
+                "Manage Profiles\u{2026}"
+            ]
+        );
+        assert_eq!(m.action_at(2), Some(MenuAction::NewTabIn(3)));
+        // The mark on the one being deleted does not count: Default is where new tabs open.
+        assert_eq!(m.entries[1].shortcut, "Ctrl+Shift+T");
+        assert_eq!(m.entries[2].shortcut, "Ctrl+Shift+3");
+    }
+
+    #[test]
+    fn a_card_pickers_pick_opens_a_tab_in_that_group_and_profile() {
+        let g = GroupId(4);
+        assert_eq!(
+            group_op(MenuAction::NewTabIn(2), g),
+            Some(GroupOp::NewTabIn(g, 2))
+        );
+        // Its other rows are no group's: they run as the app menu's do.
+        for action in [MenuAction::NewProfile, MenuAction::ManageProfiles] {
+            assert_eq!(group_op(action, g), None);
+        }
+    }
+
+    fn two_staged() -> [(&'static str, &'static str, crate::profiles::ProfileColor); 2] {
+        use crate::profiles::ProfileColor;
+        [
+            ("aaaaa", "Work", ProfileColor::Teal),
+            ("bbbbb", "client B", ProfileColor::Orange),
+        ]
+    }
+
+    fn profile_submenu(profiles: &MenuProfiles, macos: bool) -> MenuModel {
+        MenuModel::for_menu(
+            MenuKind::NewTabInProfile,
+            &MenuGroups::default(),
+            profiles,
+            &crate::strings::english(),
+            macos,
+        )
+    }
+
+    #[test]
+    fn the_profiles_submenu_lists_default_each_profile_a_separator_and_new_profile() {
+        let m = profile_submenu(&two_profiles(), true);
+        assert_eq!(
+            texts(&m),
+            [
+                "Default",
+                "Work",
+                "client B",
+                "",
+                "New Profile\u{2026}",
+                "Manage Profiles\u{2026}"
+            ]
+        );
+        assert_eq!(
+            actions_of(&m),
+            [
+                Some(MenuAction::NewTabIn(1)),
+                Some(MenuAction::NewTabIn(2)),
+                Some(MenuAction::NewTabIn(3)),
+                None,
+                Some(MenuAction::NewProfile),
+                Some(MenuAction::ManageProfiles),
+            ]
+        );
+        let hints: Vec<&str> = m.entries.iter().map(|e| e.shortcut.as_str()).collect();
+        assert_eq!(
+            hints,
+            [
+                "\u{2318}T",
+                "\u{2303}\u{2318}2",
+                "\u{2303}\u{2318}3",
+                "",
+                "",
+                ""
+            ]
+        );
+        // Default has the dashed mark, a profile its colour and letter, `New Profile` none.
+        let marks: Vec<_> = m
+            .entries
+            .iter()
+            .map(|e| e.mark.as_ref().map(|k| (k.fill, k.letter.as_str())))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                Some((None, "")),
+                Some((Some([0x4f, 0xb8, 0xb0]), "W")),
+                Some((Some([0xe0, 0x97, 0x5a]), "C")),
+                None,
+                None,
+                None,
+            ]
+        );
+        assert!(m.needs_lines());
+        assert_eq!(m.lines().len(), m.entries.len());
+        assert_eq!(m.rows().len(), m.entries.len());
+        assert!(m.is_submenu());
+        assert_eq!(m.overlay_key(), "app-submenu");
+        assert_eq!(m.name_key(), "menu.newTabInProfile");
+        assert_eq!(m.action_at(1), Some(MenuAction::NewTabIn(2)));
+        assert_eq!(m.action_at(3), None);
+        // Without a profile: Default and the new one, there all the same.
+        let none = profile_submenu(&MenuProfiles::default(), false);
+        assert_eq!(
+            texts(&none),
+            [
+                "Default",
+                "",
+                "New Profile\u{2026}",
+                "Manage Profiles\u{2026}"
+            ]
+        );
+        assert_eq!(none.action_at(3), Some(MenuAction::ManageProfiles));
+        assert_eq!(none.entries[0].shortcut, "Ctrl+Shift+T");
+    }
+
+    #[test]
+    fn a_position_past_nine_shows_no_key_and_a_long_name_is_cut() {
+        let long = "x".repeat(MENU_NAME_CHARS + 5);
+        let mut profiles = MenuProfiles::default();
+        for i in 0..10 {
+            let name = if i == 9 {
+                long.clone()
+            } else {
+                format!("P{i}")
+            };
+            profiles.list.push(MenuProfile {
+                position: i + 2,
+                name,
+                color: [1, 2, 3],
+                letter: "P".to_owned(),
+            });
+        }
+        let m = profile_submenu(&profiles, false);
+        // Default is 1, so the ninth profile is position 10.
+        assert_eq!(m.entries[8].shortcut, "Ctrl+Shift+9");
+        assert_eq!(m.entries[9].shortcut, "");
+        assert_eq!(m.entries[10].shortcut, "");
+        assert_eq!(m.entries[10].text.chars().count(), MENU_NAME_CHARS);
+        assert_eq!(m.action_at(10), Some(MenuAction::NewTabIn(11)));
+    }
+
+    #[test]
+    fn the_profiles_row_opens_its_submenu_and_a_menus_debug_hides_the_names() {
+        let app = model(MenuKind::App { pane: true }, true);
+        let sub = profile_submenu(&two_profiles(), true);
+        let row = (0..app.entries.len())
+            .find(|i| app.action_at(*i) == Some(MenuAction::NewTabInProfileMenu))
+            .expect("the row");
+        let picked = MenuResponse {
+            picked: Some(row),
+            dismissed: false,
+        };
+        assert_eq!(
+            menu_step((&app, &picked), None, false),
+            MenuStep::OpenSubmenu
+        );
+        // A pick of the submenu is that action.
+        let pick = MenuResponse {
+            picked: Some(2),
+            dismissed: false,
+        };
+        assert_eq!(
+            menu_step((&app, &MenuResponse::default()), Some((&sub, &pick)), false),
+            MenuStep::Close(Some(MenuAction::NewTabIn(3)))
+        );
+        for shown in [format!("{:?}", two_profiles()), format!("{sub:?}")] {
+            assert!(!shown.contains("client"), "{shown}");
+            assert!(!shown.contains("Work"), "{shown}");
+        }
     }
 
     /// Open groups `api` (1) and `orch: shop` (2), the menu's tab or group being `own`.
@@ -1129,6 +1835,10 @@ mod tests {
         for other in [
             NewTab,
             NewTabGroup,
+            NewTabInProfileMenu,
+            NewProfile,
+            ManageProfiles,
+            NewTabIn(2),
             AddToGroupMenu,
             EditGroup,
             CloseGroup,

@@ -159,10 +159,14 @@ and `conpty_build()` (D17, below).
   shell's own hangup forwarding. The host must keep reading a taken reader to EOF after the drop
   (a reader never taken is drained by the crate): the shell is a session leader, and its exit
   waits for the tty's output to drain. Windows: `TerminateProcess`. Tests: `tests/teardown.rs`,
-  the app's e2e case E16.
+  the app's e2e case E16. `Pty::terminate_until(deadline)` is the same ending, blocking, for a
+  caller that must know it is over (Delete Profile's reaping close): after `SIGKILL` it waits for
+  the shell's exit and an empty foreground group, and answers `false` if the deadline comes first.
 - **Validation fails closed:** `columns` and `rows` must be 1..=32767, `cwd` an existing directory,
   and `args` need a `program`.
-- **Environment:** the child gets the inherited environment plus `SpawnOptions.env`; the crate
+- **Environment:** the child gets the inherited environment, minus the names in
+  `SpawnOptions.env_remove` (matched exactly on Unix, whatever their case on Windows), plus
+  `SpawnOptions.env` (a name in both ends up set); the crate
   adds no terminal identity (`TERM`, `COLORTERM` and the like are the app's job). One exception
   from portable-pty: on Unix `SHELL` is set when it is missing. On Windows portable-pty would also
   merge the registry environment and let the user `PATH` replace the inherited one; the backend
@@ -911,12 +915,14 @@ global state (M10: a `Tab` owns a session and everything that used to be per-ses
 | `shell_integration` | The scripts the user's shell sources (OSC 7, OSC 133), their checked install under the config directory, and what they add to a spawn (see "Shell integration" above) |
 | `tabs` | `Tab` (one session plus its UI-side state, origin, program flag), `TabSet` (order, active, next focus after a close, group membership and every move that keeps a group's tabs together: pure list logic), the close rules (`asks_on_close`, `ClosePlan`), tab names |
 | `groups` | What a tab group is: name, one of nine colours, collapsed flag; the colour a new group gets; the name rule. Pure data, no UI and no I/O |
+| `profiles` | The profile model, ids, names and colours; the managed blocks (`blocks`); the real home and the profile home on disk (`home`); creating (`create`) and deleting (`delete`) a profile; see "Profiles" below |
+| `profile_form` | The New Profile dialog |
 | `pane` | The side pane: which view a window shows, its rects and controls, the tab list (rows, group cards, scrolling) and its drag reorder |
 | `ctl` | `luneterm ctl`: words and limits, framing, replies, instance token, endpoint per OS, listener, client, request handler; see "Tab control (ctl)" below |
 | `update` | Self-update over lunepack: `startup`/`confirm_healthy`, the `Updater` worker thread and its state machine, the channel a copy follows (`channel`), the 24 h timer and the toast rule (`auto`); see "Updates" below |
 | `efficiency` | Efficiency mode in the background: the pure policy `wanted`, the `Controller` (UI thread only), and the OS backends (`windows.rs` EcoQoS + idle class, `macos.rs` utility QoS; none elsewhere); see "Efficiency mode" below |
 | `links` | `scan` (OSC 8 runs and bare `http(s)://` text), `open` (the closed URL grammar and the only code that opens anything), hover state |
-| `persist` | `settings.json` and `workspace.json` (tab groups included): bounded JSON reader and writer, atomic 0600 writes, versioned, `.bak` on a file it cannot read, `SaveGuard` (ledger 12) |
+| `persist` | `settings.json`, `workspace.json` (tab groups included) and `profiles.json`: bounded JSON reader and writer, atomic 0600 writes, versioned, `.bak` on a file it cannot read, `SaveGuard` (ledger 12) |
 | `cwd` | The host's check of a directory a shell reported (`syntax`, `validated`) |
 | `outline`, `menus`, `palettes`, `settings_page` | The running-outline gate and command tracker; the app and terminal menus as data; the ten palettes (saved by name); the settings page model and its one draw function |
 | `title`, `settings`, `fonts`, `dump`, `demo` | Title sanitizer; the settings model (Lunegit's `TerminalSettings` defaults; every field has a `SettingId` and an `Effect`); the six bundled faces plus the detected system fonts; `LUNETERM_DUMP_FRAMES`; the dump mode's placeholder grid |
@@ -1067,7 +1073,11 @@ and when to ask. New, close, close others, switch, rename, reorder, duplicate an
 go through `TabSet`, which is tested without a window. Shortcuts (`input/shortcuts.rs`): macOS Cmd+T,
 Cmd+W, Cmd+Shift+[ and ], Cmd+1 to 9, Cmd+C, Cmd+, , Cmd+B (side pane); elsewhere Ctrl+Shift+T,
 Ctrl+Shift+W, Ctrl+Tab, Ctrl+Shift+Tab, Alt+1 to 9, Ctrl+Shift+C, Ctrl+, , Ctrl+Shift+B (plain
-Ctrl+B is tmux's prefix). Closing a tab asks only when something would be lost (`tabs::asks_on_close`):
+Ctrl+B is tmux's prefix). The profile keys are under "Profiles". A tab runs in at most one profile,
+set when the tab is made. Delete Profile closes the profile's tabs with a reaping close
+(`Session::begin_reap`, `close_reaped`): the engine thread calls `Pty::terminate_until` before it
+drops the PTY and says whether the children were seen to exit; every other close is as described in
+"lune-pty". Closing a tab asks only when something would be lost (`tabs::asks_on_close`):
 when the foreground probe knows, if a program other than the shell runs; when it cannot (Windows),
 only if the shell-integration marks say a command runs (D7), so an idle tab never asks. The
 engine thread probes the foreground process and the line discipline (`raw_mode`) at most every
@@ -1167,16 +1177,18 @@ shows, the choice stays and the show button is not drawn.
 
 **Persistence (M10 step 5, D5, D17, ledger 12).** `~/.luneterm` (`dirs::home_dir()`, on every OS;
 `LUNETERM_CONFIG_DIR` overrides it, as the dump mode and the trial runs do) is created 0700 on
-Unix and holds `settings.json` and `workspace.json`, both `{"version": 1, ...}`. Both are read
+Unix and holds `settings.json`, `workspace.json` and `profiles.json`, each `{"version": 1, ...}`
+(and `profiles/`, the profile homes: "Profiles"). All are read
 through the toolkit's bounded JSON reader and written by `persist/json_write.rs`; a write creates a
 uniquely named 0600 file with `create_new`, syncs and renames it over the target, so a symlink or a
 file already at the temporary name is never followed. A missing file is the defaults and writes
 nothing; a file that is not JSON, over the limits, not an object or of an unknown version is copied
 to `<name>.bak` (a backup is never overwritten), the defaults run, and the file stays until the user
 changes something; a file over the size cap or not a regular file is not read and not saved over.
-Enums, the font, the palette and group colours are saved by name, never by index. Nothing read from
-either file is executed; the one value that names a program, `shell`, is the user's own setting, and
-the workspace holds directories, titles and tab groups only (each directory goes through
+Enums, the font, the palette, group colours and profile colours are saved by name, never by index.
+Nothing read from these files is executed; the one value that names a program, `shell`, is the
+user's own setting, and the workspace holds directories, titles, tab groups and profile ids only
+(each id goes through `ProfileId::parse` before it can name a folder; each directory goes through
 `cwd::validated` before a tab starts in it, at most 32 tabs). `SaveGuard` is ledger 12: no workspace
 write while any tab shows a failed start, nor after a tab that died within 3 s of its start until the
 user acts on the tabs (a program tab's exit does not count).
@@ -1185,14 +1197,16 @@ user acts on the tabs (a program tab's exit does not count).
   build drops the per-tab key and keeps the top-level one. A bad name, a duplicate entry, an unknown
   colour or members that are apart are repaired on read (gathered after the first member), never
   refused. A restored active tab in a collapsed group stays active and the group stays collapsed.
+- *Profiles.* A profile tab is saved with `"profile": "<id>"`, an addition inside version 1, and
+  is not restored when that profile is not listed ("Profiles", "On disk").
 - *Program tabs* (`ctl tab new -- ...`) are never written; a shell tab opened through `ctl` is saved
   like any tab and comes back with origin `user`.
 - *Settings keys* with no counterpart in Lunegit: `tab_control` (bool, default on), `side_pane`
   (bool) and `side_pane_width` (read clamped to 200..=420, a non-number is 248); the last two have no
   Settings page row. With no `side_pane` key the first start decides once and saves it: a new install
   gets the side pane; a config directory that already holds `settings.json`, `workspace.json` or a
-  `shell-integration/` directory is an upgrade and keeps the top bar until the user opens the pane.
-  A rejected settings file is not saved over.
+  `shell-integration/` directory is an upgrade and keeps the top bar until the user opens the pane
+  (`profiles.json` and `profiles/` do not count). A rejected settings file is not saved over.
 
 **Selection and links** are described with the host duties above (engine-thread selection
 model; the closed URL grammar and the argv or `ShellExecuteW` open).
@@ -1254,6 +1268,10 @@ unset) `LC_CTYPE=UTF-8` on macOS or `C.UTF-8` on Linux, because a Finder-launche
 otherwise run in the C locale. When a tab's child exits the tab closes and the others stay (the last
 tab takes the app with it); if no candidate spawns the grid shows "Failed to start terminal" with the
 error kind and stays open.
+A profile tab differs: its environment is changed, and its directory is the asked one, else the
+setting if it is an existing directory, else the profile's home. If that home cannot be made or
+checked, or the profile is not listed or is being deleted, nothing is spawned and the tab shows the
+failed start; it never starts in the real home ("Profiles").
 
 **Program tabs** (`ctl tab new -- <program> <args...>`, `spawn::program_spawn`). Neither `shell_args`
 nor shell integration applies, and a program that cannot be started makes no tab (the caller hears
@@ -1286,13 +1304,17 @@ without it. The directory is created 0700 and the scripts 0600, written through 
 renamed. On Windows the directory is under `%USERPROFILE%`, whose user-only default ACL is assumed
 (plan assumption A3), and only PowerShell is integrated. `shell_integration = false` leaves each
 candidate's argv alone and adds only the environment below (the `LUNETERM_*` tab variables included;
-a test pins the exact keys).
+a test pins the exact keys). In a profile tab the integration takes the profile's home as the
+user's directory (zsh's `LUNETERM_USER_ZDOTDIR`), and on Windows PowerShell with no arguments gets
+the profile loader instead, with the setting on or off; the loader runs the script when it is on
+("Profiles").
 
 **Environment (M10).** Read by the app: `LUNETERM_CONFIG_DIR` (replaces `~/.luneterm`;
 `ctl::client::config_dir` reads it for the app and for `ctl`, and a relative one is passed to
 children as an absolute path), `LUNETERM_DUMP_FRAMES` (dump mode, no window) with
 `LUNE_REQUIRE_GPU` (a missing adapter becomes a failure), `SHELL` (the login shell's name when
-integration needs one, and the shell a program tab goes through), `PATH` and `PATHEXT` (finding a
+integration needs one, and the shell a program tab goes through), `XDG_CONFIG_HOME` (the real
+config directory, for profiles), `PATH` and `PATHEXT` (finding a
 program tab's program on Windows), `ZDOTDIR` and `HOME` (where the user's zsh files are), `LC_ALL`,
 `LC_CTYPE` and `LANG` (the locale fallback). `luneterm ctl` also reads `LUNETERM_INSTANCE`. Every
 tab's child gets `LUNETERM_BIN` (this run's executable, canonical, resolved once at start; under a
@@ -1303,8 +1325,11 @@ inherited environment besides those: `TERM=xterm-256color`,
 or `iTerm.app` and `3.6.11` behind `report_iterm2`), `LC_CTYPE` when no locale variable is set, and,
 for zsh with shell integration on, `ZDOTDIR` (ours) and `LUNETERM_USER_ZDOTDIR` (the user's). The
 Windows child gets the inherited environment plus these, not portable-pty's registry merge (Q7).
+A profile tab's child also has variables replaced and removed (the table under "Profiles").
 
-**Title and bell (D13, D14).** The engine keeps titles up to 10 MB; the app scans at most 4,096
+**Title and bell (D13, D14).** For a profile tab the title band reads
+`<label>  ·  <profile name>  ·  Luneterm`, the name in the profile's colour, and the window's OS
+title is `<label> · <profile name>`; a Default tab's title is unchanged. The engine keeps titles up to 10 MB; the app scans at most 4,096
 characters, drops Unicode Cc and the bidi controls (U+061C, U+200E, U+200F, U+202A to U+202E,
 U+2066 to U+2069), trims, caps at 80 characters, and uses "Luneterm" when empty; the result goes to
 the window title and, in the bar view, the title band (a 10 MB title takes under 10 ms in the test).
@@ -1628,6 +1653,257 @@ it with no question. Same-user code can already kill those processes; turning th
 - CC7: a `ctl` shell tab is saved and restored as a user tab, a program tab is not saved;
   `LUNETERM_BIN` is this run's executable.
 
+## Profiles
+
+A profile is a home folder of its own that tabs can run in, with its own dotfiles, shell history and
+git identity. A profile tab is an ordinary tab whose child starts with a changed environment; shells,
+git and most command-line programs read `HOME` and find the profile's files there. Default is the
+real home: its tabs are spawned as they were before profiles, and it cannot be renamed or deleted.
+
+**Not a security boundary.** Profiles separate identities, not privileges. Every program in any tab
+runs as the same OS user and can read the real home; no check here tries to stop that. What the
+checks do protect:
+
+- a value from a JSON file never names a path outside `<config>/profiles/<id>`;
+- text Luneterm generates and the user's shells execute holds only constants and paths quoted for
+  that language; a path that cannot be quoted safely makes the item unavailable;
+- Luneterm never writes through a link, or outside the profile home, when it edits dotfiles (this
+  protects a user whose dotfiles are links into a repository);
+- git and cloud sharing are off unless the user turns them on, and a missing or malformed flag reads
+  as off;
+- a tab whose profile is not Default never starts a child with the real home.
+
+A program of the same user racing the dotfile writes gains nothing it does not already have; that
+race is out of scope.
+
+### Which profile a tab runs in
+
+- A plain new tab (the shortcut, the strip's `+`, the pane's New Tab button, a card's `+`, the app
+  and terminal menus, a new group, the restart after an update) opens in the profile marked "Use for
+  new tabs" while it is listed, else in Default. Duplicate keeps the source tab's profile, a restored
+  tab keeps its own, and a tab never changes profile.
+- The New Tab picker chooses one: the arrow beside the strip's `+` and beside the pane's New Tab
+  button (shown while a profile exists), a right-click on either part of those buttons (also with no
+  profile), a right-click on a card's `+` while a profile exists (else the group menu), and
+  Option+Cmd+T on macOS (always bound) or Ctrl+Shift+Space elsewhere (bound while a profile exists).
+  A pick opens where a plain new tab would (after the last tab of the active tab's group, else at
+  the end), or at the end of the group for a card's picker. The app menu has the same profiles under
+  New Tab in Profile.
+- Position keys: Ctrl+Cmd+1 to 9 on macOS, Ctrl+Shift+1 to 9 elsewhere (position 1 is Default, the
+  list follows), bound only while a profile exists and matched by the physical number-row key, since
+  with Shift held the typed character depends on the layout.
+- `ctl` is unchanged (Protocol 1, no profile field in `tab list`): a tab opened by
+  `luneterm ctl tab new` is a Default tab, so a program in a profile tab that opens one gets a tab in
+  the real home.
+- A profile tab carries its mark (a square in the profile's colour with the name's first letter or
+  digit) on its pane row and its top-bar tab. The pane row's accessible name ends with the profile's
+  name; the top-bar tab's does not.
+
+### On disk (formats kept for good)
+
+`<config>` is the app's configuration directory (`~/.luneterm`, or `LUNETERM_CONFIG_DIR`).
+
+**`<config>/profiles.json`**, version 1; `new_tab` is written only when set, colours are `blue`,
+`teal`, `green`, `yellow`, `orange`, `pink` or `purple`, and there are at most 32 profiles:
+
+```json
+{"version": 1, "new_tab": "<id>", "profiles": [{"id": "<id>", "name": "<text>", "color": "<name>",
+  "share": {"shell": bool, "powershell": bool, "git": bool, "cloud": bool}}, ...]}
+```
+
+It is read and written like the other two files ("Persistence"): a file that is not JSON, is over the
+reader's limits (1 MiB), is not an object or has another version is backed up, the list is empty, and
+it is not saved over until the user changes a profile. Inside a good file each fault is repaired: an
+entry with a bad or repeated id is dropped; a bad or missing name becomes `Profile <id>`; a name
+already used gets ` 2`, ` 3` and so on; an unknown colour is blue; a share flag that is missing or not
+a boolean is off; entries past 32 are dropped; a `new_tab` that names no listed profile is unset.
+Members this build does not know (top level, a profile, `share`) are written back. A name is 1 to 32
+characters after trimming, with no control, bidi control or line separator character, unique without
+regard to case, and not "Default".
+
+**`workspace.json`**: a profile tab carries `"profile": "<id>"`, written only for a profile tab, an
+addition inside version 1: an older build drops it and reopens the tab in Default. A saved tab whose
+profile is not listed (deleted, or `profiles.json` rejected) is **not restored**, never reopened in
+the real home under another identity; the same holds for a `profile` member that is not a string of
+at most 16 bytes. `null` or no member is Default.
+
+**Folders**: a profile's home is `<config>/profiles/<id>/home`. An id is ASCII `[a-z0-9]`, 5 to 16
+characters, never `default` (generated ids are 5 characters starting with a letter; the lower bound
+keeps Windows device names out). `<config>/profiles/.deleted-<id>-<n>` (`n` decimal) is a deleted
+profile's folder still being erased; it never parses as an id. At each start such folders are swept
+("Delete Profile").
+
+**Marker lines** of the block Luneterm manages in a dotfile of a profile home, one block per file:
+
+```
+# >>> luneterm profile: shared from your home >>>
+# <<< luneterm profile: shared from your home <<<
+```
+
+Only these two lines are a format; what stands between them is rewritten. Markers are compared after
+a trailing `\r` and trailing spaces and tabs are cut, and bytes outside the block never change:
+
+| The file | Item on | Item off |
+|---|---|---|
+| does not exist | written, holding the block | nothing |
+| has no marker line | the block is put first, before the file's bytes | unchanged |
+| one begin line, later one end line | those lines are replaced (unchanged when equal) | those lines and the line break after the end line are removed; the file is deleted when only ASCII white space is left |
+| anything else | unchanged (damaged, never repaired) | unchanged (damaged) |
+
+### Sharing from the real home
+
+| Item | Files in the profile home | What the block loads |
+|---|---|---|
+| Shell startup files (macOS and Linux) | `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin` | the real file of the same name (from the `ZDOTDIR` the real `.zshenv` sets, if it sets one) |
+| | `.profile` | under bash the first readable of the real `.bash_profile`, `.bash_login`, `.profile`; else the real `.profile` |
+| | `.bashrc` | the real `.bashrc` |
+| | `.config/fish/config.fish` | `fish/config.fish` in the real config directory |
+| PowerShell profile | `.config/powershell/Microsoft.PowerShell_profile.ps1`; Windows: `Documents\PowerShell\` and `Documents\WindowsPowerShell\` | the real profile (in the real config directory; Windows: the real Documents folder) |
+| Git config | `.gitconfig` | an `[include]` of the real `~/.gitconfig` and `git/config` of the real config directory; a new block goes first, so the profile's own settings below it win |
+| Cloud and Kubernetes logins | none | environment variables (below) |
+
+In the New Profile dialog "share some files" starts with the shell and PowerShell items on and git
+and cloud off.
+The shell row is not shown on Windows, where no block is written for Git Bash.
+
+- A shared shell or PowerShell file runs with `HOME` (PowerShell: also `$HOME`, on Windows also
+  `USERPROFILE`) at the **real** home, then the profile's values come back; the zsh, sh and bash
+  blocks move a `HISTFILE` that points into the real home back into the profile. A variable the real
+  file computes from `$HOME` and exports (say `KUBECONFIG=$HOME/.kube/config`) keeps pointing at the
+  real home in that profile, whatever the cloud toggle says.
+- A `~` inside a shared real `.gitconfig` (`excludesfile`, `includeIf "gitdir:..."`,
+  `commit.template`) resolves to the profile home; a missing commit template is an error at commit
+  time.
+- On Windows the PowerShell block dot-sources the real profile, so it needs an execution policy that
+  lets local scripts run (under `Restricted`, Windows PowerShell's client default, it does not load).
+
+**Writing into a home** (`profiles/home.rs`). `prepare` makes `profiles`, `<id>` and `home` one
+directory at a time (0700) and checks each: a real directory, on Unix owned by the user and not
+writable by group or others, never a link (the config directory itself may be one); on Windows it
+also makes the two `Documents` folders. `reconcile` then visits every target, on or off. It reads,
+replaces or removes only a regular file reached from the home through real directories, owned by the
+user and at most 1 MiB; anything else is left alone and the Profiles page says why. A replaced
+dotfile becomes 0600 and loses its ACLs and extended attributes. Both run before every spawn of a
+profile tab (`reconcile` once per profile in a restore), at creation and on a sharing toggle. They
+run on the UI thread beside the spawn (median 0.25 ms on a warm home, M1 Pro, release,
+`profile_prepare_cost`). What happened to each file is kept in memory only, so the page says a file
+was left alone after a spawn or a toggle of this run.
+
+"Copy another profile" in the New Profile dialog is a one-time copy of the shell startup files, the
+PowerShell profile and `.gitconfig` from the real home or another profile: regular files up to 1 MiB
+(the source may be a link to one), a managed block taken out, nothing already there replaced, no
+directory, history or credential file. The new profile shares nothing.
+
+**The real home** is `dirs::home_dir()` of the running app; the real config directory is
+`XDG_CONFIG_HOME` when it is absolute, UTF-8 and free of control characters, else `<home>/.config`
+on every system. A Luneterm whose home lies inside `<config>/profiles` (started from a profile tab)
+writes and changes no block, its three file toggles are disabled, and cloud sharing sets nothing: a
+block that sources the home it lives in would load itself without end. (On Windows the home is the
+account's known folder, not `%USERPROFILE%`, so there it sees the true home.) When no real home can
+be found, no block is changed, "Copy from" offers no Default and a profile cannot be deleted.
+
+### The environment of a profile tab
+
+| | macOS and Linux | Windows |
+|---|---|---|
+| set | `HOME`, `LUNETERM_CONFIG_DIR` (absolute) | `USERPROFILE`, `HOME`, `LUNETERM_CONFIG_DIR`; `HOMEDRIVE` and `HOMEPATH` when the home has a drive letter |
+| removed | `ZDOTDIR` (unless zsh integration sets it), `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `GIT_CONFIG_GLOBAL` | `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`; `HOMEDRIVE` and `HOMEPATH` when there is no drive letter |
+| cloud off: also removed | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `KUBECONFIG`, `CLOUDSDK_CONFIG` | the first three |
+| cloud on: each one the app does not have set (non-empty) is set to | `<home>/.aws/config`, `<home>/.aws/credentials`, `<home>/.kube/config`, `<config>/gcloud` (real paths) | the first three |
+| never touched | | `APPDATA`, `LOCALAPPDATA`, `CLOUDSDK_CONFIG` |
+
+A value the app already has is left as it is when cloud is on. Everything else is inherited as in any
+tab, **tokens included** (`AWS_ACCESS_KEY_ID`, `GITHUB_TOKEN`): scrubbing secrets is not attempted.
+AWS SSO sign-ins stay per profile.
+
+**PowerShell on Windows.** PowerShell follows `USERPROFILE`, and a redirected `Documents` folder would
+lead to the real profile, so a PowerShell candidate with no arguments starts as `-NoProfile -NoExit
+-Command <loader>`. The loader sets `$PROFILE` to the profile home's file for that PowerShell, sets
+`$HOME` and the FileSystem provider's home, sets the PSReadLine history path under the profile home
+(an interactive pwsh 7 otherwise keeps history in the real profile, measured), evaluates the text of
+the profile home's own profile (`Invoke-Expression`: the execution policy gates files, not text), and
+then runs the integration script when that setting is on. Every path enters it as a quoted literal.
+PowerShell with arguments, `cmd` and other shells get no loader; on macOS and Linux `$PROFILE`
+follows `HOME` and none is needed.
+
+### Shared whatever the toggles say
+
+- the system keychain (credential store);
+- ssh: it takes the account's home from the OS, not from `HOME`, so every tab uses the real `~/.ssh`
+  and the same agent;
+- on Windows `%APPDATA%` and `%LOCALAPPDATA%`, and with them the logins and settings tools keep
+  there, gcloud's among them (a program that asks the Windows API for the folder, not the variable,
+  may get one under the profile home: seen with PowerShell's `GetFolderPath`);
+- programs that ask the operating system for the account's folder instead of reading `HOME` or
+  `USERPROFILE`;
+- the inherited environment apart from the variables replaced and removed above, and the rest of
+  the file system: it is the same user.
+
+**Tools installed under `~`** (rustup, measured) fail in a profile tab unless something tells them
+where they are. With shell startup files shared, one line in the real `~/.zshenv` does it, since it
+runs with the real `HOME`: `export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"`. The same
+pattern covers any other such tool.
+
+**A key per profile for git**: in the profile's own `.gitconfig`, under `[core]`,
+`sshCommand = ssh -i <absolute path to the key> -o IdentitiesOnly=yes`.
+
+### Delete Profile
+
+Delete Profile **erases the profile's folder**, with its shell history, keys and logins. The rename
+of `profiles/<id>` is the one commit point: before it nothing on disk has changed and the profile
+stays listed; after it the profile is gone and only leftovers can remain (`profiles/delete.rs`).
+
+1. UI: one question, naming the number of open tabs and the home folder. On confirm, a Luneterm
+   started inside the profile (or one that does not know the real home) refuses. Else the profile is
+   marked deleting (new tabs, position keys and pickers skip it, no tab starts in it, the page says
+   "Deleting..."), a Default tab is opened first if the profile's tabs are all the tabs, its tabs are
+   taken out without a question each, the workspace is saved and their sessions go to the worker.
+2. Worker: every session is signalled, then waited for against one shared deadline of 3 s. The
+   reaping close ends what a plain close ends (the shell's process group and the terminal's
+   foreground group; Windows: the shell's process). A child not seen to exit: nothing on disk is
+   touched.
+3. Worker, immediately before the rename: the config directory is absolute and UTF-8; `profiles` and
+   `profiles/<id>` are real directories (not links, no Windows reparse point, on Unix owned by this
+   user); the canonical folder sits directly in the canonical `profiles` under its own name; the real
+   home is not inside it. The config directory itself may be a link, nothing below it may. No file
+   system is mounted at or under the canonical folder (an `sshfs`, `rclone mount` or bind mount the
+   user put in the profile's home; its daemon outlives the closed tabs, and `remove_dir_all` has no
+   device check, so it would erase the mounted files): Linux reads `/proc/self/mountinfo`, macOS
+   `getfsstat` (`MNT_NOWAIT`), compared by path component; a mount table that cannot be read fails
+   the check. Windows has no table to read: a volume mount point is a reparse point, refused at the
+   folder and not descended into below it (`profiles/delete/mounts.rs`).
+4. Worker: rename to `.deleted-<id>-<n>`. On Windows an in-use error is retried every 100 ms for up
+   to 3 s.
+5. UI, on the worker's message: the profile leaves the list (and "Use for new tabs") and
+   `profiles.json` is saved.
+6. Worker: the checks of 3 on the renamed folder (the mount table again: on Linux and macOS a mount
+   moves with a renamed parent, measured), then `std::fs::remove_dir_all` (it follows no link; there
+   is no hand-written walk).
+
+A refusal before the rename shows why ("a program in it did not stop", "its folder is in use" (also
+for a mount point in it), "its folder could not be checked", "this Luneterm was started inside it"). A failure after it leaves a
+**leftover**: the profile is deleted and the notice names the folder. At every start, a listed
+profile whose folder was renamed but whose removal from the list was not saved is dropped (its saved
+tabs are not restored), and each `.deleted-<id>-<n>` folder is checked (mount points included) and
+erased again on a thread; a failure is one line on stderr, and no other entry is touched.
+
+Limits:
+
+- Programs a plain close does not end either, background jobs in other process groups that ignore the
+  shell's hangup, are **not stopped**; they keep running while the folder is erased under them (on
+  Windows one that holds the folder makes the rename fail, and nothing is deleted).
+- On Linux under a pid 1 that never reaps (a container without an init) the delete reports a program
+  that did not stop.
+- A file system mounted in the profile's folder after the last check (immediately before the
+  erase) is not seen; any mounted before it is refused.
+- A read-only directory inside (Go's module cache is 0555) cannot be erased and is reported as a
+  leftover.
+- A listed profile whose folder is missing cannot be deleted until a tab or the page's reveal button
+  has made it again.
+
+Tests: unit tests under `profiles/`, `tests/profile_shells.rs` (the blocks in real shells;
+`scripts/check-profile-shells.sh` runs them on Linux), `tests/profile_windows.rs` and e2e case E17.
+
 ## Extension points
 
 | Point | Mechanism | Example |
@@ -1691,7 +1967,9 @@ flag and a mutex-held cancel token, each held for a store or a clone only, and i
 UI as user events. And the control listener (`ctl-listener` and `ctl-handler`, "Tab control (ctl)"):
 they share no tab state with the UI thread; a request crosses as `UserEvent::Control` with a one-shot
 reply channel and an atomic that settles whether the UI or the waiting thread owns it. Dropping the
-server at exit stops it without waiting for the handler.
+server at exit stops it without waiting for the handler. Delete Profile runs on
+`luneterm-profile-delete`, which is handed the closed tabs' sessions and answers with user events;
+leftovers of earlier deletes are erased at start on `luneterm-profile-sweep` ("Profiles").
 
 Efficiency mode (see "luneterm app") changes the UI thread's QoS class to utility on macOS while the
 window is in the background, and nothing else about threads there: on macOS the session threads are

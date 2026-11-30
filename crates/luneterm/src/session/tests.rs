@@ -2339,3 +2339,71 @@ fn session_clear_buffer_keeps_the_prompt_line_and_drops_the_rest_and_the_selecti
     assert_eq!(rig.core.terminal.buffers().active().ybase, 0);
     assert_eq!(rig.core.terminal.buffers().active().y, 0);
 }
+
+// ------------------------------------------------------- reaping close (plan "profiles" 10.5)
+
+/// A child that exits when killed: `close_reaped` kills it, sees the exit and says so; the `Pty`
+/// is dropped.
+#[test]
+fn session_threaded_close_reaped_sees_a_child_that_exits_at_kill() {
+    let (session, probe, _tx) = fake_session(true);
+    let t = Instant::now();
+    assert!(session.close_reaped(Duration::from_secs(3)));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(probe.kills.load(Ordering::SeqCst), 1);
+    assert!(probe.dropped.load(Ordering::SeqCst));
+}
+
+/// A child that never exits: `false` once the deadline passes, and the `Pty` is dropped as today.
+#[test]
+fn session_threaded_close_reaped_gives_up_on_a_child_that_never_exits() {
+    let (session, probe, _tx) = fake_session(false);
+    let t = Instant::now();
+    assert!(!session.close_reaped(Duration::from_millis(300)));
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(probe.kills.load(Ordering::SeqCst) >= 1);
+    assert!(wait_until(Duration::from_secs(5), || probe
+        .dropped
+        .load(Ordering::SeqCst)));
+}
+
+/// A child that had exited already counts as seen; a plain shutdown first (as `retire` does) is
+/// not turned into a reaping one, so the answer is `false`, never a guess.
+#[test]
+fn session_threaded_close_reaped_after_an_exit_and_after_a_plain_close() {
+    let (session, probe, _tx) = fake_session(false);
+    *lock(&probe.exit_code) = Some(3);
+    assert!(session.close_reaped(Duration::from_secs(3)));
+
+    let (session, probe, _tx) = fake_session(true);
+    session.begin_close();
+    assert!(wait_until(Duration::from_secs(5), || probe
+        .dropped
+        .load(Ordering::SeqCst)));
+    assert!(!session.close_reaped(Duration::from_millis(200)));
+    assert_eq!(probe.kills.load(Ordering::SeqCst), 0);
+}
+
+/// Several sessions signalled first, then waited against one deadline (the delete worker's
+/// order): the waits overlap, so two children that never exit cost one deadline, not two.
+#[test]
+fn session_threaded_begin_reap_lets_several_sessions_share_one_deadline() {
+    let made: Vec<_> = (0..2).map(|_| fake_session(false)).collect();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    for (s, _, _) in &made {
+        s.begin_reap(deadline);
+    }
+    let t = Instant::now();
+    let mut all = true;
+    for (s, _, _tx) in made {
+        all &= s.close_reaped(deadline.saturating_duration_since(Instant::now()));
+    }
+    assert!(!all);
+    assert!(
+        t.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+}

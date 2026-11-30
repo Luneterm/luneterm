@@ -22,6 +22,7 @@ use crate::cwd;
 use crate::groups::{Group, GroupColor, GroupId, default_color};
 use crate::links::{self, Hover, LinkSpan, MAX_URI_TABLE, UriTable};
 use crate::outline::CommandState;
+use crate::profiles::ProfileId;
 use crate::session::{
     Command, CopyResult, ForegroundState, Geometry, SelectionView, Session, Update, UpdateModes,
     apply_update,
@@ -625,6 +626,9 @@ pub struct Tab {
     pub last_input: Option<Instant>,
     /// The child's process id, as the PTY gave it at the start.
     pub pid: Option<u32>,
+    /// The profile the tab runs in (`None`: Default, the real home). Fixed when the tab is made,
+    /// never changed: there is no setter (D15).
+    profile: Option<ProfileId>,
 }
 
 impl std::fmt::Debug for Tab {
@@ -664,7 +668,21 @@ impl Tab {
             program: false,
             last_input: None,
             pid: None,
+            profile: None,
         }
+    }
+
+    /// [`Tab::empty`] for a tab of `profile` (`None`: Default).
+    pub fn empty_in(theme: TermTheme, profile: Option<ProfileId>) -> Tab {
+        Tab {
+            profile,
+            ..Tab::empty(theme)
+        }
+    }
+
+    /// The profile the tab runs in; `None` for a Default tab.
+    pub fn profile(&self) -> Option<&ProfileId> {
+        self.profile.as_ref()
     }
 
     /// The user typed, pasted or composed into this tab at `now`.
@@ -1101,6 +1119,14 @@ mod tests {
         let mut empty: TabSet<()> = TabSet::new();
         empty.activate_step(1);
         assert_eq!(empty.active(), None);
+    }
+
+    #[test]
+    fn a_tab_has_the_profile_it_was_made_in_and_a_default_tab_has_none() {
+        let id = ProfileId::parse("p7k2m").expect("id");
+        let t = Tab::empty_in(TermTheme::lunegit_one_dark(), Some(id.clone()));
+        assert_eq!(t.profile(), Some(&id));
+        assert_eq!(Tab::empty(TermTheme::lunegit_one_dark()).profile(), None);
     }
 
     #[test]

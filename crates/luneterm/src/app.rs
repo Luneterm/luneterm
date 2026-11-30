@@ -17,6 +17,7 @@
 //! (D1, D2).
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -44,6 +45,7 @@ use lune_ui::strings::{DisplayFormat, StringTable};
 use lune_ui::surface::{Acquired, SurfaceOptions, WindowSurface};
 use lune_ui::widgets::menu::MenuPlace;
 use lune_ui::widgets::popover::{PlaceAlign, Side};
+use lune_ui::widgets::split_button;
 use lune_ui::widgets::tab_strip::{TabEvent, TabKey};
 use lune_ui::widgets::toast::{ToastId, ToastKind, ToastSpec, Toasts};
 use lune_ui::widgets::tone::Tone;
@@ -70,15 +72,23 @@ use crate::input::{
     selection_position, selection_scroll, terminal_mods, wheel, wheel_delta, wheel_report,
 };
 use crate::links::{self, open::OpenError};
-use crate::menus::{self, GroupOp, MenuAction, MenuGroups, MenuKind, MenuModel, MenuStep, TabOp};
+use crate::menus::{
+    self, GroupOp, MenuAction, MenuGroups, MenuKind, MenuModel, MenuProfiles, MenuStep, TabOp,
+};
 use crate::notices::{self, Admit, DrawnRows, Inbox, PressClock, TOAST_LIFE, ToastSlots, route};
 use crate::pacing::{self, EventKind, Pacer, PresentAsk};
 use crate::palettes;
 use crate::pane::{self, PaneEdge, PaneEvent, PaneList, WidthDrag};
 use crate::persist::{
-    Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restore_dirs, restore_layout,
-    snapshot,
+    Persist, SaveGuard, Startup, Store, TabInfo, TabState, Workspace, restorable, restore_dirs,
+    restore_layout, snapshot,
 };
+use crate::profile_form::ProfileForm;
+use crate::profiles::blocks::{self, Item};
+use crate::profiles::create::{self, Draft};
+use crate::profiles::delete;
+use crate::profiles::home::{self, Outcome as FileOutcome, RealPaths, Why};
+use crate::profiles::{self, Choice, ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
     Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
@@ -88,13 +98,17 @@ use crate::session::{
     UpdateModes, view_range,
 };
 use crate::settings::{Effect, Settings, effects};
-use crate::settings_page::{PageState, PageView, Section, UpdateAsk};
+use crate::settings_page::{
+    self, PageState, PageView, ProfileAsk, ProfilesView, Section, UpdateAsk,
+};
 use crate::shell::UpdateToastKind;
 use crate::shell::{
     self, HOST, InboxButton, InboxList, Modal, ModalOut, ScrollView, StripTab, TAB_CLOSABLE,
     ThumbDrag,
 };
-use crate::spawn::{self, ProgramFailure, ProgramSpec, Refused, SpawnFailure};
+use crate::spawn::{
+    self, Os, Outcomes, ProfileStart, ProgramFailure, ProgramSpec, Refused, SpawnFailure,
+};
 use crate::tabs::{
     ClosePlan, CwdCheck, CwdState, Message, Origin, PasteState, Tab, TabId, TabSet,
     confirm_message, plan_close,
@@ -136,6 +150,8 @@ pub enum UserEvent {
     /// A `luneterm ctl` request from the control listener (`ctl::handler::Bridge`), answered on
     /// this thread.
     Control(Call),
+    /// The profile delete's worker: the commit, then the end (`profiles::delete`).
+    ProfileDelete(delete::Message),
 }
 
 /// The cursor blink phase. It runs only while the window is focused and the cursor blinks; when it
@@ -472,6 +488,7 @@ fn run_window(launch: Launch) -> ExitCode {
             Startup {
                 settings: Settings::default(),
                 workspace: None,
+                profiles: Profiles::default(),
                 notices: Vec::new(),
                 save_view: false,
             },
@@ -482,6 +499,7 @@ fn run_window(launch: Launch) -> ExitCode {
         event_loop.create_proxy(),
         persist,
         start.workspace,
+        start.profiles,
         start.notices,
         config_dir,
     );
@@ -660,6 +678,7 @@ fn tab_infos(tabs: &TabSet<Tab>) -> Vec<TabInfo> {
             title: t.manual_name().map(str::to_owned),
             program: t.program,
             group: tabs.group_of(id).and_then(|g| tabs.group(g)).cloned(),
+            profile: t.profile().map(|p| p.as_str().to_owned()),
         })
         .collect()
 }
@@ -802,6 +821,14 @@ enum ModalState {
         color: GroupColor,
         frames: u32,
     },
+    /// The New Profile dialog (step 9). `frames` as for the rename dialog.
+    NewProfile { draft: Box<Draft>, frames: u32 },
+    /// The one question before a profile is deleted (step 10): its title and text as asked.
+    DeleteProfile {
+        id: ProfileId,
+        title: String,
+        message: String,
+    },
     /// The question before a group is closed: `ids` are the tabs it had when asked that are
     /// still in it, the ones the answer closes.
     CloseGroup {
@@ -820,6 +847,225 @@ enum GroupTarget {
     Tab(TabId),
     /// This open group: its name on Save, its colour as soon as it is picked.
     Edit(GroupId),
+}
+
+/// The profiles a restore batch has reconciled already (6.4a): restoring many tabs of one profile
+/// brings its dotfiles in line once. Outside a batch every call is needed.
+#[derive(Debug, Default)]
+struct ReconcileBatch {
+    seen: Option<HashSet<ProfileId>>,
+}
+
+impl ReconcileBatch {
+    fn begin(&mut self) {
+        self.seen = Some(HashSet::new());
+    }
+
+    fn end(&mut self) {
+        self.seen = None;
+    }
+
+    /// Whether `id` is to be reconciled now: the first time in a batch, always outside one.
+    fn needed(&mut self, id: &ProfileId) -> bool {
+        match &mut self.seen {
+            Some(seen) => seen.insert(id.clone()),
+            None => true,
+        }
+    }
+}
+
+/// The two shortcut tables (with and without Copy) for `count` profiles (D14): the position keys
+/// and the picker's chord are bound only while a profile exists.
+fn shortcut_tables(macos: bool, count: usize) -> (AppShortcuts, AppShortcuts) {
+    let with_copy = AppShortcuts::standard(macos).with_profiles(count);
+    let without_copy = with_copy.without_copy();
+    (with_copy, without_copy)
+}
+
+/// The OS window title: the active tab's label (the app's name when it has none), and for a tab in
+/// a profile ` \u{b7} <profile name>` after it (D24).
+fn os_title_of(label: Option<&str>, profile: Option<&str>) -> String {
+    let label = label.unwrap_or(DEFAULT_TITLE);
+    match profile {
+        Some(name) => format!("{label} \u{b7} {name}"),
+        None => label.to_owned(),
+    }
+}
+
+/// Who asked for a new tab (D15): the profile it runs in follows from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewTabSource {
+    /// The app menu's and the terminal menu's New Tab.
+    Menu,
+    /// The New Tab shortcut.
+    Shortcut,
+    /// The tab strip's +.
+    Strip,
+    /// A group header's + in the side pane.
+    GroupHeader,
+    /// The group editor's confirm for a new group.
+    GroupEditor,
+    /// The side pane's footer button.
+    PaneFooter,
+    /// The restart after an update.
+    UpdateRestart,
+    /// Duplicate Tab.
+    Duplicate,
+}
+
+#[cfg(test)]
+impl NewTabSource {
+    const ALL: [NewTabSource; 8] = [
+        NewTabSource::Menu,
+        NewTabSource::Shortcut,
+        NewTabSource::Strip,
+        NewTabSource::GroupHeader,
+        NewTabSource::GroupEditor,
+        NewTabSource::PaneFooter,
+        NewTabSource::UpdateRestart,
+        NewTabSource::Duplicate,
+    ];
+}
+
+/// What applying an ask of the Profiles page needs of the app (11.4).
+struct ProfileApply<'a> {
+    profiles: &'a mut Profiles,
+    outcomes: &'a mut HashMap<ProfileId, Outcomes>,
+    /// Without one nothing is made on disk.
+    config_dir: Option<&'a Path>,
+    real: Option<&'a RealPaths>,
+    os: Os,
+    /// Writes the list.
+    save: &'a dyn Fn(&Profiles),
+    /// Shows a folder in the system's file manager.
+    open: &'a dyn Fn(&Path) -> Result<(), OpenError>,
+}
+
+/// What an applied ask leaves for the app, which owns the window.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterAsk {
+    Nothing,
+    /// The model or a file changed: a new frame.
+    Changed,
+    Select(Choice),
+    NewDialog,
+    /// Ask the one question before the delete (10.4).
+    ConfirmDelete(ProfileId),
+    RevealFailed,
+}
+
+/// One ask of the Profiles page (11.4). A profile that is not listed, or is being deleted, takes
+/// none (11.3a). A sharing toggle updates the list, saves it, then prepares the profile's home
+/// and brings its dotfiles in line at once, keeping what happened to each file.
+fn apply_profile_ask(ask: &ProfileAsk, env: ProfileApply<'_>) -> AfterAsk {
+    let ProfileApply {
+        profiles,
+        outcomes,
+        config_dir,
+        real,
+        os,
+        save,
+        open,
+    } = env;
+    let target = match ask {
+        ProfileAsk::Select(choice) => return AfterAsk::Select(choice.clone()),
+        ProfileAsk::New => return AfterAsk::NewDialog,
+        ProfileAsk::SetNewTab(None) => {
+            profiles.set_new_tab(None);
+            save(profiles);
+            return AfterAsk::Changed;
+        }
+        ProfileAsk::SetNewTab(Some(id))
+        | ProfileAsk::Rename(id, _)
+        | ProfileAsk::Recolour(id, _)
+        | ProfileAsk::SetShare(id, ..)
+        | ProfileAsk::Reveal(id)
+        | ProfileAsk::Delete(id) => id,
+    };
+    let Some(share) = profiles.usable(target).map(|p| p.share) else {
+        return AfterAsk::Nothing;
+    };
+    let changed = match ask {
+        ProfileAsk::Delete(id) => return AfterAsk::ConfirmDelete(id.clone()),
+        ProfileAsk::Reveal(id) => {
+            let shown = config_dir
+                .and_then(|config| home::prepare(config, id).ok())
+                .is_some_and(|dir| open(&dir).is_ok());
+            return if shown {
+                AfterAsk::Nothing
+            } else {
+                AfterAsk::RevealFailed
+            };
+        }
+        ProfileAsk::Rename(id, name) => profiles.rename(id, name) == Ok(true),
+        ProfileAsk::Recolour(id, color) => profiles.recolour(id, *color),
+        ProfileAsk::SetNewTab(Some(id)) => profiles.set_new_tab(Some(id)),
+        ProfileAsk::SetShare(id, row, on) => {
+            let mut next = share;
+            next.set(*row, *on);
+            profiles.set_share(id, next)
+        }
+        ProfileAsk::Select(_) | ProfileAsk::New | ProfileAsk::SetNewTab(None) => false,
+    };
+    if !changed {
+        return AfterAsk::Nothing;
+    }
+    save(profiles);
+    if let ProfileAsk::SetShare(id, ..) = ask
+        && let Some(config) = config_dir
+        && let Some(share) = profiles.get(id).map(|p| p.share)
+    {
+        let done = match home::prepare(config, id) {
+            Ok(dir) => home::reconcile(&dir, share, real, os),
+            // The home cannot be made or checked: no file of it was changed.
+            Err(_) => unwritten(os),
+        };
+        outcomes.insert(id.clone(), done);
+    }
+    AfterAsk::Changed
+}
+
+/// Every target of every item, none of them written: what the page says when the profile's home
+/// cannot be prepared.
+fn unwritten(os: Os) -> Outcomes {
+    [Item::Shell, Item::Powershell, Item::Git]
+        .into_iter()
+        .flat_map(|item| blocks::targets(item, os))
+        .map(|t| {
+            let why = Why::Io(std::io::ErrorKind::Other);
+            (*t, FileOutcome::Skipped(why))
+        })
+        .collect()
+}
+
+/// The commit of a delete takes the profile out of the list: a page that shows it selects the row
+/// above (11.3a). `list` is as it was before the commit.
+fn move_selection_on_commit(selected: &mut Choice, list: &Profiles, message: &delete::Message) {
+    if let delete::Message::Committed(id) = message
+        && *selected == Choice::Profile(id.clone())
+    {
+        *selected = settings_page::selection_after_removal(list, id);
+    }
+}
+
+/// The profile a tab asked for by `source` runs in (D15): Duplicate keeps the active tab's
+/// (`active`); every plain new tab takes the profile marked "Use for new tabs" while it is still
+/// listed, else Default (`None`). A tab never changes profile, and a restored tab keeps its own.
+fn profile_for_new_tab(
+    source: NewTabSource,
+    profiles: &Profiles,
+    active: Option<&ProfileId>,
+) -> Option<ProfileId> {
+    match source {
+        NewTabSource::Duplicate => active.cloned(),
+        NewTabSource::Menu
+        | NewTabSource::Shortcut
+        | NewTabSource::Strip
+        | NewTabSource::GroupHeader
+        | NewTabSource::GroupEditor
+        | NewTabSource::PaneFooter
+        | NewTabSource::UpdateRestart => profiles.new_tab_profile(),
+    }
 }
 
 /// Where a tab the user asked for goes (D22).
@@ -893,6 +1139,7 @@ fn modal_is_moot<T>(
             ids.retain(|id| tabs.get(*id).is_some());
             ids.is_empty()
         }
+        ModalState::NewProfile { .. } | ModalState::DeleteProfile { .. } => false,
         ModalState::GroupEditor { target, .. } => match *target {
             GroupTarget::NewTab => false,
             GroupTarget::Tab(id) => tabs.get(id).is_none(),
@@ -920,6 +1167,9 @@ fn menu_is_moot<T>(tabs: &TabSet<T>, menu: &OpenMenu) -> bool {
     match (menu.tab, menu.kind) {
         (Some(id), _) => tabs.get(id).is_none(),
         (None, MenuKind::Group { .. }) => menu.groups.own.is_none_or(|g| tabs.group(g).is_none()),
+        (None, MenuKind::NewTabPicker { .. }) => {
+            menu.groups.own.is_some_and(|g| tabs.group(g).is_none())
+        }
         _ => false,
     }
 }
@@ -951,8 +1201,120 @@ fn group_menu<T>(tabs: &TabSet<T>, g: GroupId, at: (f32, f32)) -> Option<OpenMen
         place: MenuPlace::At(at),
         tab: None,
         groups: menu_groups(tabs, Some(g)),
+        profiles: MenuProfiles::default(),
         sub: None,
+        at_end: false,
     })
+}
+
+/// The New Tab picker at `place`: `pane` is the side pane's variant (opened from the footer or
+/// from a card's `+`), `group` the card whose `+` asked, in whose group a pick opens the tab;
+/// `at_end`: see [`OpenMenu::at_end`]. `None` when that group is gone.
+fn picker_menu<T>(
+    tabs: &TabSet<T>,
+    profiles: &Profiles,
+    pane: bool,
+    place: MenuPlace,
+    group: Option<GroupId>,
+    at_end: bool,
+) -> Option<OpenMenu> {
+    if let Some(g) = group {
+        tabs.group(g)?;
+    }
+    Some(OpenMenu {
+        kind: MenuKind::NewTabPicker { pane },
+        place,
+        tab: None,
+        groups: MenuGroups {
+            own: group,
+            open: Vec::new(),
+        },
+        profiles: MenuProfiles::of(profiles),
+        sub: None,
+        at_end,
+    })
+}
+
+/// What a pick in an open menu runs. Every menu's picks go through here, so a row that opens a
+/// tab leaves the settings page wherever its menu was opened (review F13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuPick {
+    /// A group entry ([`menus::group_op`]): a group's menu, a card's picker.
+    Group(GroupOp),
+    /// A row of a tab's menu, about that tab.
+    Tab(MenuAction, TabId),
+    /// A row of the app menu or of a picker with no group: `App::run_menu_action`, which leaves
+    /// the settings page first when [`menu_action_leaves_page`] says so. `at_end` is the menu's
+    /// [`OpenMenu::at_end`].
+    App { action: MenuAction, at_end: bool },
+}
+
+/// The routing of a pick of `action` in `open`.
+fn menu_pick(open: &OpenMenu, action: MenuAction) -> MenuPick {
+    match (
+        open.groups.own.and_then(|g| menus::group_op(action, g)),
+        open.tab,
+    ) {
+        (Some(op), _) => MenuPick::Group(op),
+        (None, Some(tab)) => MenuPick::Tab(action, tab),
+        (None, None) => MenuPick::App {
+            action,
+            at_end: open.at_end,
+        },
+    }
+}
+
+/// Whether a pick of `action` from the app menu or a picker leaves the settings page first, as a
+/// press on a tab row does (D31): every row but the ones that open a page or the New Profile
+/// dialog, or only show or hide the pane. Only the pane view opens a menu over the page, so this
+/// is a row picked from the pane's footer while the page covers the card.
+fn menu_action_leaves_page(action: MenuAction) -> bool {
+    !matches!(
+        action,
+        MenuAction::Settings
+            | MenuAction::About
+            | MenuAction::ShowSidePane
+            | MenuAction::HideSidePane
+            | MenuAction::NewProfile
+            | MenuAction::ManageProfiles
+    )
+}
+
+/// Where a pick of a profile in a picker opens its tab: at the end in no group for the pane
+/// footer's picker (`at_end`, as the footer's own button), else after `active` (the strip's `+`,
+/// the shortcut's picker, the app menu).
+fn picker_pick_place(at_end: bool, active: Option<TabId>) -> NewTabPlace {
+    if at_end {
+        NewTabPlace::From(None)
+    } else {
+        NewTabPlace::From(active)
+    }
+}
+
+/// The arrow beside the New Tab button of the view (`pane_view`: the side pane's footer, else the
+/// strip's `+`): `None` while no profile exists, else whether the picker open now hangs from it
+/// (a card's picker hangs from the card).
+fn new_tab_arrow(menu: Option<&OpenMenu>, profiles: &Profiles, pane_view: bool) -> Option<bool> {
+    (!profiles.list.is_empty()).then(|| {
+        menu.is_some_and(|m| {
+            m.kind == (MenuKind::NewTabPicker { pane: pane_view }) && m.groups.own.is_none()
+        })
+    })
+}
+
+/// Whether a menu of `kind` shows the profiles, or opens a submenu that does: it is stale once
+/// the list changes (its rows carry positions).
+fn lists_profiles(kind: MenuKind) -> bool {
+    matches!(kind, MenuKind::App { .. } | MenuKind::NewTabPicker { .. })
+}
+
+/// The profile at position `n` of the pickers and the position keys (1 is Default, `Some(None)`);
+/// `None` when no profile is there.
+fn profile_at_position(profiles: &Profiles, n: usize) -> Option<Option<ProfileId>> {
+    match profiles.at_position(n)? {
+        Choice::Default => Some(None),
+        Choice::Profile(id) => Some(Some(id)),
+    }
 }
 
 /// The editor as it opens for `target`: the group's own name and colour, or for a new group the
@@ -1010,16 +1372,26 @@ struct OpenMenu {
     tab: Option<TabId>,
     /// The groups as the menu opened: its rows and the group its group entries act on.
     groups: MenuGroups,
+    /// The profiles as the menu opened: what the app menu's profiles submenu lists.
+    profiles: MenuProfiles,
     /// Where a tab menu's submenu of groups stands while it is open beside it. It is about this
     /// menu's tab and `groups`, and there is none without this menu.
     sub: Option<MenuPlace>,
+    /// A picker opened from the side pane's footer: a pick opens the tab where the footer's own
+    /// button does (the end, in no group), not after the active tab ([`picker_pick_place`]).
+    at_end: bool,
 }
 
 impl OpenMenu {
     /// The open submenu: its rows and where it stands.
     fn submenu(&self, strings: &StringTable, macos: bool) -> Option<(MenuModel, MenuPlace)> {
         let place = self.sub?;
-        let model = MenuModel::with_groups(MenuKind::AddToGroup, &self.groups, strings, macos);
+        // The app menu's row opens the profiles, a tab menu's the groups.
+        let kind = match self.kind {
+            MenuKind::App { .. } => MenuKind::NewTabInProfile,
+            _ => MenuKind::AddToGroup,
+        };
+        let model = MenuModel::for_menu(kind, &self.groups, &self.profiles, strings, macos);
         Some((model, place))
     }
 }
@@ -1115,6 +1487,21 @@ struct PendingLink {
     down: (f32, f32),
 }
 
+/// The saved tabs that can still be restored once `profiles` lost a profile at start (10.7): as
+/// `Persist::load` keeps them (D7), the groups left empty dropped; `None` when no tab is left.
+fn keep_listed(ws: Workspace, profiles: &Profiles) -> Option<Workspace> {
+    let (tabs, active) = restorable(ws.tabs, ws.active, profiles);
+    let mut groups = ws.groups;
+    groups.retain(|g| tabs.iter().any(|t| t.group.as_ref() == Some(&g.name)));
+    let ws = Workspace {
+        tabs,
+        active,
+        groups,
+        unknown: ws.unknown,
+    };
+    (!ws.tabs.is_empty()).then_some(ws)
+}
+
 /// Ends a session without keeping the UI thread: it stops in the background and the child is
 /// killed there. (The last session of the app is closed by [`App::shutdown`], which waits.)
 fn retire(session: Session) {
@@ -1142,7 +1529,7 @@ struct App {
     /// Sessions of tabs closed as the app leaves: closed with a wait in `shutdown`.
     leaving: Vec<Session>,
     /// A new tab waiting for the check of the directory it should start in, and where it goes.
-    pending_new: Option<(CwdCheck, NewTabPlace)>,
+    pending_new: Option<(CwdCheck, NewTabPlace, Option<ProfileId>)>,
     modal: Option<ModalState>,
     /// The settings page, covering the card while it is open.
     page: Option<PageState>,
@@ -1161,6 +1548,15 @@ struct App {
     instance: String,
     /// The tabs of the last run, restored when the window exists.
     startup_workspace: Option<Workspace>,
+    /// The profiles `profiles.json` holds.
+    profiles: Profiles,
+    /// The real home and config directory (D23), found once at start; `None` when they could not
+    /// be (a profile tab still starts, and never in the real home).
+    real: Option<RealPaths>,
+    /// What the last `reconcile` did to each target of a profile's dotfiles (the Profiles page).
+    profile_outcomes: HashMap<ProfileId, Outcomes>,
+    /// The profiles reconciled during the restore batch that is running (6.4a).
+    batch: ReconcileBatch,
     /// What the files had wrong, shown once the first frame can show it.
     startup_notices: Vec<String>,
     guard: SaveGuard,
@@ -1220,6 +1616,9 @@ struct App {
     pane_reveal: bool,
     /// The last frame drew a drag of the pane's list: Escape ends it.
     pane_dragging: bool,
+    /// The view's New Tab button as the last frame drew it ([`crate::render::Drawn`]) and whether
+    /// that was the side pane's: where the picker's shortcut opens the picker.
+    new_tab_button: Option<(bool, Rect)>,
     /// The Escape key now held was pressed during such a drag.
     drag_escape: bool,
     bell: BellLimiter,
@@ -1286,16 +1685,37 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         persist: Persist,
         startup_workspace: Option<Workspace>,
+        profiles: Profiles,
         startup_notices: Vec<String>,
         config_dir: Option<PathBuf>,
     ) -> App {
         let efficiency = Controller::new(HostOs::default(), settings.efficiency_mode);
+        let real = config_dir
+            .as_deref()
+            .and_then(|dir| RealPaths::from_env(dir).ok());
+        // 10.7: a delete that committed but whose list was not saved is finished before the
+        // restore reads the list; the renamed folders are erased on a thread.
+        let mut profiles = profiles;
+        let mut startup_workspace = startup_workspace;
+        if let Some(dir) = config_dir.as_deref() {
+            let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if !delete::replay_commits(&dir, &mut profiles).is_empty() {
+                persist.save_profiles(&profiles);
+                startup_workspace = startup_workspace.and_then(|ws| keep_listed(ws, &profiles));
+            }
+            delete::spawn_sweep(dir, real.clone());
+        }
+        let profile_count = profiles.list.len();
         App {
+            real,
+            profile_outcomes: HashMap::new(),
+            batch: ReconcileBatch::default(),
             config_dir,
             bin: spawn::own_binary(),
             instance: ctl::token::new().unwrap_or_default(),
             persist,
             startup_workspace,
+            profiles,
             startup_notices,
             guard: SaveGuard::new(),
             ws_dirty: false,
@@ -1319,8 +1739,8 @@ impl App {
             preedit: None,
             paste: PasteState::default(),
             clipboard_write: None,
-            shortcuts: AppShortcuts::standard(cfg!(target_os = "macos")),
-            shortcuts_no_copy: AppShortcuts::standard(cfg!(target_os = "macos")).without_copy(),
+            shortcuts: shortcut_tables(cfg!(target_os = "macos"), profile_count).0,
+            shortcuts_no_copy: shortcut_tables(cfg!(target_os = "macos"), profile_count).1,
             mods: ModifiersState::empty(),
             pointer: Pointer::default(),
             tip_hidden: false,
@@ -1341,6 +1761,7 @@ impl App {
             pane_drag: None,
             pane_reveal: false,
             pane_dragging: false,
+            new_tab_button: None,
             drag_escape: false,
             bell: BellLimiter::default(),
             inbox: Inbox::new(),
@@ -1684,6 +2105,7 @@ impl App {
 
     /// Opens the settings page on `section` (the app menu's `About` opens the About section).
     fn open_page(&mut self, section: Section) {
+        self.flush_profile_name();
         self.menu = None;
         self.restart_notice = false;
         self.page = Some(PageState::new(section, &self.settings));
@@ -1693,6 +2115,7 @@ impl App {
 
     /// Leaves the settings page; the notice goes with it.
     fn close_page(&mut self) {
+        self.flush_profile_name();
         if self.page.take().is_some() {
             self.restart_notice = false;
             self.flush_settings(true);
@@ -1908,22 +2331,18 @@ impl App {
         self.request_redraw();
     }
 
-    /// A menu row was picked.
-    fn run_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
-        // A row picked from the pane's footer while the settings page covers the card (only the
-        // pane view opens a menu over it) leaves the page first, as a press on a tab row does
-        // (D31).
-        if !matches!(
-            action,
-            MenuAction::Settings
-                | MenuAction::About
-                | MenuAction::ShowSidePane
-                | MenuAction::HideSidePane
-        ) {
+    /// A menu row was picked; `at_end`: the menu's [`OpenMenu::at_end`] (only a picker's
+    /// `NewTabIn` reads it).
+    fn run_menu_action(&mut self, action: MenuAction, at_end: bool, event_loop: &ActiveEventLoop) {
+        // The one place the rule of [`menu_action_leaves_page`] is applied (it also saves a
+        // profile name still being typed).
+        if menu_action_leaves_page(action) {
             self.close_page();
         }
         match action {
-            MenuAction::NewTab => self.new_tab_request(),
+            MenuAction::NewTab => self.new_tab_request(NewTabSource::Menu),
+            MenuAction::NewTabIn(n) => self.new_tab_in_position_at(n, at_end),
+            MenuAction::NewProfile => self.open_profile_dialog(),
             MenuAction::Close => {
                 if let Some(id) = self.tabs.active() {
                     self.request_close(vec![id], event_loop);
@@ -1947,10 +2366,11 @@ impl App {
                 }
             }
             // A duplicate starts where the source tab is now (a new tab already does).
-            MenuAction::Duplicate => self.new_tab_request(),
+            MenuAction::Duplicate => self.new_tab_request(NewTabSource::Duplicate),
             MenuAction::CopyCwd => self.copy_cwd(),
             MenuAction::Settings => self.open_page(Section::General),
             MenuAction::About => self.open_page(Section::About),
+            MenuAction::ManageProfiles => self.open_page(Section::Profiles),
             MenuAction::ShowSidePane => self.set_pane_shown(true),
             MenuAction::HideSidePane => self.set_pane_shown(false),
             MenuAction::Copy => {
@@ -1969,6 +2389,7 @@ impl App {
             // Rows of a tab's or a group's menu only (`menus::tab_op`, `menus::group_op`, the
             // tab menu's submenu).
             MenuAction::AddToGroupMenu
+            | MenuAction::NewTabInProfileMenu
             | MenuAction::AddToNewGroup
             | MenuAction::AddToGroup(_)
             | MenuAction::RemoveFromGroup
@@ -2040,7 +2461,19 @@ impl App {
                 if self.tabs.group(g).is_some() {
                     // The new tab is what the user wants to see (D31).
                     self.close_page();
-                    self.new_tab_request_at(NewTabPlace::InGroup(g));
+                    self.new_tab_request_at(
+                        NewTabPlace::InGroup(g),
+                        profile_for_new_tab(NewTabSource::GroupHeader, &self.profiles, None),
+                    );
+                }
+            }
+            GroupOp::NewTabIn(g, position) => {
+                if self.tabs.group(g).is_some()
+                    && let Some(profile) = profile_at_position(&self.profiles, position)
+                {
+                    // The new tab is what the user wants to see (D31).
+                    self.close_page();
+                    self.new_tab_request_at(NewTabPlace::InGroup(g), profile);
                 }
             }
             GroupOp::SetCollapsed(g, collapsed) => {
@@ -2064,7 +2497,8 @@ impl App {
     fn apply_group_editor(&mut self, target: GroupTarget, name: String, color: GroupColor) {
         match target {
             GroupTarget::NewTab => {
-                self.new_tab_request_at(NewTabPlace::NewGroup { name, color });
+                let profile = profile_for_new_tab(NewTabSource::GroupEditor, &self.profiles, None);
+                self.new_tab_request_at(NewTabPlace::NewGroup { name, color }, profile);
             }
             GroupTarget::Tab(id) => {
                 if self.tabs.get(id).is_some() {
@@ -2096,16 +2530,315 @@ impl App {
         }
     }
 
+    /// What the Profiles page asked, in order (11.4).
+    fn on_profile_asks(&mut self, asks: &[ProfileAsk]) {
+        for ask in asks {
+            let persist = &self.persist;
+            let after = apply_profile_ask(
+                ask,
+                ProfileApply {
+                    profiles: &mut self.profiles,
+                    outcomes: &mut self.profile_outcomes,
+                    config_dir: self.config_dir.as_deref(),
+                    real: self.real.as_ref(),
+                    os: Os::HOST,
+                    save: &|p| persist.save_profiles(p),
+                    open: &|dir| links::open::open_dir(dir),
+                },
+            );
+            match after {
+                AfterAsk::Nothing => {}
+                AfterAsk::Changed => self.request_redraw(),
+                AfterAsk::Select(choice) => {
+                    if let Some(page) = &mut self.page {
+                        page.profiles.selected = choice;
+                    }
+                    self.request_redraw();
+                }
+                AfterAsk::NewDialog => self.open_profile_dialog(),
+                AfterAsk::ConfirmDelete(id) => self.ask_delete_profile(&id),
+                AfterAsk::RevealFailed => {
+                    let message = self.stack.as_ref().map(|s| {
+                        s.renderer
+                            .strings()
+                            .tr("profile.page.revealFailed")
+                            .to_owned()
+                    });
+                    if let Some(message) = message {
+                        self.toasts.push(
+                            ToastSpec::new(ToastKind::Warning, message),
+                            self.start.elapsed(),
+                        );
+                    }
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// The name the Profiles page's field holds is saved before the page goes (11.3).
+    fn flush_profile_name(&mut self) {
+        let ask = self
+            .page
+            .as_mut()
+            .and_then(|p| p.profiles.flush_name(&self.profiles));
+        if let Some(ask) = ask {
+            self.on_profile_asks(std::slice::from_ref(&ask));
+        }
+    }
+
     // ------------------------------------------------------------------------------- the tabs
 
-    /// A new tab was asked for, from the active tab ([`NewTabPlace::From`]).
-    fn new_tab_request(&mut self) {
-        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()));
+    /// The list of profiles changed (created, deleted): the shortcut tables follow its length. The
+    /// band and the OS title read the list at every frame, so a rename or a recolour shows at the
+    /// next one.
+    fn profiles_changed(&mut self) {
+        let (with_copy, without_copy) =
+            shortcut_tables(cfg!(target_os = "macos"), self.profiles.list.len());
+        self.shortcuts = with_copy;
+        self.shortcuts_no_copy = without_copy;
+        if self.menu.as_ref().is_some_and(|m| lists_profiles(m.kind)) {
+            self.menu = None;
+        }
+        self.request_redraw();
+    }
+
+    /// The New Profile dialog, over whatever is on screen: a fresh id is reserved in memory (no
+    /// directory, no list entry until the button). Nothing without a config directory or when the
+    /// OS gives no randomness.
+    fn open_profile_dialog(&mut self) {
+        let Some(config) = self.config_dir.as_deref() else {
+            return;
+        };
+        let id = match create::reserve_id(config, &self.profiles) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("luneterm: profile id: {:?}", e.kind());
+                return;
+            }
+        };
+        let sources = create::copy_sources(&self.profiles, self.real.as_ref());
+        self.modal = Some(ModalState::NewProfile {
+            draft: Box::new(Draft::new(id, &self.profiles, &sources)),
+            frames: 0,
+        });
+        self.request_redraw();
+    }
+
+    /// The dialog's button: `create`, then a tab in the new profile. On a failure the dialog
+    /// stays, with what went wrong.
+    fn confirm_profile(&mut self, mut draft: Box<Draft>, frames: u32) {
+        let Some(config) = self.config_dir.clone() else {
+            return;
+        };
+        let env = create::Env {
+            config_dir: &config,
+            real: self.real.as_ref(),
+            os: Os::HOST,
+        };
+        let persist = &self.persist;
+        let made = create::create(&mut self.profiles, &draft, &env, &mut |p| {
+            persist.save_profiles(p);
+        });
+        match made {
+            Ok(created) => {
+                self.profile_outcomes
+                    .insert(created.id.clone(), created.outcomes);
+                self.profiles_changed();
+                // The new tab is what the user wants to see (D31).
+                self.close_page();
+                self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), Some(created.id));
+            }
+            Err(failure) => {
+                draft.failure = Some(failure);
+                self.modal = Some(ModalState::NewProfile { draft, frames });
+            }
+        }
+    }
+
+    /// The one question before profile `id` is deleted (D12', 10.6): how many tabs close and the
+    /// home folder that is erased. Nothing for Default (not a `ProfileId`), a profile not listed
+    /// or one being deleted, and without a config directory or a window.
+    fn ask_delete_profile(&mut self, id: &ProfileId) {
+        let (Some(config), Some(stack)) = (self.config_dir.as_deref(), &self.stack) else {
+            return;
+        };
+        let Some(profile) = self.profiles.usable(id) else {
+            return;
+        };
+        let strings = stack.renderer.strings();
+        let tabs = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| t.profile() == Some(id))
+            .count();
+        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let real_home = self.real.as_ref().map(|r| r.home.as_path());
+        self.modal = Some(ModalState::DeleteProfile {
+            id: id.clone(),
+            title: delete::confirm_title(strings, &profile.name),
+            message: delete::confirm_message(strings, tabs, &config, id, real_home),
+        });
+        self.request_redraw();
+    }
+
+    /// The confirm of the delete question (10.4, UI step 1): refuse a Luneterm started inside the
+    /// profile at once; else mark it deleting, open a Default tab first when its tabs are all the
+    /// tabs, take its tabs out without a question and without `retire`, save the workspace, and
+    /// hand their sessions to the worker. The worker's messages come back as
+    /// [`UserEvent::ProfileDelete`].
+    fn begin_delete_profile(&mut self, id: &ProfileId, event_loop: &ActiveEventLoop) {
+        let Some(config) = self.config_dir.as_deref() else {
+            return;
+        };
+        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let Some(name) = self.profiles.get(id).map(|p| p.name.clone()) else {
+            return;
+        };
+        let tabs: Vec<(TabId, Option<&ProfileId>)> = self
+            .tabs
+            .iter()
+            .map(|(t, tab)| (t, tab.profile()))
+            .collect();
+        let plan = delete::begin(&mut self.profiles, id, &tabs, &config, self.real.as_ref());
+        let (close, open_default) = match plan {
+            delete::Begin::Nothing => return,
+            delete::Begin::Refused(why) => {
+                let message = self.stack.as_ref().map(|stack| {
+                    delete::not_deleted_notice(stack.renderer.strings(), &name, why, false)
+                });
+                if let Some(message) = message {
+                    self.toasts.push(
+                        ToastSpec::new(ToastKind::Warning, message),
+                        self.start.elapsed(),
+                    );
+                }
+                self.request_redraw();
+                return;
+            }
+            delete::Begin::Go {
+                close,
+                open_default,
+            } => (close, open_default),
+        };
+        // A new tab waiting for its directory check in this profile is not opened.
+        if self
+            .pending_new
+            .as_ref()
+            .is_some_and(|(_, _, p)| p.as_ref() == Some(id))
+        {
+            self.pending_new = None;
+        }
+        let before = self.tabs.active();
+        if open_default {
+            // The app stays: its last tabs are the profile's.
+            self.open_tab(None, None, &NewTabPlace::From(before), None);
+        }
+        let mut sessions = Vec::new();
+        for tab_id in &close {
+            if let Some(tab) = take_tab(&mut self.tabs, &mut self.guard, *tab_id)
+                && let Some(session) = tab.session
+            {
+                sessions.push(session);
+            }
+        }
+        if self.tabs.is_empty() {
+            // No Default tab could be opened (no window): the app leaves, the worker still runs
+            // until the process ends; nothing on disk changes before the children are seen gone.
+            event_loop.exit();
+        } else {
+            self.drop_overlays_of_gone_tabs();
+            self.active_changed(before);
+        }
+        self.workspace_changed(true);
+        self.flush_workspace(true);
+        let job = delete::Job {
+            config_dir: config,
+            id: id.clone(),
+            name: name.clone(),
+            real: self.real.clone(),
+            sessions,
+        };
+        let proxy = self.proxy.clone();
+        if let Err(e) = delete::spawn(job, move |m| {
+            let _ = proxy.send_event(UserEvent::ProfileDelete(m));
+        }) {
+            eprintln!("luneterm: profile delete thread: {:?}", e.kind());
+            let message = delete::Message::Done {
+                id: id.clone(),
+                name,
+                tabs_closed: !close.is_empty(),
+                done: delete::Done::NotDeleted(delete::NotDeleted::Io(e.kind())),
+            };
+            self.on_profile_delete(&message);
+        }
+        self.request_redraw();
+    }
+
+    /// A message of the delete's worker (10.4, UI steps 4 and 6): the commit takes the profile
+    /// out of the list and saves it; the end clears the mark and says what went wrong, if anything.
+    fn on_profile_delete(&mut self, message: &delete::Message) {
+        if let Some(page) = &mut self.page {
+            // Before the commit takes the profile out of the list (11.3a).
+            move_selection_on_commit(&mut page.profiles.selected, &self.profiles, message);
+        }
+        let strings = match &self.stack {
+            Some(stack) => stack.renderer.strings().clone(),
+            None => crate::strings::english(),
+        };
+        let real_home = self.real.as_ref().map(|r| r.home.clone());
+        match delete::on_message(&mut self.profiles, message, &strings, real_home.as_deref()) {
+            delete::Effect::Save => {
+                if let delete::Message::Committed(id) = message {
+                    self.profile_outcomes.remove(id);
+                }
+                self.persist.save_profiles(&self.profiles);
+                self.profiles_changed();
+            }
+            delete::Effect::Notice(text) => {
+                self.toasts.push(
+                    ToastSpec::new(ToastKind::Warning, text),
+                    self.start.elapsed(),
+                );
+                self.request_redraw();
+            }
+            delete::Effect::Nothing => self.request_redraw(),
+        }
+    }
+
+    /// A new tab was asked for by `source`, from the active tab ([`NewTabPlace::From`]); its
+    /// profile follows from the source ([`profile_for_new_tab`]).
+    fn new_tab_request(&mut self, source: NewTabSource) {
+        let active = self.tabs.active_item().and_then(|t| t.profile());
+        let profile = profile_for_new_tab(source, &self.profiles, active);
+        self.new_tab_request_at(NewTabPlace::From(self.tabs.active()), profile);
+    }
+
+    /// A tab in the profile at `position` (1 is Default, the list follows), where a plain new tab
+    /// would go. A position with no profile does nothing.
+    fn new_tab_in_position(&mut self, position: usize) {
+        self.new_tab_in_position_at(position, false);
+    }
+
+    /// [`Self::new_tab_in_position`], at the end in no group when `at_end` (the pane footer's
+    /// picker), else after the active tab.
+    fn new_tab_in_position_at(&mut self, position: usize, at_end: bool) {
+        if let Some(profile) = profile_at_position(&self.profiles, position) {
+            self.new_tab_request_at(picker_pick_place(at_end, self.tabs.active()), profile);
+        }
+    }
+
+    /// Opens the New Tab picker ([`picker_menu`]); `at_end`: see [`OpenMenu::at_end`].
+    fn open_picker(&mut self, pane: bool, place: MenuPlace, group: Option<GroupId>, at_end: bool) {
+        if let Some(menu) = picker_menu(&self.tabs, &self.profiles, pane, place, group, at_end) {
+            self.menu = Some(menu);
+            self.request_redraw();
+        }
     }
 
     /// A new tab was asked for, to go to `place`: in the active tab's directory when the shell
     /// reported one that checks out (off the UI thread, [`CwdCheck`]), else in the default one.
-    fn new_tab_request_at(&mut self, place: NewTabPlace) {
+    fn new_tab_request_at(&mut self, place: NewTabPlace, profile: Option<ProfileId>) {
         if self.pending_new.is_some() || self.win.is_none() {
             return;
         }
@@ -2125,14 +2858,14 @@ impl App {
         });
         match check {
             Some(check) => {
-                self.pending_new = Some((check, place));
+                self.pending_new = Some((check, place, profile));
                 // The check's timeout reaches the event loop only through a frame's
                 // `pending_flow`: every new-tab path (the strip, the menu and the shortcut) asks
                 // for one, or a worker hung in `stat` would wake nothing.
                 self.request_redraw();
             }
             None => {
-                self.open_tab(None, None, &place);
+                self.open_tab(None, None, &place, profile);
                 self.workspace_changed(true);
             }
         }
@@ -2142,15 +2875,17 @@ impl App {
     /// end, a new one where `place` says (D22). On failure the tab's grid tells why (D12) and it
     /// can be closed.
     /// `restored` is the saved tab this one comes back as: its launch directory and its name.
-    /// The tab's id, or `None` when none was made (no window yet).
+    /// The tab's id, or `None` when none was made (no window yet). `profile` is the profile it
+    /// runs in (`None`: Default); a restored tab's is its own.
     fn open_tab(
         &mut self,
         dir: Option<PathBuf>,
         restored: Option<&TabState>,
         place: &NewTabPlace,
+        profile: Option<ProfileId>,
     ) -> Option<TabId> {
         // A shell is never refused (only a program is).
-        let Some(Ok(tab)) = self.new_tab(dir, restored, None) else {
+        let Some(Ok(tab)) = self.new_tab(dir, restored, None, profile) else {
             return None;
         };
         let failed = tab.failure.is_some();
@@ -2169,7 +2904,8 @@ impl App {
     }
 
     /// A tab with its child started at the window's grid size, not yet in the list: the user's
-    /// shell, or `program` (a control tab's). `None` without a window; a refused program starts
+    /// shell, or `program` (a control tab's). `profile` is where a shell runs (`None`: Default; a
+    /// program tab never has one, D16). `None` without a window; a refused program starts
     /// nothing. A child that fails to start leaves the tab with its failure (D12). The child is
     /// told the id [`TabSet::next_id`] gives, so the caller adds the tab before any other.
     fn new_tab(
@@ -2177,6 +2913,7 @@ impl App {
         dir: Option<PathBuf>,
         restored: Option<&TabState>,
         program: Option<&ProgramSpec>,
+        profile: Option<ProfileId>,
     ) -> Option<Result<Tab, Refused>> {
         let (Some(win), Some(stack)) = (&self.win, &mut self.stack) else {
             return None;
@@ -2187,7 +2924,8 @@ impl App {
         let geometry = stack.renderer.place(logical, scale).geometry();
         let adapter = stack.renderer.gpu.adapter.get_info();
 
-        let mut tab = Tab::empty(palettes::theme_of(&self.settings.palette));
+        let profile = profile.filter(|_| program.is_none());
+        let mut tab = Tab::empty_in(palettes::theme_of(&self.settings.palette), profile.clone());
         tab.focused = self.focused;
         tab.launch_dir = match restored {
             Some(saved) => saved.working_directory.clone(),
@@ -2207,26 +2945,68 @@ impl App {
         }
         // The shell (and conhost on Windows) is created unthrottled: the idle class is inherited.
         let tab_env = spawn::tab_env(&self.bin, &self.instance, self.tabs.next_id());
+        // `prepare` and `reconcile` run here on the UI thread, beside the spawn (6.4a): a restore
+        // batch brings one profile in line once.
+        let reconcile = profile.as_ref().is_some_and(|id| self.batch.needed(id));
+        // A profile being deleted is as good as gone: no spawn (D20).
+        let listed = profile.as_ref().map(|id| self.profiles.usable(id));
+        let real = self.real.as_ref();
         let settings = &self.settings;
         let config_dir = self.config_dir.as_deref();
-        let launched = self.efficiency.lifted(Instant::now(), || match program {
-            None => spawn::launch_with(
-                &PortablePtyBackend,
-                settings,
-                geometry.pty_size(),
-                dir.as_deref(),
-                config_dir,
-                &tab_env,
-            )
-            .map_err(ProgramFailure::Spawn),
-            Some(spec) => spawn::launch_program(
-                &PortablePtyBackend,
-                settings,
-                geometry.pty_size(),
-                spec,
-                &tab_env,
+        let (launched, outcomes) = self.efficiency.lifted(Instant::now(), || match program {
+            None => match (listed, config_dir) {
+                (None, _) => (
+                    spawn::launch_with(
+                        &PortablePtyBackend,
+                        settings,
+                        geometry.pty_size(),
+                        dir.as_deref(),
+                        config_dir,
+                        &tab_env,
+                        None,
+                    )
+                    .map_err(ProgramFailure::Spawn),
+                    None,
+                ),
+                (Some(Some(profile)), Some(config)) => {
+                    let start = ProfileStart {
+                        profile,
+                        real,
+                        reconcile,
+                    };
+                    let (launched, outcomes) = spawn::launch_in_profile(
+                        &PortablePtyBackend,
+                        settings,
+                        geometry.pty_size(),
+                        dir.as_deref(),
+                        config,
+                        &tab_env,
+                        &start,
+                    );
+                    (launched.map_err(ProgramFailure::Spawn), outcomes)
+                }
+                // Fail closed (D20): a profile that is not listed (deleted since), or no config
+                // directory to keep a home in, is no spawn.
+                (Some(_), _) => (
+                    Err(ProgramFailure::Spawn(spawn::profile_unavailable())),
+                    None,
+                ),
+            },
+            Some(spec) => (
+                spawn::launch_program(
+                    &PortablePtyBackend,
+                    settings,
+                    geometry.pty_size(),
+                    spec,
+                    &tab_env,
+                    None,
+                ),
+                None,
             ),
         });
+        if let (Some(id), Some(outcomes)) = (&profile, outcomes) {
+            self.profile_outcomes.insert(id.clone(), outcomes);
+        }
         match launched {
             Err(ProgramFailure::Refused(refused)) => return Some(Err(refused)),
             Err(ProgramFailure::Spawn(failure)) => {
@@ -2299,9 +3079,10 @@ impl App {
     /// restore, one tab.
     fn start_tabs(&mut self) {
         let Some(workspace) = self.startup_workspace.take() else {
-            self.open_tab(None, None, &NewTabPlace::From(None));
+            self.open_tab(None, None, &NewTabPlace::From(None), None);
             return;
         };
+        // A tab of a profile that is not listed is already gone from it (`Persist::load`, D7).
         let saved = workspace.tabs.clone();
         let (tx, rx) = mpsc::channel();
         let checked = saved.clone();
@@ -2316,11 +3097,16 @@ impl App {
             .unwrap_or_else(|| vec![None; saved.len()]);
         // Restoring a workspace is a batch of programmatic switches: none of them fades.
         self.restoring = true;
+        self.batch.begin();
         let ids: Vec<Option<TabId>> = saved
             .iter()
             .zip(dirs)
-            .map(|(state, dir)| self.open_tab(dir, Some(state), &NewTabPlace::From(None)))
+            .map(|(state, dir)| {
+                let profile = state.profile.as_deref().and_then(ProfileId::parse);
+                self.open_tab(dir, Some(state), &NewTabPlace::From(None), profile)
+            })
             .collect();
+        self.batch.end();
         let before = self.tabs.active();
         restore_layout(&mut self.tabs, &ids, &workspace);
         self.active_changed(before);
@@ -2586,7 +3372,7 @@ impl App {
             argv: spec.argv.clone(),
         });
         let refused = |code: Code, reason: &str| Err(Reply::new(code, reason));
-        match self.new_tab(Some(spec.cwd.clone()), None, program.as_ref()) {
+        match self.new_tab(Some(spec.cwd.clone()), None, program.as_ref(), None) {
             None => refused(Code::Failed, "Luneterm is starting"),
             Some(Err(Refused::BatchFile)) => refused(
                 Code::Usage,
@@ -2634,7 +3420,7 @@ impl App {
                 self.workspace_changed(true);
             }
             TabEvent::Close(key) => self.request_close(vec![key.0], event_loop),
-            TabEvent::New => self.new_tab_request(),
+            TabEvent::New => self.new_tab_request(NewTabSource::Strip),
             TabEvent::Reorder { from, to } => {
                 self.tabs.reorder_bar(from, to);
                 self.workspace_changed(true);
@@ -2668,12 +3454,20 @@ impl App {
             PaneEvent::NewTabIn(g) => self.run_group_op(GroupOp::NewTab(g)),
             PaneEvent::NewTab => {
                 self.close_page();
-                self.new_tab_request_at(NewTabPlace::From(None));
+                let profile = profile_for_new_tab(NewTabSource::PaneFooter, &self.profiles, None);
+                self.new_tab_request_at(NewTabPlace::From(None), profile);
             }
             PaneEvent::GroupMenu { id, at } => {
                 if let Some(menu) = group_menu(&self.tabs, id, at) {
                     self.menu = Some(menu);
                 }
+            }
+            // The footer's picker places a pick as the footer's button does.
+            PaneEvent::ProfileMenu(at) => {
+                self.open_picker(true, split_button::menu_place(at, true), None, true);
+            }
+            PaneEvent::GroupProfileMenu { id, at } => {
+                self.open_picker(true, MenuPlace::At(at), Some(id), false);
             }
             // Reported by every frame of a drag: `redraw` reads it, and it asks for no frame.
             PaneEvent::Dragging => return,
@@ -2716,7 +3510,7 @@ impl App {
             Some(TabOp::ActivateThen(id, action)) => {
                 self.tabs.activate(id);
                 self.active_changed(before);
-                self.run_menu_action(action, event_loop);
+                self.run_menu_action(action, false, event_loop);
             }
             Some(TabOp::AddToNewGroup(id)) => self.open_group_editor(GroupTarget::Tab(id)),
             Some(TabOp::AddToGroup(id, g)) => {
@@ -2753,7 +3547,14 @@ impl App {
                 }
             }
             AppCommand::Scroll(scroll) => self.send(Command::Scroll(scroll)),
-            AppCommand::NewTab => self.new_tab_request(),
+            AppCommand::NewTab => self.new_tab_request(NewTabSource::Shortcut),
+            AppCommand::NewTabInProfile(n) => self.new_tab_in_position(n),
+            // At the New Tab button of the view, as the last frame drew it.
+            AppCommand::ProfileMenu => {
+                if let Some((pane, at)) = self.new_tab_button {
+                    self.open_picker(pane, split_button::menu_place(at, pane), None, false);
+                }
+            }
             AppCommand::CloseTab => {
                 if let Some(id) = self.tabs.active() {
                     self.request_close(vec![id], event_loop);
@@ -2791,9 +3592,22 @@ impl App {
         {
             return;
         }
+        // The profile dialog never takes a name that cannot be used either.
+        if out.confirmed
+            && let Some(ModalState::NewProfile { draft, .. }) = &self.modal
+            && self.profiles.valid_name(&draft.name, None).is_err()
+        {
+            return;
+        }
         let modal = self.modal.take();
         if out.confirmed {
             match modal {
+                Some(ModalState::NewProfile { draft, frames }) => {
+                    self.confirm_profile(draft, frames);
+                }
+                Some(ModalState::DeleteProfile { id, .. }) => {
+                    self.begin_delete_profile(&id, event_loop);
+                }
                 Some(ModalState::Confirm { ids, dont_ask, .. }) => {
                     if dont_ask {
                         self.settings.confirm_close = false;
@@ -2922,11 +3736,11 @@ impl App {
         let done = self
             .pending_new
             .as_ref()
-            .map(|(c, _)| c.poll(Instant::now()));
+            .map(|(c, _, _)| c.poll(Instant::now()));
         if let Some(CwdState::Done(dir)) = done
-            && let Some((_, place)) = self.pending_new.take()
+            && let Some((_, place, profile)) = self.pending_new.take()
         {
-            self.open_tab(dir, None, &place);
+            self.open_tab(dir, None, &place, profile);
             self.workspace_changed(true);
             worth_a_frame = true;
         }
@@ -3169,7 +3983,7 @@ impl App {
         let check = self
             .pending_new
             .as_ref()
-            .map_or(ControlFlow::Wait, |(c, _)| {
+            .map_or(ControlFlow::Wait, |(c, _, _)| {
                 ControlFlow::WaitUntil(c.deadline())
             });
         // The workspace write waits for its debounce.
@@ -3331,6 +4145,11 @@ impl App {
                 (id, t.strip_title().to_owned(), t.progress_tone(), attention)
             })
             .collect();
+        // Each profile as listed now, so a rename or a recolour shows at this frame.
+        let profile_of = |id: TabId| {
+            let profile = self.tabs.get(id)?.profile()?;
+            self.profiles.get(profile).map(shell::BandProfile::of)
+        };
         let strip: Vec<StripTab<'_>> = titles
             .iter()
             .map(|(id, title, progress, attention)| StripTab {
@@ -3338,13 +4157,15 @@ impl App {
                 title,
                 progress: *progress,
                 attention: *attention,
+                profile: profile_of(*id),
             })
             .collect();
-        let pane_rows = if placed.layout.pane.is_some() {
+        let mut pane_rows = if placed.layout.pane.is_some() {
             pane::rows(&self.tabs, &strip)
         } else {
             Vec::new()
         };
+        pane::set_profiles(&mut pane_rows, profile_of);
         if let Some(t) = &mut self.trace {
             t.frame.slot0 = active_tab;
         }
@@ -3353,10 +4174,16 @@ impl App {
             .active_item()
             .and_then(|t| t.label())
             .map(str::to_owned);
-        let os_title = label.as_deref().unwrap_or(DEFAULT_TITLE);
+        // The active tab's profile as listed now, so a rename or a recolour shows at this frame.
+        let profile = self
+            .tabs
+            .active_item()
+            .and_then(|t| t.profile())
+            .and_then(|id| self.profiles.get(id));
+        let os_title = os_title_of(label.as_deref(), profile.map(|p| p.name.as_str()));
         if self.window_title != os_title {
-            self.window_title = os_title.to_owned();
-            win.window.set_title(os_title);
+            self.window_title.clone_from(&os_title);
+            win.window.set_title(&os_title);
         }
         let group_taken = match &self.modal {
             Some(ModalState::GroupEditor { target, .. }) => {
@@ -3365,14 +4192,64 @@ impl App {
             _ => Vec::new(),
         };
         let close_group_title = stack.renderer.strings().tr("group.close.title").to_owned();
+        let delete_confirm = delete::confirm_button(stack.renderer.strings()).to_owned();
+        // What the New Profile dialog lists: "Copy from"'s sources, and where the new home is.
+        let (profile_sources, profile_home) = match &self.modal {
+            Some(ModalState::NewProfile { draft, .. }) => {
+                let default_name = stack.renderer.strings().tr("profile.default").to_owned();
+                let sources: Vec<(Choice, String)> =
+                    create::copy_sources(&self.profiles, self.real.as_ref())
+                        .into_iter()
+                        .filter_map(|c| match &c {
+                            Choice::Default => Some((c, default_name.clone())),
+                            Choice::Profile(id) => {
+                                let name = self.profiles.get(id)?.name.clone();
+                                Some((c, name))
+                            }
+                        })
+                        .collect();
+                let home = self
+                    .config_dir
+                    .as_deref()
+                    .map(|config| {
+                        let config = std::path::absolute(config).unwrap_or_else(|_| config.into());
+                        create::tilde(
+                            &profiles::home_dir(&config, &draft.id),
+                            self.real.as_ref().map(|r| r.home.as_path()),
+                        )
+                    })
+                    .unwrap_or_default();
+                (sources, home)
+            }
+            _ => (Vec::new(), String::new()),
+        };
         let look = self.settings.theme;
         let modal = match &mut self.modal {
+            Some(ModalState::NewProfile { draft, frames }) => {
+                let focus = *frames == 1;
+                *frames = frames.saturating_add(1);
+                Some(Modal::NewProfile(ProfileForm {
+                    draft,
+                    profiles: &self.profiles,
+                    sources: &profile_sources,
+                    os: Os::HOST,
+                    home: &profile_home,
+                    focus,
+                }))
+            }
             Some(ModalState::Confirm {
                 message, dont_ask, ..
             }) => Some(Modal::Confirm {
                 title: shell::CLOSE_SESSION_TITLE,
                 message,
+                confirm: "Close",
                 dont_ask: Some(dont_ask),
+            }),
+            Some(ModalState::DeleteProfile { title, message, .. }) => Some(Modal::Confirm {
+                title,
+                message,
+                confirm: &delete_confirm,
+                dont_ask: None,
             }),
             Some(ModalState::Rename { text, frames, .. }) => {
                 let focus = *frames == 1;
@@ -3399,6 +4276,7 @@ impl App {
             Some(ModalState::CloseGroup { message, .. }) => Some(Modal::Confirm {
                 title: &close_group_title,
                 message,
+                confirm: "Close",
                 dont_ask: None,
             }),
             None => None,
@@ -3442,7 +4320,13 @@ impl App {
         };
         let inbox_name = shell::inbox_button_name(&inbox_list_name, inbox_unread);
         let menu_model = self.menu.as_ref().map(|m| {
-            let model = MenuModel::with_groups(m.kind, &m.groups, stack.renderer.strings(), macos);
+            let model = MenuModel::for_menu(
+                m.kind,
+                &m.groups,
+                &m.profiles,
+                stack.renderer.strings(),
+                macos,
+            );
             (m.clone(), model)
         });
         let menu_name = menu_model
@@ -3511,8 +4395,14 @@ impl App {
         );
         let content = Content {
             title: label.as_deref(),
+            profile: profile.map(shell::BandProfile::of),
             tabs: &strip,
             active_tab,
+            new_tab_arrow: new_tab_arrow(
+                self.menu.as_ref(),
+                &self.profiles,
+                placed.layout.pane.is_some(),
+            ),
             pane_list: placed.layout.pane.map(|_| PaneList {
                 rows: &pane_rows,
                 look,
@@ -3547,6 +4437,13 @@ impl App {
                 restart: self.restart_notice,
                 focused: input.focused,
                 system_fonts: &stack.system_fonts,
+                profiles: ProfilesView {
+                    list: &self.profiles,
+                    outcomes: &self.profile_outcomes,
+                    config_dir: self.config_dir.as_deref(),
+                    real: self.real.as_ref(),
+                    os: Os::HOST,
+                },
             }),
             menu: menu_model.as_ref().map(|(m, model)| MenusDraw {
                 menu: MenuDraw::of(model, m.place, menu_name.as_deref().unwrap_or("")),
@@ -3585,6 +4482,10 @@ impl App {
         let (page_out, menus_out, overflow) = (drawn.page, drawn.menus, drawn.overflow);
         let (inbox_clicked, inbox_out) = (drawn.inbox_clicked, drawn.inbox);
         let tab_context = drawn.tab_context;
+        let strip_menu = drawn.strip_menu;
+        self.new_tab_button = drawn
+            .new_tab_button
+            .map(|at| (placed.layout.pane.is_some(), at));
         let (pane_toggle, pane_edge) = (drawn.pane_toggle, drawn.pane_edge);
         let pane_events = drawn.pane_events;
         self.pane_dragging = pane_events.contains(&PaneEvent::Dragging);
@@ -3652,6 +4553,8 @@ impl App {
             self.apply_settings(edited);
         }
         if let Some(out) = page_out {
+            // First: leaving the page below would drop what the frame asked of it.
+            self.on_profile_asks(&out.profiles);
             if let Some(ask) = out.update {
                 self.on_update_ask(ask);
             }
@@ -3659,7 +4562,7 @@ impl App {
                 self.close_page();
             } else if out.restart_action {
                 self.close_page();
-                self.new_tab_request();
+                self.new_tab_request(NewTabSource::UpdateRestart);
             }
         }
         // After the page's edits, which were made from the settings as the frame began.
@@ -3690,11 +4593,14 @@ impl App {
                 MenuStep::Close(action) => {
                     self.menu = None;
                     if let Some(action) = action {
-                        let own = open.groups.own;
-                        match (own.and_then(|g| menus::group_op(action, g)), open.tab) {
-                            (Some(op), _) => self.run_group_op(op),
-                            (None, Some(tab)) => self.run_tab_menu_action(action, tab, event_loop),
-                            (None, None) => self.run_menu_action(action, event_loop),
+                        match menu_pick(open, action) {
+                            MenuPick::Group(op) => self.run_group_op(op),
+                            MenuPick::Tab(action, tab) => {
+                                self.run_tab_menu_action(action, tab, event_loop);
+                            }
+                            MenuPick::App { action, at_end } => {
+                                self.run_menu_action(action, at_end, event_loop);
+                            }
                         }
                     }
                 }
@@ -3722,9 +4628,14 @@ impl App {
                 place: MenuPlace::At(ctx.at),
                 tab: Some(ctx.id),
                 groups: menu_groups(&self.tabs, self.tabs.group_of(ctx.id)),
+                profiles: MenuProfiles::default(),
                 sub: None,
+                at_end: false,
             });
             self.request_redraw();
+        }
+        if let Some(at) = strip_menu {
+            self.open_picker(false, split_button::menu_place(at, false), None, false);
         }
         if let Some(rect) = overflow {
             // From the strip's `⋯` it hangs below; from the pane's footer it opens upward (D28).
@@ -3745,7 +4656,9 @@ impl App {
                 },
                 tab: None,
                 groups: MenuGroups::default(),
+                profiles: MenuProfiles::of(&self.profiles),
                 sub: None,
+                at_end: false,
             });
             self.request_redraw();
         }
@@ -4075,7 +4988,9 @@ impl App {
                 place: MenuPlace::At(pos),
                 tab: None,
                 groups: MenuGroups::default(),
+                profiles: MenuProfiles::default(),
                 sub: None,
+                at_end: false,
             });
             self.request_redraw();
             return;
@@ -4275,16 +5190,18 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Wake
             | UserEvent::Update(_)
             | UserEvent::UpdateRestart
-            | UserEvent::Control(_) => Callback::Wake,
+            | UserEvent::Control(_)
+            | UserEvent::ProfileDelete(_) => Callback::Wake,
             UserEvent::TraceSwitch(_) => Callback::Auto,
         };
         self.efficiency.tick(Instant::now());
         self.urgent_scope = pacing::is_urgent(match event {
             UserEvent::Wake => EventKind::Wake,
             UserEvent::TraceSwitch(_) => EventKind::TraceSwitch,
-            UserEvent::Update(_) | UserEvent::UpdateRestart | UserEvent::Control(_) => {
-                EventKind::Other
-            }
+            UserEvent::Update(_)
+            | UserEvent::UpdateRestart
+            | UserEvent::Control(_)
+            | UserEvent::ProfileDelete(_) => EventKind::Other,
         });
         self.user_event_inner(event_loop, event);
         self.urgent_scope = false;
@@ -4332,6 +5249,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // A profile name still being typed in Settings is saved as leaving the page saves it.
+        self.flush_profile_name();
         // An update check or download in flight stops now; the worker is waited for last.
         self.update.cancel();
         // The saves below must not run at the idle class (Windows) while the window is in the
@@ -4382,6 +5301,7 @@ impl App {
             }
             UserEvent::Update(state) => self.on_update_state(state),
             UserEvent::Control(call) => self.control(call, event_loop),
+            UserEvent::ProfileDelete(message) => self.on_profile_delete(&message),
             UserEvent::UpdateRestart => {
                 // The normal quit: `exiting` saves the workspace and settings and ends the
                 // sessions; the runtime applies the update once this process is gone.
@@ -5027,6 +5947,108 @@ mod tests {
     use super::*;
     use crate::groups::{Group, GroupColor};
     use lune_vt::TerminalMouseEventType;
+
+    fn listed(names: &[(&str, &str)]) -> Profiles {
+        let mut profiles = Profiles::default();
+        for (id, name) in names {
+            profiles
+                .create(
+                    ProfileId::parse(id).expect("id"),
+                    name,
+                    crate::profiles::ProfileColor::Blue,
+                    crate::profiles::Share::recommended(),
+                )
+                .expect("create");
+        }
+        profiles
+    }
+
+    /// 8.1: every way of asking for a plain new tab goes through [`profile_for_new_tab`], which
+    /// gives the "Use for new tabs" profile while it is listed; Duplicate keeps the source tab's.
+    #[test]
+    fn every_caller_of_a_new_tab_gets_the_new_tab_profile_and_duplicate_keeps_its_own() {
+        let work = ProfileId::parse("p7k2m").expect("id");
+        let play = ProfileId::parse("q8r3n").expect("id");
+        let mut profiles = listed(&[("p7k2m", "Work"), ("q8r3n", "Play")]);
+        // None marked: Default for every caller; Duplicate of a profile tab stays in it.
+        for source in NewTabSource::ALL {
+            let got = profile_for_new_tab(source, &profiles, Some(&play));
+            let want = (source == NewTabSource::Duplicate).then(|| play.clone());
+            assert_eq!(got, want, "{source:?}, none marked");
+        }
+        assert!(profiles.set_new_tab(Some(&work)));
+        for source in NewTabSource::ALL {
+            let got = profile_for_new_tab(source, &profiles, Some(&play));
+            let want = if source == NewTabSource::Duplicate {
+                &play
+            } else {
+                &work
+            };
+            assert_eq!(got.as_ref(), Some(want), "{source:?}, Work marked");
+            // A Default tab duplicates to Default, whatever is marked.
+            let from_default = profile_for_new_tab(source, &profiles, None);
+            assert_eq!(
+                from_default,
+                (source != NewTabSource::Duplicate).then(|| work.clone()),
+                "{source:?} from a Default tab"
+            );
+        }
+        // A mark that is no longer listed is Default, not the stale id.
+        profiles.new_tab = Some(ProfileId::parse("zzzzz").expect("id"));
+        for source in NewTabSource::ALL {
+            assert_eq!(
+                profile_for_new_tab(source, &profiles, None),
+                None,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_os_title_names_the_profile_after_the_label() {
+        assert_eq!(os_title_of(Some("zsh"), None), "zsh");
+        assert_eq!(os_title_of(None, None), DEFAULT_TITLE);
+        assert_eq!(os_title_of(Some("zsh"), Some("Work")), "zsh \u{b7} Work");
+        assert_eq!(
+            os_title_of(None, Some("Work")),
+            format!("{DEFAULT_TITLE} \u{b7} Work")
+        );
+    }
+
+    #[test]
+    fn the_tables_bind_the_profile_keys_only_while_a_profile_exists() {
+        for macos in [true, false] {
+            let (none, none_no_copy) = shortcut_tables(macos, 0);
+            let (two, two_no_copy) = shortcut_tables(macos, 2);
+            for table in [&none, &none_no_copy] {
+                // The picker's chord alone does not wait for a profile on macOS.
+                assert_eq!(table.binds(AppCommand::ProfileMenu), macos);
+                assert!(!table.binds(AppCommand::NewTabInProfile(1)));
+            }
+            for table in [&two, &two_no_copy] {
+                assert!(table.binds(AppCommand::ProfileMenu));
+                assert!(table.binds(AppCommand::NewTabInProfile(3)));
+                assert!(!table.binds(AppCommand::NewTabInProfile(4)));
+            }
+            assert!(two.binds(AppCommand::Copy) && !two_no_copy.binds(AppCommand::Copy));
+        }
+    }
+
+    #[test]
+    fn a_restore_of_three_tabs_of_one_profile_reconciles_it_once() {
+        let a = ProfileId::parse("p7k2m").expect("id");
+        let b = ProfileId::parse("q8r3n").expect("id");
+        let mut batch = ReconcileBatch::default();
+        // Outside a batch (an interactive tab, a toggle) it is needed every time.
+        assert!(batch.needed(&a) && batch.needed(&a));
+        batch.begin();
+        let restored = [&a, &a, &b, &a];
+        let reconciled = restored.iter().filter(|id| batch.needed(id)).count();
+        assert_eq!(reconciled, 2, "once per profile, not once per tab");
+        batch.end();
+        // The batch is over: the next tab reconciles again.
+        assert!(batch.needed(&a));
+    }
 
     /// One frame of the app's loop as the trace sees it: begun, its input taken, drawn with
     /// `slot0` active, presented, done.
@@ -6078,6 +7100,93 @@ mod tests {
         assert!(s.group(a).is_some_and(|g| g.collapsed));
     }
 
+    /// A pick in the pane footer's picker lands where the footer's own button puts a tab (the end,
+    /// in no group); the strip's and the shortcut's pickers keep "after the active tab".
+    #[test]
+    fn the_footer_pickers_pick_goes_where_the_footer_button_puts_a_tab() {
+        for at_end in [true, false] {
+            let (mut s, ids) = tab_set(".aa.");
+            s.activate(ids[1]);
+            let place = picker_pick_place(at_end, s.active());
+            let new = place_new_tab(&mut s, (), &place);
+            if at_end {
+                assert_eq!(picture(&s), ".aa..");
+                assert_eq!(s.group_of(new), None);
+            } else {
+                assert_eq!(picture(&s), ".aaa.");
+                assert_eq!(s.group_of(new), Some(group(&s, "a")));
+            }
+        }
+        // Only a picker opened so is marked so.
+        let (s, _) = tab_set(".a");
+        let profiles = Profiles::default();
+        let place = MenuPlace::At((0.0, 0.0));
+        let menu = picker_menu(&s, &profiles, true, place, None, false).expect("menu");
+        assert!(!menu.at_end);
+        let footer = picker_menu(&s, &profiles, true, place, None, true).expect("menu");
+        assert!(footer.at_end);
+    }
+
+    /// F13: a pick in the pane footer's picker (the arrow and the right-click) runs as an app
+    /// menu row, through `run_menu_action`, which leaves the settings page and saves a name
+    /// still being typed before the tab opens; the place of the footer's button goes with it. A
+    /// card's picker runs the group's entry, whose own arm leaves the page.
+    #[test]
+    fn every_pick_of_a_tab_from_a_picker_runs_where_the_settings_page_is_left() {
+        let (s, _) = tab_set(".ab");
+        let a = group(&s, "a");
+        let (profiles, ..) = two_for_the_picker();
+        let place = MenuPlace::At((0.0, 0.0));
+        let footer = picker_menu(&s, &profiles, true, place, None, true).expect("footer");
+        let strip = picker_menu(&s, &profiles, false, place, None, false).expect("strip");
+        let card = picker_menu(&s, &profiles, true, place, Some(a), false).expect("card");
+        for n in 1..=3 {
+            let action = MenuAction::NewTabIn(n);
+            assert!(menu_action_leaves_page(action), "{action:?}");
+            assert_eq!(
+                menu_pick(&footer, action),
+                MenuPick::App {
+                    action,
+                    at_end: true
+                },
+                "the footer's picker"
+            );
+            assert_eq!(
+                menu_pick(&strip, action),
+                MenuPick::App {
+                    action,
+                    at_end: false
+                },
+                "the strip's picker"
+            );
+            assert_eq!(
+                menu_pick(&card, action),
+                MenuPick::Group(GroupOp::NewTabIn(a, n)),
+                "a card's picker"
+            );
+        }
+        // The plain New Tab row leaves the page too; the rows that open a page or the dialog,
+        // or only show or hide the pane, keep it.
+        assert!(menu_action_leaves_page(MenuAction::NewTab));
+        for keeps in [
+            MenuAction::NewProfile,
+            MenuAction::ManageProfiles,
+            MenuAction::Settings,
+            MenuAction::About,
+            MenuAction::ShowSidePane,
+            MenuAction::HideSidePane,
+        ] {
+            assert!(!menu_action_leaves_page(keeps), "{keeps:?}");
+            assert_eq!(
+                menu_pick(&footer, keeps),
+                MenuPick::App {
+                    action: keeps,
+                    at_end: true
+                }
+            );
+        }
+    }
+
     /// The pane's header menu is the group's: its rows follow the collapsed state, its entries
     /// act on that group, and a group that is gone opens none.
     #[test]
@@ -6251,7 +7360,9 @@ mod tests {
             place: MenuPlace::At((10.0, 20.0)),
             tab: Some(ids[1]),
             groups: menu_groups(&s, Some(a)),
+            profiles: MenuProfiles::default(),
             sub: None,
+            at_end: false,
         };
         assert!(menu.submenu(&strings, true).is_none());
         let panel = Rect::new(10.0, 20.0, 220.0, 219.0);
@@ -6290,7 +7401,9 @@ mod tests {
             place: MenuPlace::At((0.0, 0.0)),
             tab,
             groups: menu_groups(&s, own),
+            profiles: MenuProfiles::default(),
             sub: None,
+            at_end: false,
         };
         let tab_menu = menu(MenuKind::Tab { closable: true }, Some(ids[0]), None);
         let a_menu = menu(MenuKind::Group { collapsed: false }, None, Some(a));
@@ -6315,6 +7428,439 @@ mod tests {
             (&app_menu, false),
         ] {
             assert_eq!(menu_is_moot(&s, menu), moot, "{:?}", menu.kind);
+        }
+    }
+
+    /// Work and play.
+    fn two_for_the_picker() -> (Profiles, ProfileId, ProfileId) {
+        let mut profiles = Profiles::default();
+        let (work, play) = (
+            ProfileId::parse("p7k2m").expect("id"),
+            ProfileId::parse("q3vz8").expect("id"),
+        );
+        for (id, name) in [(&work, "Work"), (&play, "Play")] {
+            profiles
+                .create(
+                    id.clone(),
+                    name,
+                    crate::profiles::ProfileColor::Teal,
+                    crate::profiles::Share::default(),
+                )
+                .expect("a profile");
+        }
+        (profiles, work, play)
+    }
+
+    #[test]
+    fn the_picker_lists_the_profiles_where_it_was_asked_for_and_a_gone_group_gets_none() {
+        let strings = crate::strings::english();
+        let (mut s, _) = tab_set(".ab");
+        let a = group(&s, "a");
+        let (profiles, ..) = two_for_the_picker();
+        let place = MenuPlace::At((3.0, 4.0));
+        let strip = picker_menu(&s, &profiles, false, place, None, false).expect("the strip's");
+        assert_eq!(strip.kind, MenuKind::NewTabPicker { pane: false });
+        assert_eq!((strip.place, strip.tab, strip.sub), (place, None, None));
+        assert_eq!(strip.groups.own, None);
+        assert_eq!(strip.profiles, MenuProfiles::of(&profiles));
+        let card = picker_menu(&s, &profiles, true, place, Some(a), false).expect("the card's");
+        assert_eq!(card.kind, MenuKind::NewTabPicker { pane: true });
+        assert_eq!(card.groups.own, Some(a));
+        let rows = MenuModel::for_menu(card.kind, &card.groups, &card.profiles, &strings, false);
+        assert_eq!(
+            rows.entries.len(),
+            6,
+            "section, 3 places, separator, manage"
+        );
+        // A pick of a place goes to the card's group, its other rows run as the app menu's.
+        let pick = MenuAction::NewTabIn(3);
+        assert_eq!(
+            card.groups.own.and_then(|g| menus::group_op(pick, g)),
+            Some(GroupOp::NewTabIn(a, 3))
+        );
+        assert!(!menu_is_moot(&s, &card) && !menu_is_moot(&s, &strip));
+        s.ungroup(
+            *s.ids()
+                .iter()
+                .find(|id| s.group_of(**id) == Some(a))
+                .expect("a's tab"),
+        );
+        assert!(menu_is_moot(&s, &card), "the group is gone");
+        assert!(!menu_is_moot(&s, &strip));
+        assert!(picker_menu(&s, &profiles, true, place, Some(a), false).is_none());
+    }
+
+    #[test]
+    fn the_arrow_is_there_with_a_profile_and_lit_for_its_own_picker() {
+        let (s, _) = tab_set(".ab");
+        let a = group(&s, "a");
+        let (profiles, ..) = two_for_the_picker();
+        let place = MenuPlace::At((0.0, 0.0));
+        let picker =
+            |pane, group| picker_menu(&s, &profiles, pane, place, group, false).expect("menu");
+        assert_eq!(new_tab_arrow(None, &Profiles::default(), false), None);
+        // The footer's right-click opens a picker with no profile: still no arrow.
+        let bare = picker_menu(&s, &Profiles::default(), true, place, None, true).expect("menu");
+        assert_eq!(new_tab_arrow(Some(&bare), &Profiles::default(), true), None);
+        assert_eq!(new_tab_arrow(None, &profiles, false), Some(false));
+        for pane_view in [false, true] {
+            let own = picker(pane_view, None);
+            assert_eq!(
+                new_tab_arrow(Some(&own), &profiles, pane_view),
+                Some(true),
+                "{pane_view}"
+            );
+            // The other view's button, and a card's picker, are not this arrow's.
+            assert_eq!(
+                new_tab_arrow(Some(&own), &profiles, !pane_view),
+                Some(false)
+            );
+            let card = picker(pane_view, Some(a));
+            assert_eq!(
+                new_tab_arrow(Some(&card), &profiles, pane_view),
+                Some(false)
+            );
+        }
+        let app_menu = OpenMenu {
+            kind: MenuKind::App { pane: false },
+            ..picker(false, None)
+        };
+        assert_eq!(
+            new_tab_arrow(Some(&app_menu), &profiles, false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_position_names_its_profile_and_the_menus_that_show_them_go_stale() {
+        let (mut profiles, work, play) = two_for_the_picker();
+        assert_eq!(profile_at_position(&profiles, 1), Some(None));
+        assert_eq!(profile_at_position(&profiles, 2), Some(Some(work.clone())));
+        assert_eq!(profile_at_position(&profiles, 3), Some(Some(play)));
+        assert_eq!(profile_at_position(&profiles, 4), None);
+        assert_eq!(profile_at_position(&profiles, 0), None);
+        assert!(profiles.mark_deleting(&work));
+        assert_eq!(profile_at_position(&profiles, 2), None);
+        assert!(lists_profiles(MenuKind::App { pane: true }));
+        assert!(lists_profiles(MenuKind::NewTabPicker { pane: false }));
+        assert!(!lists_profiles(MenuKind::Terminal { selection: false }));
+        assert!(!lists_profiles(MenuKind::Group { collapsed: true }));
+    }
+
+    /// Step 11, 11.4: every ask of the Profiles page against a scratch config directory and a
+    /// scratch "real home". Nothing of the true home or config directory is read or written, and
+    /// no assertion prints a file's contents.
+    mod profiles_page {
+        use std::cell::{Cell, RefCell};
+        use std::fs;
+
+        use super::*;
+        use crate::profiles::{ProfileColor, Share, ShareRow};
+
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new(tag: &str) -> Scratch {
+                let dir = std::env::temp_dir()
+                    .join(format!("luneterm-page-{}-{tag}", std::process::id()));
+                assert!(!dir.exists(), "{} already exists", dir.display());
+                fs::create_dir_all(&dir).expect("scratch dir");
+                Scratch(dir.canonicalize().expect("canonical scratch"))
+            }
+
+            fn config(&self) -> PathBuf {
+                self.0.join("cfg")
+            }
+
+            fn real(&self) -> RealPaths {
+                let home = self.0.join("real");
+                fs::create_dir_all(&home).expect("real home");
+                RealPaths::detect(&self.config(), Some(home), None, None).expect("real paths")
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// The model and the sinks an ask is applied to.
+        struct World {
+            profiles: Profiles,
+            outcomes: HashMap<ProfileId, Outcomes>,
+            config: PathBuf,
+            real: Option<RealPaths>,
+            saves: Cell<usize>,
+            saved: RefCell<Option<Profiles>>,
+            opened: RefCell<Vec<PathBuf>>,
+            opens: Cell<bool>,
+        }
+
+        impl World {
+            fn new(s: &Scratch) -> World {
+                World {
+                    profiles: listed(&[("p7k2m", "Work"), ("q8r3n", "Play")]),
+                    outcomes: HashMap::new(),
+                    config: s.config(),
+                    real: Some(s.real()),
+                    saves: Cell::new(0),
+                    saved: RefCell::new(None),
+                    opened: RefCell::new(Vec::new()),
+                    opens: Cell::new(true),
+                }
+            }
+
+            fn apply(&mut self, ask: &ProfileAsk) -> AfterAsk {
+                let (saves, saved, opened, opens) =
+                    (&self.saves, &self.saved, &self.opened, &self.opens);
+                apply_profile_ask(
+                    ask,
+                    ProfileApply {
+                        profiles: &mut self.profiles,
+                        outcomes: &mut self.outcomes,
+                        config_dir: Some(&self.config),
+                        real: self.real.as_ref(),
+                        os: Os::HOST,
+                        save: &|p| {
+                            saves.set(saves.get() + 1);
+                            *saved.borrow_mut() = Some(p.clone());
+                        },
+                        open: &|dir| {
+                            opened.borrow_mut().push(dir.to_path_buf());
+                            if opens.get() {
+                                Ok(())
+                            } else {
+                                Err(OpenError::Failed(std::io::ErrorKind::NotFound))
+                            }
+                        },
+                    },
+                )
+            }
+
+            fn saved(&self) -> Profiles {
+                self.saved.borrow().clone().expect("saved")
+            }
+
+            fn home(&self, id: &ProfileId) -> PathBuf {
+                profiles::home_dir(&self.config, id)
+            }
+        }
+
+        fn work() -> ProfileId {
+            ProfileId::parse("p7k2m").expect("id")
+        }
+
+        #[test]
+        fn select_and_new_change_nothing_and_say_what_the_app_does() {
+            let s = Scratch::new("select");
+            let mut w = World::new(&s);
+            let choice = Choice::Profile(work());
+            assert_eq!(
+                w.apply(&ProfileAsk::Select(choice.clone())),
+                AfterAsk::Select(choice)
+            );
+            assert_eq!(w.apply(&ProfileAsk::New), AfterAsk::NewDialog);
+            assert_eq!(w.saves.get(), 0);
+            assert!(!w.config.join("profiles").exists(), "nothing made on disk");
+        }
+
+        #[test]
+        fn rename_and_recolour_save_the_list_and_a_refused_name_does_not() {
+            let s = Scratch::new("rename");
+            let mut w = World::new(&s);
+            let id = work();
+            assert_eq!(
+                w.apply(&ProfileAsk::Rename(id.clone(), "Client".to_owned())),
+                AfterAsk::Changed
+            );
+            assert_eq!(w.saved().get(&id).expect("listed").name, "Client");
+            for bad in ["", "play", "Default", "a\u{202E}b"] {
+                assert_eq!(
+                    w.apply(&ProfileAsk::Rename(id.clone(), bad.to_owned())),
+                    AfterAsk::Nothing,
+                    "{bad:?}"
+                );
+            }
+            assert_eq!(w.saves.get(), 1);
+            assert_eq!(
+                w.apply(&ProfileAsk::Recolour(id.clone(), ProfileColor::Purple)),
+                AfterAsk::Changed
+            );
+            assert_eq!(
+                w.saved().get(&id).expect("listed").color,
+                ProfileColor::Purple
+            );
+            assert_eq!(w.saves.get(), 2);
+        }
+
+        #[test]
+        fn a_sharing_toggle_saves_prepares_and_reconciles_at_once() {
+            let s = Scratch::new("share");
+            let mut w = World::new(&s);
+            let id = work();
+            let off = Share::default();
+            assert!(w.profiles.set_share(&id, off));
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Git, true)),
+                AfterAsk::Changed
+            );
+            assert!(w.saved().get(&id).expect("listed").share.git);
+            let gitconfig = w.home(&id).join(".gitconfig");
+            assert!(gitconfig.is_file(), "the block is written at once");
+            let done = w.outcomes.get(&id).expect("outcomes kept");
+            assert!(
+                done.iter()
+                    .any(|(t, o)| t.item == Item::Git && *o == FileOutcome::Written)
+            );
+            // Off again: the block, and the file it alone made, are gone.
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Git, false)),
+                AfterAsk::Changed
+            );
+            assert!(!w.saved().get(&id).expect("listed").share.git);
+            assert!(!gitconfig.exists());
+            assert!(
+                w.outcomes
+                    .get(&id)
+                    .expect("outcomes")
+                    .iter()
+                    .any(|(t, o)| t.item == Item::Git && *o == FileOutcome::Removed)
+            );
+            // The cloud flag is saved; it has no file.
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Cloud, true)),
+                AfterAsk::Changed
+            );
+            assert!(w.saved().get(&id).expect("listed").share.cloud);
+            assert_eq!(w.saves.get(), 3);
+        }
+
+        #[test]
+        fn a_home_that_cannot_be_prepared_saves_the_toggle_and_says_nothing_was_written() {
+            let s = Scratch::new("share-nohome");
+            let mut w = World::new(&s);
+            let id = work();
+            fs::create_dir_all(&w.config).expect("config");
+            fs::write(w.config.join("profiles"), b"x").expect("a file in the way");
+            assert_eq!(
+                w.apply(&ProfileAsk::SetShare(id.clone(), ShareRow::Git, true)),
+                AfterAsk::Changed
+            );
+            assert!(w.saved().get(&id).expect("listed").share.git);
+            let done = w.outcomes.get(&id).expect("outcomes");
+            assert!(!done.is_empty());
+            assert!(
+                done.iter()
+                    .all(|(_, o)| matches!(o, FileOutcome::Skipped(Why::Io(_))))
+            );
+        }
+
+        #[test]
+        fn use_for_new_tabs_marks_one_profile_or_default() {
+            let s = Scratch::new("newtab");
+            let mut w = World::new(&s);
+            let id = work();
+            assert_eq!(
+                w.apply(&ProfileAsk::SetNewTab(Some(id.clone()))),
+                AfterAsk::Changed
+            );
+            assert_eq!(w.saved().new_tab, Some(id.clone()));
+            assert_eq!(w.apply(&ProfileAsk::SetNewTab(None)), AfterAsk::Changed);
+            assert_eq!(w.saved().new_tab, None);
+        }
+
+        #[test]
+        fn reveal_prepares_the_home_and_opens_it() {
+            let s = Scratch::new("reveal");
+            let mut w = World::new(&s);
+            let id = work();
+            assert_eq!(w.apply(&ProfileAsk::Reveal(id.clone())), AfterAsk::Nothing);
+            assert_eq!(*w.opened.borrow(), [w.home(&id)]);
+            assert!(w.home(&id).is_dir(), "prepared before it is shown");
+            // The opener fails: said, not silent.
+            w.opens.set(false);
+            assert_eq!(
+                w.apply(&ProfileAsk::Reveal(id.clone())),
+                AfterAsk::RevealFailed
+            );
+            // A home that cannot be made is never opened.
+            let s2 = Scratch::new("reveal-nohome");
+            let mut w = World::new(&s2);
+            fs::create_dir_all(&w.config).expect("config");
+            fs::write(w.config.join("profiles"), b"x").expect("a file in the way");
+            assert_eq!(w.apply(&ProfileAsk::Reveal(id)), AfterAsk::RevealFailed);
+            assert!(w.opened.borrow().is_empty());
+        }
+
+        #[test]
+        fn an_ask_for_an_unlisted_or_deleting_profile_does_nothing() {
+            let s = Scratch::new("refused");
+            let mut w = World::new(&s);
+            let id = work();
+            assert!(w.profiles.mark_deleting(&id));
+            let unlisted = ProfileId::parse("zzzzz").expect("id");
+            for id in [id, unlisted] {
+                for ask in [
+                    ProfileAsk::Rename(id.clone(), "Other".to_owned()),
+                    ProfileAsk::Recolour(id.clone(), ProfileColor::Pink),
+                    ProfileAsk::SetShare(id.clone(), ShareRow::Git, true),
+                    ProfileAsk::SetNewTab(Some(id.clone())),
+                    ProfileAsk::Reveal(id.clone()),
+                    ProfileAsk::Delete(id.clone()),
+                ] {
+                    assert_eq!(w.apply(&ask), AfterAsk::Nothing, "{ask:?}");
+                }
+            }
+            assert_eq!(w.saves.get(), 0);
+            assert!(w.opened.borrow().is_empty());
+            assert!(!w.config.join("profiles").exists());
+        }
+
+        /// 11.4 and 11.3a: "Delete Profile..." asks first; the worker's commit takes the row out
+        /// and the selection moves to the row above; a refusal leaves it where it was.
+        #[test]
+        fn delete_asks_first_and_the_commit_moves_the_selection_up() {
+            let s = Scratch::new("delete");
+            let mut w = World::new(&s);
+            let play = ProfileId::parse("q8r3n").expect("id");
+            assert_eq!(
+                w.apply(&ProfileAsk::Delete(play.clone())),
+                AfterAsk::ConfirmDelete(play.clone())
+            );
+            assert_eq!(w.saves.get(), 0, "nothing changes before the answer");
+            // The answer: the same step the app takes, then a fake worker's messages.
+            let plan =
+                delete::begin::<u32>(&mut w.profiles, &play, &[], &w.config, w.real.as_ref());
+            assert!(matches!(plan, delete::Begin::Go { .. }), "{plan:?}");
+            let strings = crate::strings::english();
+            let mut selected = Choice::Profile(play.clone());
+            // A refusal: the row stays, and so does the selection.
+            let refused = delete::Message::Done {
+                id: play.clone(),
+                name: "Play".to_owned(),
+                tabs_closed: false,
+                done: delete::Done::NotDeleted(delete::NotDeleted::InUse),
+            };
+            move_selection_on_commit(&mut selected, &w.profiles, &refused);
+            delete::on_message(&mut w.profiles, &refused, &strings, None);
+            assert_eq!(selected, Choice::Profile(play.clone()));
+            assert!(w.profiles.get(&play).is_some() && !w.profiles.is_deleting(&play));
+            // The commit: the second row goes, the first profile is selected.
+            let committed = delete::Message::Committed(play.clone());
+            move_selection_on_commit(&mut selected, &w.profiles, &committed);
+            delete::on_message(&mut w.profiles, &committed, &strings, None);
+            assert!(w.profiles.get(&play).is_none());
+            assert_eq!(selected, Choice::Profile(work()));
+            // The first profile goes: the row above it is Default.
+            let committed = delete::Message::Committed(work());
+            move_selection_on_commit(&mut selected, &w.profiles, &committed);
+            delete::on_message(&mut w.profiles, &committed, &strings, None);
+            assert_eq!(selected, Choice::Default);
+            // A commit of another profile leaves the selection alone.
+            let mut other = Choice::Default;
+            move_selection_on_commit(&mut other, &listed(&[("p7k2m", "Work")]), &committed);
+            assert_eq!(other, Choice::Default);
         }
     }
 }

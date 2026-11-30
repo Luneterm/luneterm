@@ -15,6 +15,7 @@
 //! The fonts are the window's, system fonts included (the demo has an emoji), so the PNGs are
 //! reproducible on one machine and may differ between machines.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use lune_ui::paint::Rect;
 use lune_ui::text::TextRendering;
 use lune_ui::widgets::menu::MenuPlace;
 use lune_ui::widgets::popover::{PlaceAlign, Side};
+use lune_ui::widgets::split_button;
 use lune_ui::widgets::tab_strip::BusyCue;
 use lune_ui::widgets::toast::Toasts;
 use lune_ui::widgets::tone::Tone;
@@ -39,15 +41,22 @@ use crate::links;
 use crate::menus::{self, MenuGroups, MenuKind, MenuModel, MenuStep};
 use crate::notices::{Admit, Inbox, TOAST_LIFE, ToastSlots};
 use crate::pane::{self, PaneEvent, PaneList};
+use crate::profile_form::ProfileForm;
+use crate::profiles::blocks::{self, Item};
+use crate::profiles::create::{Draft, Start};
+use crate::profiles::delete;
+use crate::profiles::home::{Outcome, RealPaths, Why};
+use crate::profiles::{Choice, ProfileColor, ProfileId, Profiles, Share};
 use crate::render::{Content, InboxDraw, LinkTip, MenuDraw, MenusDraw, Renderer};
 use crate::settings::{DEFAULT_PANE_WIDTH, MAX_PANE_WIDTH, MIN_PANE_WIDTH};
 use crate::settings::{Settings, Theme};
-use crate::settings_page::{PageState, PageView, Section};
+use crate::settings_page::{PageState, PageView, ProfilesView, Section};
 use crate::shell::{
-    CLOSE_SESSION_TITLE, Chrome, HOST, InboxButton, InboxList, Layout, Modal, NoticeTexts,
-    ScrollView, StripTab, TAB_CLOSABLE, WINDOWS_CHROME, close_group_message, notice_toast,
+    BandProfile, CLOSE_SESSION_TITLE, Chrome, HOST, InboxButton, InboxList, Layout, Modal,
+    NoticeTexts, ScrollView, StripTab, TAB_CLOSABLE, WINDOWS_CHROME, close_group_message,
+    notice_toast,
 };
-use crate::spawn::SpawnFailure;
+use crate::spawn::{Os, Outcomes, SpawnFailure};
 use crate::tabs::{TabSet, confirm_message};
 use crate::update::{Unavailable, UpdateState};
 
@@ -77,6 +86,36 @@ enum Overlay {
         name: &'static str,
         tabs: usize,
     },
+    /// The question before the staged profile `name` (Work, `w0rkk`) and its `tabs` tabs are
+    /// deleted, its home in a staged `~/.luneterm`.
+    ProfileDelete {
+        name: &'static str,
+        tabs: usize,
+    },
+    /// The New Profile dialog with this name typed, this colour and start; "Copy from" names
+    /// the source (`None`: Default). The scene's two profiles are listed (`Scene::profiles`).
+    ProfileNew {
+        name: &'static str,
+        color: ProfileColor,
+        start: Start,
+        copy_from: Option<&'static str>,
+    },
+}
+
+/// The profiles of the scenes that list some: `Work` (teal) and `Client` (orange), staged in
+/// memory only: no profile is ever made on disk by a dump.
+fn staged_profiles() -> Profiles {
+    let mut profiles = Profiles::default();
+    for (id, name, color) in [
+        ("w0rkk", "Work", ProfileColor::Teal),
+        ("clnt2", "Client", ProfileColor::Orange),
+    ] {
+        let id = ProfileId::parse(id).expect("a staged id");
+        profiles
+            .create(id, name, color, Share::default())
+            .expect("a staged profile");
+    }
+    profiles
 }
 
 /// One notice a scene's inbox receives, for the tab at this index (the real `Inbox` calls, so the
@@ -177,6 +216,81 @@ struct PageScene {
     restart: bool,
     /// Where the update machinery is, as the About section shows it.
     update: UpdateScene,
+    /// What the Profiles section shows.
+    profiles: Option<ProfilesScene>,
+}
+
+/// The staged list a Profiles section scene shows: a fixed fake real home and config directory,
+/// nothing of which is read or made.
+#[derive(Debug, Clone, Copy)]
+struct ProfilesScene {
+    /// Whether `Work` and `Client` are listed, else no profile at all.
+    listed: bool,
+    /// The selected row, by the profile's name; `None` is Default.
+    selected: Option<&'static str>,
+    /// `.zshrc` of the selected profile was left alone: it is a link.
+    skipped: bool,
+    /// The selected profile is being deleted.
+    deleting: bool,
+}
+
+/// The real home and the config directory the Profiles scenes show.
+const DUMP_REAL_HOME: &str = "/Users/demo";
+const DUMP_CONFIG: &str = "/Users/demo/.luneterm";
+
+/// What a Profiles section scene stages.
+struct ProfilesStage {
+    list: Profiles,
+    outcomes: HashMap<ProfileId, Outcomes>,
+    real: RealPaths,
+    selected: Choice,
+}
+
+/// `scene`'s staging: `Work` (shell and PowerShell shared) and `Client` (nothing), or nobody.
+fn profiles_stage(scene: Option<ProfilesScene>) -> ProfilesStage {
+    let mut list = Profiles::default();
+    let mut outcomes = HashMap::new();
+    let mut selected = Choice::Default;
+    if let Some(scene) = scene {
+        let shared = [
+            ("p7k2m", "Work", ProfileColor::Teal, Share::recommended()),
+            ("q3vz8", "Client", ProfileColor::Orange, Share::default()),
+        ];
+        for (id, name, color, share) in shared.into_iter().filter(|_| scene.listed) {
+            let id = ProfileId::parse(id).expect("a staged id");
+            list.create(id.clone(), name, color, share)
+                .expect("a staged profile");
+            if scene.selected == Some(name) {
+                selected = Choice::Profile(id.clone());
+                if scene.skipped {
+                    let zshrc = blocks::targets(Item::Shell, Os::HOST)
+                        .iter()
+                        .find(|t| t.rel == [".zshrc"]);
+                    outcomes.insert(
+                        id.clone(),
+                        zshrc
+                            .map(|t| (*t, Outcome::Skipped(Why::Link)))
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                if scene.deleting {
+                    list.mark_deleting(&id);
+                }
+            }
+        }
+    }
+    ProfilesStage {
+        list,
+        outcomes,
+        real: RealPaths {
+            home: PathBuf::from(DUMP_REAL_HOME),
+            config: PathBuf::from(DUMP_REAL_HOME).join(".config"),
+            documents: None,
+            nested: false,
+        },
+        selected,
+    }
 }
 
 /// The update state an About scene shows (the app's [`UpdateState`], fixed so a dump is the same
@@ -342,6 +456,11 @@ struct Scene {
     menu: MenuScene,
     /// The open groups a tab menu shows, and the index of the group of the menu's tab.
     menu_groups: (&'static [&'static str], Option<usize>),
+    /// The two staged profiles are listed (the New Profile dialog, the app menu's submenu).
+    profiles: bool,
+    /// The tabs (by index) that run in a staged profile, by its name: their pane rows and top-bar
+    /// tabs carry the mark, and the band names the active one's (needs `profiles`).
+    tab_profiles: &'static [(usize, &'static str)],
     /// The terminal palette, by name.
     palette: &'static str,
     /// Input at the start of frame `.0`.
@@ -444,6 +563,41 @@ const MOCK: Scene = Scene {
     inbox: NOTICE_BELL,
     pane: PANE,
     list: Some(MOCK_GROUPS),
+    ..BASE
+};
+/// The tabs of the profile mark scenes: of two profiles and Default, inside and outside a group,
+/// the last with a title too long for its row.
+const PROFILE_TABS: &[&str] = &[
+    "zsh",
+    "deploy",
+    "k9s",
+    "cargo build",
+    "api-server",
+    "notes",
+    "tail -f /var/log/system-with-a-long-name.log",
+];
+const PROFILE_GROUPS: &[DumpGroup] = &[dump_group("release", GroupColor::Blue, false, 1, 3)];
+/// `deploy`, a profile's tab in the card, active; `api-server`, a loose one, unread.
+const PROFILE_MARKS: Scene = Scene {
+    tabs: PROFILE_TABS,
+    active: 1,
+    notices: &[SceneNotice::Bell(4)],
+    inbox: NOTICE_BELL,
+    pane: PANE,
+    list: Some(PROFILE_GROUPS),
+    profiles: true,
+    tab_profiles: &[(1, "Work"), (2, "Work"), (4, "Client"), (6, "Client")],
+    ..BASE
+};
+/// The top bar's profile marks (15.4): `deploy`, a Work tab, active; `api-server`, a Client tab,
+/// unread; `zsh`, Default.
+const STRIP_PROFILES: Scene = Scene {
+    tabs: &["zsh", "deploy", "api-server"],
+    active: 1,
+    notices: &[SceneNotice::Bell(2)],
+    inbox: NOTICE_BELL,
+    profiles: true,
+    tab_profiles: &[(1, "Work"), (2, "Client")],
     ..BASE
 };
 /// Two loose tabs (the second's title 80 chars long), then one collapsed card of each colour, each
@@ -586,6 +740,12 @@ const D6: Scene = Scene {
     script: DRAG_OUT,
     ..MOCK
 };
+/// `k9s`, a profile's tab, held below its place in its card.
+const PROFILE_DRAG: Scene = Scene {
+    active: 2,
+    script: DRAG_WITHIN,
+    ..PROFILE_MARKS
+};
 
 const BASE: Scene = Scene {
     name: "",
@@ -601,6 +761,8 @@ const BASE: Scene = Scene {
     page: None,
     menu: MenuScene::None,
     menu_groups: (&[], None),
+    profiles: false,
+    tab_profiles: &[],
     palette: "One Dark",
     script: &[],
     selected: false,
@@ -622,6 +784,7 @@ const fn page(section: Section) -> Option<PageScene> {
         combo: None,
         restart: false,
         update: UpdateScene::NotInstalled,
+        profiles: None,
     })
 }
 
@@ -631,8 +794,45 @@ const fn with_update(section: Section, update: UpdateScene) -> Option<PageScene>
         combo: None,
         restart: false,
         update,
+        profiles: None,
     })
 }
+
+const fn profiles_page(
+    listed: bool,
+    selected: Option<&'static str>,
+    skipped: bool,
+    deleting: bool,
+) -> Option<PageScene> {
+    Some(PageScene {
+        section: Section::Profiles,
+        combo: None,
+        restart: false,
+        update: UpdateScene::NotInstalled,
+        profiles: Some(ProfilesScene {
+            listed,
+            selected,
+            skipped,
+            deleting,
+        }),
+    })
+}
+
+/// The wheel that brings the sharing rows of a profile's detail into view; then the pointer goes
+/// to the empty part of the nav column, so no row is hovered.
+const TO_SHARING: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_PAGE.0, OVER_PAGE.1)),
+    (2, Input::Wheel(OVER_PAGE.0, OVER_PAGE.1, -10.0)),
+    (3, Input::Move(EMPTY_NAV.0, EMPTY_NAV.1)),
+];
+/// The wheel to the end of the page, the pointer then off it as in [`TO_SHARING`].
+const TO_END: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_PAGE.0, OVER_PAGE.1)),
+    (2, Input::Wheel(OVER_PAGE.0, OVER_PAGE.1, -60.0)),
+    (3, Input::Move(EMPTY_NAV.0, EMPTY_NAV.1)),
+];
+/// A point of the nav column with nothing under it.
+const EMPTY_NAV: (f32, f32) = (110.0, 600.0);
 
 /// The system fonts the dumps' font combo offers: fixed, so a dump is the same on every machine.
 const DUMP_SYSTEM_FONTS: [&str; 3] = ["Cascadia Code", "JetBrains Mono", "Menlo"];
@@ -651,6 +851,33 @@ const OPEN_SUBMENU: &[(usize, Input)] = &[
 /// The same on the last tab of a window of the least width, where the submenu has no room on the
 /// right of its row.
 const NARROW: u32 = 560;
+/// The app menu's `New Tab in Profile` row clicked once the menu is there.
+const OPEN_APP_PROFILES: &[(usize, Input)] = &[
+    (2, Input::Move(APP_PROFILES_ROW.0, APP_PROFILES_ROW.1)),
+    (3, Input::Click(APP_PROFILES_ROW.0, APP_PROFILES_ROW.1)),
+];
+/// Where the second row of the app menu is, in the top bar view at the window's first size.
+const APP_PROFILES_ROW: (f32, f32) = (900.0, 114.0);
+/// The picker's scenes: the pointer on the strip's `+` and its arrow, and on the pane footer's
+/// button and its arrow, in the dump's window with the profiles staged.
+const OVER_STRIP_PLUS: (f32, f32) = (473.0, 50.0);
+const OVER_STRIP_ARROW: (f32, f32) = (490.0, 50.0);
+const OVER_FOOTER_MAIN: (f32, f32) = (60.0, 638.0);
+const OVER_FOOTER_ARROW: (f32, f32) = (122.0, 638.0);
+const HOVER_STRIP_PLUS: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_STRIP_PLUS.0, OVER_STRIP_PLUS.1))];
+const HOVER_FOOTER_MAIN: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_FOOTER_MAIN.0, OVER_FOOTER_MAIN.1))];
+const HOVER_FOOTER_ARROW: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1))];
+const OPEN_STRIP_PICKER: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_STRIP_ARROW.0, OVER_STRIP_ARROW.1)),
+    (2, Input::Click(OVER_STRIP_ARROW.0, OVER_STRIP_ARROW.1)),
+];
+const OPEN_FOOTER_PICKER: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1)),
+    (2, Input::Click(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1)),
+];
 const OPEN_SUBMENU_FLIPPED: &[(usize, Input)] = &[
     (1, Input::Move(400.0, OVER_TAB.1)),
     (1, Input::SecondaryClick(400.0, OVER_TAB.1)),
@@ -780,6 +1007,44 @@ const SCENES: &[Scene] = &[
         ..BASE
     },
     Scene {
+        name: "settings-profiles@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Work"), false, false),
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-default@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, None, false, false),
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-none@2x.png",
+        tabs: FOUR,
+        page: profiles_page(false, None, false, false),
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-status@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Work"), true, false),
+        script: TO_SHARING,
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-scrolled@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Work"), false, false),
+        script: TO_END,
+        ..BASE
+    },
+    Scene {
+        name: "settings-profiles-deleting@2x.png",
+        tabs: FOUR,
+        page: profiles_page(true, Some("Client"), false, true),
+        ..BASE
+    },
+    Scene {
         name: "settings-about@2x.png",
         tabs: FOUR,
         page: page(Section::About),
@@ -848,6 +1113,7 @@ const SCENES: &[Scene] = &[
             combo: Some(crate::settings::SettingId::Glass),
             restart: false,
             update: UpdateScene::NotInstalled,
+            profiles: None,
         }),
         ..BASE
     },
@@ -859,6 +1125,7 @@ const SCENES: &[Scene] = &[
             combo: Some(crate::settings::SettingId::Font),
             restart: false,
             update: UpdateScene::NotInstalled,
+            profiles: None,
         }),
         ..BASE
     },
@@ -870,6 +1137,7 @@ const SCENES: &[Scene] = &[
             combo: None,
             restart: true,
             update: UpdateScene::NotInstalled,
+            profiles: None,
         }),
         ..BASE
     },
@@ -1205,6 +1473,122 @@ const SCENES: &[Scene] = &[
         ..BASE
     },
     Scene {
+        name: "profile-new@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileNew {
+            name: "Personal",
+            color: ProfileColor::Teal,
+            start: Start::Share,
+            copy_from: None,
+        },
+        ..BASE
+    },
+    Scene {
+        name: "profile-new-copy@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileNew {
+            name: "Staging",
+            color: ProfileColor::Purple,
+            start: Start::Copy,
+            copy_from: None,
+        },
+        ..BASE
+    },
+    Scene {
+        name: "profile-new-invalid@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileNew {
+            name: "work",
+            color: ProfileColor::Blue,
+            start: Start::Share,
+            copy_from: None,
+        },
+        ..BASE
+    },
+    Scene {
+        name: "menu-app-profiles@2x.png",
+        tabs: FOUR,
+        menu: MenuScene::App,
+        profiles: true,
+        script: OPEN_APP_PROFILES,
+        ..BASE
+    },
+    // The split New Tab buttons and the picker (the profiles staged).
+    Scene {
+        name: "strip-split@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        ..BASE
+    },
+    Scene {
+        name: "strip-split-hover@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        script: HOVER_STRIP_PLUS,
+        ..BASE
+    },
+    Scene {
+        name: "menu-new-tab-in@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        script: OPEN_STRIP_PICKER,
+        ..BASE
+    },
+    // The top bar's profile marks, on both looks.
+    Scene {
+        name: "strip-profiles@2x.png",
+        ..STRIP_PROFILES
+    },
+    Scene {
+        name: "lunegit-strip-profiles@2x.png",
+        look: Theme::Lunegit,
+        ..STRIP_PROFILES
+    },
+    Scene {
+        name: "pane-footer-split@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        ..BASE
+    },
+    Scene {
+        name: "pane-footer-split-hover@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        script: HOVER_FOOTER_MAIN,
+        ..BASE
+    },
+    Scene {
+        name: "pane-footer-split-arrow@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        script: HOVER_FOOTER_ARROW,
+        ..BASE
+    },
+    Scene {
+        name: "pane-new-tab-in@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        pane: PANE,
+        script: OPEN_FOOTER_PICKER,
+        ..BASE
+    },
+    Scene {
+        name: "profile-delete@2x.png",
+        tabs: FOUR,
+        profiles: true,
+        overlay: Overlay::ProfileDelete {
+            name: "Work",
+            tabs: 2,
+        },
+        ..BASE
+    },
+    Scene {
         name: "group-close@2x.png",
         tabs: FOUR,
         overlay: Overlay::CloseGroup {
@@ -1507,6 +1891,20 @@ const SCENES: &[Scene] = &[
         progress: SHINES,
         look: Theme::Lunegit,
         ..MOCK
+    },
+    // The side pane's profile marks: both looks, and a profile's row being dragged.
+    Scene {
+        name: "pane-profiles@2x.png",
+        ..PROFILE_MARKS
+    },
+    Scene {
+        name: "lunegit-pane-profiles@2x.png",
+        look: Theme::Lunegit,
+        ..PROFILE_MARKS
+    },
+    Scene {
+        name: "pane-profiles-drag@2x.png",
+        ..PROFILE_DRAG
     },
     // The pane view with a running command in the active tab: the cue on the card's outline
     // (D37), the sweep and the breath, at the last frame's time.
@@ -1818,6 +2216,17 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     if let Some(i) = scene.inbox {
         (i.fill)(&mut inbox);
     }
+    let staged = if scene.profiles {
+        staged_profiles()
+    } else {
+        Profiles::default()
+    };
+    // The profile of the tab at an index, as the app shows it.
+    let profile_of = |tab: usize| {
+        let (_, name) = scene.tab_profiles.iter().find(|(i, _)| *i == tab)?;
+        let profile = staged.list.iter().find(|p| p.name == *name)?;
+        Some(BandProfile::of(profile))
+    };
     let strip: Vec<StripTab<'_>> = titles
         .iter()
         .enumerate()
@@ -1830,6 +2239,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 .find(|(tab, _)| *tab == i)
                 .map(|(_, tone)| *tone),
             attention: inbox.tab_unread(i as u64 + 1) > 0 && i != active,
+            profile: profile_of(i),
         })
         .collect();
     // The pane list's rows, through the app's own set and row builder: the set gives the same
@@ -1849,7 +2259,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         set.set_collapsed(id, group.collapsed);
     }
     set.activate(active as u64 + 1);
-    let rows = pane::rows(&set, &strip);
+    let mut rows = pane::rows(&set, &strip);
     // The toasts, through the app's path: the slots admit, `notice_toast` builds, the slots are told.
     let strings = crate::strings::english();
     let inbox_rows = crate::shell::inbox_rows(&inbox, INBOX_NOW, &strings, |id| {
@@ -1881,9 +2291,19 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     let message = match scene.overlay {
         Overlay::Confirm(n) => confirm_message(n),
         Overlay::CloseGroup { name, tabs } => close_group_message(&strings, name, tabs),
+        Overlay::ProfileDelete { tabs, .. } => {
+            // Staged paths: nothing is looked up on this machine.
+            let home = Path::new("/Users/you");
+            let id = ProfileId::parse("w0rkk").expect("the staged id");
+            delete::confirm_message(&strings, tabs, &home.join(".luneterm"), &id, Some(home))
+        }
         _ => String::new(),
     };
     let close_group_title = strings.tr("group.close.title").to_owned();
+    let delete_title = match scene.overlay {
+        Overlay::ProfileDelete { name, .. } => delete::confirm_title(&strings, name),
+        _ => String::new(),
+    };
     let mut dont_ask = false;
     let mut name = String::new();
     // Set in each frame that draws the editor.
@@ -1902,12 +2322,53 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             .map(|(i, n)| (GroupId(i as u64 + 1), (*n).to_owned()))
             .collect(),
     };
+    let staged_menu = menus::MenuProfiles::of(&staged);
+    pane::set_profiles(&mut rows, |id| profile_of(id as usize - 1));
+    // The New Profile dialog's draft, as the app opens it, then the scene's state.
+    let mut draft = match scene.overlay {
+        Overlay::ProfileNew {
+            name,
+            color,
+            start,
+            copy_from,
+        } => {
+            let id = ProfileId::parse("p7k2m").expect("the staged id");
+            let sources: Vec<Choice> = std::iter::once(Choice::Default)
+                .chain(staged.list.iter().map(|p| Choice::Profile(p.id.clone())))
+                .collect();
+            let mut d = Draft::new(id, &staged, &sources);
+            d.name = name.to_owned();
+            d.color = color;
+            d.start = start;
+            if let Some(from) = copy_from {
+                d.copy_from = staged
+                    .list
+                    .iter()
+                    .find(|p| p.name == from)
+                    .map(|p| Choice::Profile(p.id.clone()))
+                    .unwrap_or(Choice::Default);
+            }
+            Some(d)
+        }
+        _ => None,
+    };
+    let profile_sources: Vec<(Choice, String)> =
+        std::iter::once((Choice::Default, strings.tr("profile.default").to_owned()))
+            .chain(
+                staged
+                    .list
+                    .iter()
+                    .map(|p| (Choice::Profile(p.id.clone()), p.name.clone())),
+            )
+            .collect();
     let page_settings = Settings::default().clamped();
     let mut edited = page_settings.clone();
+    let stage = profiles_stage(scene.page.and_then(|p| p.profiles));
     let mut page_state = scene.page.map(|p| {
         let mut state = PageState::new(p.section, &page_settings);
         state.combo = p.combo;
         state.update = p.update.state();
+        state.profiles.selected = stage.selected.clone();
         state
     });
     let selection = [SelectionRange {
@@ -1957,7 +2418,9 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     } else {
         &FRAME_TIMES_MS
     };
-    // The groups of the menu that is open, for the submenu opened from it, and that submenu.
+    // The groups of the menu that is open, for the submenu opened from it, and that submenu; and
+    // whether the menu open now is the New Tab picker.
+    let mut picker = false;
     let mut open_groups = MenuGroups::default();
     let mut submenu: Option<(MenuModel, MenuPlace)> = None;
     for (k, ms) in frames.iter().enumerate() {
@@ -1998,11 +2461,19 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             Overlay::Confirm(_) => Some(Modal::Confirm {
                 title: CLOSE_SESSION_TITLE,
                 message: &message,
+                confirm: "Close",
                 dont_ask: Some(&mut dont_ask),
             }),
             Overlay::CloseGroup { .. } => Some(Modal::Confirm {
                 title: &close_group_title,
                 message: &message,
+                confirm: "Close",
+                dont_ask: None,
+            }),
+            Overlay::ProfileDelete { .. } => Some(Modal::Confirm {
+                title: &delete_title,
+                message: &message,
+                confirm: delete::confirm_button(&strings),
                 dont_ask: None,
             }),
             Overlay::GroupEditor {
@@ -2022,6 +2493,16 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                     focus: k == 1,
                 })
             }
+            Overlay::ProfileNew { .. } => draft.as_mut().map(|draft| {
+                Modal::NewProfile(ProfileForm {
+                    draft,
+                    profiles: &staged,
+                    sources: &profile_sources,
+                    os: Os::HOST,
+                    home: "~/.luneterm/profiles/p7k2m/home",
+                    focus: k == 1,
+                })
+            }),
             Overlay::Rename(text) => {
                 text.clone_into(&mut name);
                 Some(Modal::Rename {
@@ -2033,8 +2514,10 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         };
         let content = Content {
             title: label,
+            profile: profile_of(active),
             tabs: &strip,
             active_tab: Some(active as u64 + 1),
+            new_tab_arrow: (!staged.list.is_empty()).then_some(picker),
             pane_list: scene.list.map(|_| PaneList {
                 rows: &rows,
                 look: scene.look,
@@ -2070,6 +2553,13 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 restart: scene.page.is_some_and(|p| p.restart),
                 focused: scene.focused,
                 system_fonts: &DUMP_SYSTEM_FONTS,
+                profiles: ProfilesView {
+                    list: &stage.list,
+                    outcomes: &stage.outcomes,
+                    config_dir: Some(Path::new(DUMP_CONFIG)),
+                    real: Some(&stage.real),
+                    os: Os::HOST,
+                },
             }),
             menu: model.as_ref().map(|m| MenusDraw {
                 menu: MenuDraw::of(m, place, strings.tr(m.name_key())),
@@ -2108,9 +2598,14 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             && let Some(row) = out.at.row
         {
             let beside = menus::submenu_place(out.at.panel, row, out.at.pad);
-            let groups = MenuModel::with_groups(
-                MenuKind::AddToGroup,
+            let kind = match m.kind {
+                MenuKind::App { .. } => MenuKind::NewTabInProfile,
+                _ => MenuKind::AddToGroup,
+            };
+            let groups = MenuModel::for_menu(
+                kind,
                 &open_groups,
+                &staged_menu,
                 &strings,
                 cfg!(target_os = "macos"),
             );
@@ -2132,12 +2627,36 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 ctx.at,
             ));
         }
+        // As the app: the strip's arrow, or the pane footer's button, opens the New Tab picker.
+        let mut opened = drawn
+            .strip_menu
+            .map(|at| (false, split_button::menu_place(at, false)));
         for event in &drawn.pane_events {
+            match *event {
+                PaneEvent::ProfileMenu(at) => {
+                    opened = Some((true, split_button::menu_place(at, true)));
+                }
+                PaneEvent::GroupProfileMenu { at, .. } => {
+                    opened = Some((true, MenuPlace::At(at)));
+                }
+                _ => {}
+            }
             if let PaneEvent::GroupMenu { id, at } = *event {
                 let collapsed = set.group(id).is_some_and(|g| g.collapsed);
                 let kind = MenuKind::Group { collapsed };
                 asked = Some((kind, set_groups(&set, Some(id)), at));
             }
+        }
+        if let Some((pane, at)) = opened {
+            model = Some(MenuModel::for_menu(
+                MenuKind::NewTabPicker { pane },
+                &MenuGroups::default(),
+                &staged_menu,
+                &strings,
+                cfg!(target_os = "macos"),
+            ));
+            place = at;
+            picker = true;
         }
         if let Some((kind, groups, at)) = asked {
             model = Some(MenuModel::with_groups(
@@ -2156,8 +2675,8 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         r.gpu.end_frame(&mut r.text);
     }
     // A click that missed its row would leave a picture of something else.
-    if clicks && submenu.is_none() {
-        return Err("the scene's click opened no submenu".to_owned());
+    if clicks && submenu.is_none() && !picker {
+        return Err("the scene's click opened no submenu or picker".to_owned());
     }
     let rgba = read_rgba(&r.gpu.device, &r.gpu.queue, &texture)?;
     let min_alpha = rgba.chunks_exact(4).map(|px| px[3]).min().unwrap_or(0);
@@ -2216,14 +2735,41 @@ pub fn require_gpu() -> bool {
     std::env::var("LUNE_REQUIRE_GPU").is_ok_and(|v| v == "1")
 }
 
+/// One GPU device at a time in this crate's tests, as in lune-termview's (`tests/common`): Windows'
+/// software adapter (WARP, `d3d10warp.dll`, what the CI VM has) crashes the process with an access
+/// violation when several devices render at once (F16).
+#[cfg(test)]
+static GPU_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held while a test's device exists. Take it before the device so it is released after it.
+#[cfg(test)]
+pub(crate) type GpuTurn = std::sync::MutexGuard<'static, ()>;
+
+/// Waits for the test before it to drop its device.
+#[cfg(test)]
+pub(crate) fn gpu_turn() -> GpuTurn {
+    // A failed test poisons the lock; the next test's device does not depend on that one.
+    GPU_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A directory name that does not exist yet. A crashed run leaves its directories behind and
+    /// a later run can get the same pid, so a taken name gets the first free `-<n>` suffix; nothing
+    /// left behind is touched.
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("luneterm-dump-{}-{tag}", std::process::id()));
-        assert!(!dir.exists(), "{} already exists", dir.display());
-        dir
+        let base = format!("luneterm-dump-{}-{tag}", std::process::id());
+        (0u32..1000)
+            .map(|n| match n {
+                0 => std::env::temp_dir().join(&base),
+                n => std::env::temp_dir().join(format!("{base}-{n}")),
+            })
+            .find(|dir| !dir.exists())
+            .unwrap_or_else(|| panic!("no free scratch name for {base}"))
     }
 
     #[test]
@@ -2256,6 +2802,7 @@ mod tests {
     /// smoothed frame differs from the unsmoothed one.
     #[test]
     fn the_text_setting_changes_pixels_not_geometry() {
+        let _turn = gpu_turn();
         let (on, off) = (scratch("text-on"), scratch("text-off"));
         let a = match dump_frames_text(&on, TextRendering::SMOOTH) {
             Ok(f) => f,
@@ -2278,12 +2825,15 @@ mod tests {
             changed += usize::from(bx != by);
         }
         assert!(changed > 0, "no dump differs between on and off");
+        std::fs::remove_dir_all(&on).expect("remove on");
+        std::fs::remove_dir_all(&off).expect("remove off");
     }
 
     /// Every scene is written, is the right size, is not blank, and two runs give byte-identical
     /// files.
     #[test]
     fn two_dumps_are_byte_identical() {
+        let _turn = gpu_turn();
         let (a, b) = (scratch("a"), scratch("b"));
         let gated = match dump_frames_gated(&a) {
             Ok(f) => f,
@@ -2414,6 +2964,22 @@ mod tests {
             } else {
                 assert_ne!(named(host), named(windows), "{host}");
             }
+        }
+        // The split buttons: the arrow, the two hover levels and the open picker are each their
+        // own picture, in the strip and in the pane's footer.
+        assert_ne!(named("strip-split@2x.png"), tabs);
+        for (a, b) in [
+            ("strip-split@2x.png", "strip-split-hover@2x.png"),
+            ("strip-split@2x.png", "menu-new-tab-in@2x.png"),
+            ("pane@2x.png", "pane-footer-split@2x.png"),
+            ("pane-footer-split@2x.png", "pane-footer-split-hover@2x.png"),
+            (
+                "pane-footer-split-hover@2x.png",
+                "pane-footer-split-arrow@2x.png",
+            ),
+            ("pane-footer-split-arrow@2x.png", "pane-new-tab-in@2x.png"),
+        ] {
+            assert_ne!(named(a), named(b), "{a} and {b}");
         }
         // The tooltip is not there at the first dwell and is there after the delay.
         assert_ne!(named("link-hover@2x.png"), named("link-tip@2x.png"));

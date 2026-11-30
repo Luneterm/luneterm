@@ -22,6 +22,8 @@ use lune_vt::{
 };
 use luneterm::app::cursor_of;
 use luneterm::links::{LinkKind, UriTable, scan_row};
+use luneterm::profiles::home::RealPaths;
+use luneterm::profiles::{Profile, ProfileColor, ProfileId, Share};
 use luneterm::render::{Content, Renderer};
 use luneterm::session::{
     Command, CopyResult, Exit, Geometry, HostPalette, SelectCmd, Session, SessionConfig,
@@ -135,6 +137,11 @@ pub(crate) const CASES: &[Case] = &[
         name: "closing a tab ends its processes",
         run: e16_close_ends_the_tab,
     },
+    Case {
+        id: "E17",
+        name: "profile tab",
+        run: e17_profile_tab,
+    },
 ];
 
 // ------------------------------------------------------------------------------- constants
@@ -193,6 +200,7 @@ fn spawn_pty(program: &Path, args: &[String]) -> Result<Box<dyn Pty>, String> {
         args: args.to_vec(),
         cwd: None,
         env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
+        env_remove: Vec::new(),
     };
     lune_pty::PortablePtyBackend::new()
         .spawn(&options, pty_size())
@@ -1234,8 +1242,10 @@ fn draw_png(r: &mut Renderer, grid: &mut Grid, cursor: &ViewportCursor) -> Resul
     for _ in 0..2 {
         let content = Content {
             title: None,
+            profile: None,
             tabs: &[],
             active_tab: None,
+            new_tab_arrow: None,
             pane_list: None,
             modal: None,
             maximized: false,
@@ -1924,7 +1934,7 @@ fn program_through(shell: &Path, name: &str) -> Result<(), String> {
         cwd: work.clone(),
         argv: program_argv("lt-e2e-prog"),
     };
-    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env)
+    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env, None)
         .map_err(|e| format!("{name}: refused: {e:?}"))?;
     ensure(options.program.as_deref() == Some(shell), || {
         format!("{name}: not started through the shell")
@@ -1936,7 +1946,7 @@ fn program_through(shell: &Path, name: &str) -> Result<(), String> {
         cwd: work.join("gone"),
         ..spec
     };
-    let mut options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &gone, &env)
+    let mut options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &gone, &env, None)
         .map_err(|e| format!("{name}: refused: {e:?}"))?;
     // The backend would refuse the missing directory itself; the shell starts in the home.
     options.cwd = Some(home.clone());
@@ -2006,7 +2016,7 @@ fn windows_program_tabs() -> CaseResult {
         cwd: work.clone(),
         argv: program_argv(&exe().display().to_string()),
     };
-    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env)
+    let options = spawn::program_spawn(&settings, spawn::Os::HOST, &lookup, &spec, &env, None)
         .map_err(|e| format!("refused: {e:?}"))?;
     let mark = lookup(ARGV_VARS[0]).unwrap_or_else(|| "<unset>".to_owned());
     check_report("windows", &argv_report(&options)?, &work, &mark)?;
@@ -2027,6 +2037,7 @@ fn windows_program_tabs() -> CaseResult {
             pty_size(),
             &spec,
             &tab,
+            None,
         );
         ensure(
             matches!(
@@ -2137,4 +2148,206 @@ echo job-ended
         })?;
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// ------------------------------------------------------------------------------- E17
+
+/// The variables the app's environment can carry that a profile tab's child must not inherit
+/// (D10) or must get from the profile (D5), set around the spawn.
+const E17_LEAK: &str = "/e17-leak-should-not-reach-the-child";
+
+/// Runs `body` with the app's own environment changed: each `(name, value)` set (`None`: removed)
+/// and put back after. The children inherit the process environment, which is the thing under
+/// test, so it has to be this process's.
+fn with_app_env<T>(vars: &[(&str, Option<&str>)], body: impl FnOnce() -> T) -> T {
+    let before: Vec<_> = vars
+        .iter()
+        .map(|(k, _)| (*k, std::env::var_os(k)))
+        .collect();
+    // SAFETY: the e2e runner starts a case on its main thread and no other thread of this
+    // process reads or writes the environment while a case's spawn runs (the rig's threads only
+    // touch PTYs and grids, and every earlier case has closed its rig).
+    unsafe {
+        for (k, v) in vars {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    let out = body();
+    // SAFETY: as above.
+    unsafe {
+        for (k, v) in before {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    out
+}
+
+/// The content of the last `tag[...]` on `flat` that was printed (the echo of the typed command has
+/// a `%` in it).
+fn printed_line(flat: &str, tag: &str) -> Option<String> {
+    let open = format!("{tag}[");
+    flat.match_indices(&open)
+        .filter_map(|(at, _)| flat[at + open.len()..].split_once(']'))
+        .map(|(body, _)| body)
+        .filter(|body| !body.contains('%'))
+        .last()
+        .map(str::to_owned)
+}
+
+/// A real `shell` started as a tab of `profile` through the functions the app calls
+/// (`launch_in_profile`), with no directory asked for. It runs `command` (a `printf` of a line
+/// that starts with `tag[`) once the shell reported its directory, and returns that directory and
+/// the printed line's content.
+fn profile_tab_prints(
+    shell: &Path,
+    profile: &Profile,
+    real: &RealPaths,
+    cfg: &Path,
+    tag: &str,
+    command: &str,
+) -> Result<(String, String), String> {
+    let settings = Settings {
+        shell: shell.display().to_string(),
+        ..Settings::default()
+    };
+    let tab = spawn::tab_env("/opt/lt e2e/luneterm", "E2eInstance_0123456789", 16);
+    let start = spawn::ProfileStart {
+        profile,
+        real: Some(real),
+        reconcile: true,
+    };
+    let (launched, outcomes) = with_app_env(
+        &[
+            ("XDG_CONFIG_HOME", Some(E17_LEAK)),
+            ("ZDOTDIR", Some(E17_LEAK)),
+            ("GIT_CONFIG_GLOBAL", Some(E17_LEAK)),
+            ("AWS_CONFIG_FILE", None),
+            ("AWS_SHARED_CREDENTIALS_FILE", None),
+            ("KUBECONFIG", None),
+            ("CLOUDSDK_CONFIG", None),
+        ],
+        || {
+            spawn::launch_in_profile(
+                &lune_pty::PortablePtyBackend::new(),
+                &settings,
+                pty_size(),
+                None,
+                cfg,
+                &tab,
+                &start,
+            )
+        },
+    );
+    ensure(outcomes.is_some_and(|o| !o.is_empty()), || {
+        "the profile's dotfiles were not reconciled".to_owned()
+    })?;
+    let (pty, _) = launched.map_err(|f| format!("spawn: {:?} ({})", f.kind, f.program))?;
+    let mut rig = Rig::start(pty, config(true))?;
+    let home = cfg
+        .join("profiles")
+        .join(profile.id.as_str())
+        .join("home")
+        .display()
+        .to_string();
+    // The first directory report: the profile's home, since none was asked for.
+    rig.wait("the profile tab's first directory report", WAIT, |r| {
+        r.seen.cwds.last().is_some_and(|c| c == &home)
+            && r.seen.marks.contains(&CommandMarkKind::PromptStart)
+    })?;
+    rig.type_text(command);
+    // The typed command echoes `tag[%s|...]`; the line the shell printed has no `%`.
+    let line = rig.wait(&format!("the {tag} line"), WAIT, |r| {
+        printed_line(&r.flat(), tag).is_some()
+    });
+    let flat = rig.flat();
+    ensure(rig.close(), || "close timed out".to_owned())?;
+    line?;
+    let printed = printed_line(&flat, tag).ok_or_else(|| format!("no {tag} line"))?;
+    Ok((home, printed))
+}
+
+/// A real zsh and a real bash started as tabs of a profile that shares the shell startup files: the
+/// child's `HOME` is the profile's home, `LUNETERM_CONFIG_DIR` the absolute scratch config
+/// directory, an `XDG_CONFIG_HOME` the app had is gone, and a variable the (fake) real startup file
+/// sets is there (the block ran). A second profile with cloud sharing gets the four variables.
+fn e17_profile_tab() -> CaseResult {
+    if let Some(s) = unix_only() {
+        return s;
+    }
+    let mut done = Vec::new();
+    let mut absent = Vec::new();
+    for name in ["zsh", "bash"] {
+        match find_on_path(name) {
+            Some(path) => done.push(profile_tab_reports(&path, name)?),
+            None => absent.push(name),
+        }
+    }
+    if done.is_empty() {
+        return skipped(format!("no zsh or bash on PATH ({absent:?})"));
+    }
+    if !absent.is_empty() {
+        eprintln!("E17: not run, shell absent: {absent:?}");
+    }
+    ok(done.join("; "))
+}
+
+fn profile_tab_reports(shell: &Path, name: &str) -> Result<String, String> {
+    let root = scratch_dir(&format!("p-{name}"))?;
+    let real_home = root.join("real");
+    let cfg = root.join("cfg");
+    for dir in [&real_home, &cfg] {
+        std::fs::create_dir(dir).map_err(|e| format!("create: {:?}", e.kind()))?;
+    }
+    let rc = if name == "zsh" { ".zshrc" } else { ".bashrc" };
+    let text = if name == "zsh" {
+        "PROMPT='%# '\nexport LT_MARK=from-real-rc\n"
+    } else {
+        "PS1='$ '\nexport LT_MARK=from-real-rc\n"
+    };
+    std::fs::write(real_home.join(rc), text).map_err(|e| format!("write rc: {:?}", e.kind()))?;
+    let real = RealPaths::detect(&cfg, Some(real_home.clone()), None, None)
+        .map_err(|e| format!("real paths: {e}"))?;
+    let profile = |id: &str, share: Share| Profile {
+        id: ProfileId::parse(id).expect("an id"),
+        name: id.to_owned(),
+        color: ProfileColor::Blue,
+        share,
+        unknown: Vec::new(),
+        share_unknown: Vec::new(),
+    };
+
+    let work = profile("p7k2m", Share::recommended());
+    let command = "printf 'E17[%s|%s|%s|%s]\\n' \"$HOME\" \"$LUNETERM_CONFIG_DIR\" \"${XDG_CONFIG_HOME-unset}\" \"$LT_MARK\"\r";
+    let (home, printed) = profile_tab_prints(shell, &work, &real, &cfg, "E17", command)?;
+    let want = format!("{home}|{}|unset|from-real-rc", cfg.display());
+    ensure(printed == want, || {
+        format!("{name}: printed {printed:?}, wanted {want:?}")
+    })?;
+
+    let cloud = profile(
+        "q8r3n",
+        Share {
+            cloud: true,
+            ..Share::recommended()
+        },
+    );
+    let command = "printf 'E17c[%s|%s|%s|%s]\\n' \"$AWS_CONFIG_FILE\" \"$AWS_SHARED_CREDENTIALS_FILE\" \"$KUBECONFIG\" \"$CLOUDSDK_CONFIG\"\r";
+    let (_, printed) = profile_tab_prints(shell, &cloud, &real, &cfg, "E17c", command)?;
+    let r = real_home.display();
+    let want = format!("{r}/.aws/config|{r}/.aws/credentials|{r}/.kube/config|{r}/.config/gcloud");
+    ensure(printed == want, || {
+        format!("{name}: cloud variables {printed:?}, wanted {want:?}")
+    })?;
+
+    // Only our own scratch directory is removed.
+    std::fs::remove_dir_all(&root).map_err(|e| format!("remove scratch: {:?}", e.kind()))?;
+    Ok(format!(
+        "{name}: HOME, LUNETERM_CONFIG_DIR, XDG_CONFIG_HOME gone, the real rc ran, cloud variables set"
+    ))
 }

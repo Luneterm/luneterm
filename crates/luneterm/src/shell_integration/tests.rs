@@ -540,6 +540,9 @@ mod fs {
         // `check_dir` against the real facts of a directory we made, with another euid.
         let cfg = scratch("owner");
         std::fs::create_dir_all(&cfg).expect("create");
+        // 0700, as the install makes its directories: `create_dir_all` follows the umask, and
+        // under 002 the directory would be group-writable and fail the check for that instead.
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         let facts = platform::facts(&cfg).expect("stat");
         let me = platform::euid();
         assert_eq!(check_dir(&facts, me), Ok(()));
@@ -552,4 +555,73 @@ mod fs {
 fn a_config_path_with_a_control_character_is_not_used() {
     assert_eq!(install(Path::new("/tmp/a\nb")), Err(Skip::Path));
     assert_eq!(install(Path::new("/tmp/a\u{1b}b")), Err(Skip::Path));
+}
+
+// ------------------------------------------------------------------ a profile tab's PowerShell
+
+fn loader_args(program: &str, args: &[&str], home: &str, os: Os, on: bool) -> Option<Vec<String>> {
+    let install = install_for_tests("C:\\cfg\\shell-integration");
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    profile_powershell(Some(program), &args, home, on.then_some(&install), os)
+}
+
+#[test]
+fn a_profile_tabs_powershell_gets_no_profile_and_a_loader_pinned_here() {
+    let home = r"C:\Users\o'brien\.luneterm\profiles\p7k2m\home";
+    let got = loader_args("pwsh.exe", &[], home, Os::Windows, false).expect("loader");
+    assert_eq!(&got[..3], ["-NoProfile", "-NoExit", "-Command"]);
+    assert_eq!(got.len(), 4);
+    let want = "$PROFILE = 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1'; \
+try { Set-Variable -Name HOME -Value 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home' -Force -Scope Global } catch {}; \
+try { (Get-PSProvider FileSystem).Home = 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home' } catch {}; \
+try { $null = [IO.Directory]::CreateDirectory('C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine'); Set-PSReadLineOption -HistorySavePath 'C:\\Users\\o''brien\\.luneterm\\profiles\\p7k2m\\home\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt' } catch {}; \
+if (Test-Path -LiteralPath $PROFILE) { try { $__lunetermProfileText = Get-Content -Raw -Encoding UTF8 -LiteralPath $PROFILE; if ($__lunetermProfileText) { Invoke-Expression $__lunetermProfileText } } catch { $_ } finally { Remove-Variable -Name __lunetermProfileText -ErrorAction SilentlyContinue } }";
+    assert_eq!(got[3], want);
+    // Windows PowerShell 5 has its own folder.
+    let legacy = loader_args("powershell.exe", &[], home, Os::Windows, false).expect("loader");
+    assert!(legacy[3].contains(r"\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'"));
+    assert!(!legacy[3].contains(r"\Documents\PowerShell\"));
+    // By a full path and in any case.
+    let by_path = loader_args(
+        r"C:\Program Files\PowerShell\7\PWSH.EXE",
+        &[],
+        home,
+        Os::Windows,
+        false,
+    )
+    .expect("loader");
+    assert!(by_path[3].contains(r"\Documents\PowerShell\"));
+}
+
+#[test]
+fn the_loader_runs_the_integration_script_last_when_the_setting_is_on() {
+    let home = r"C:\Users\ann\p\home";
+    let off = loader_args("pwsh.exe", &[], home, Os::Windows, false).expect("loader");
+    let on = loader_args("pwsh.exe", &[], home, Os::Windows, true).expect("loader");
+    let script = pwsh_command(&install_for_tests("C:\\cfg\\shell-integration").pwsh_script());
+    assert_eq!(on[3], format!("{}; {script}", off[3]));
+}
+
+#[test]
+fn only_powershell_without_arguments_on_windows_gets_a_loader() {
+    let home = r"C:\Users\ann\p\home";
+    // With arguments, cmd, another shell, and every other system: left alone (7.4).
+    assert_eq!(
+        loader_args("pwsh.exe", &["-NoLogo"], home, Os::Windows, true),
+        None
+    );
+    assert_eq!(loader_args("cmd.exe", &[], home, Os::Windows, true), None);
+    assert_eq!(loader_args("bash.exe", &[], home, Os::Windows, true), None);
+    assert_eq!(loader_args("pwsh", &[], "/h", Os::Macos, true), None);
+    assert_eq!(loader_args("pwsh", &[], "/h", Os::Linux, true), None);
+    assert_eq!(profile_powershell(None, &[], home, None, Os::Windows), None);
+}
+
+#[test]
+fn a_loaders_paths_cannot_end_the_literal_they_are_in() {
+    // Every path goes through pwsh_literal: a quote of any kind is doubled.
+    let home = "C:\\a b\\it\u{2019}s ' \" $x `y\\home";
+    let got = loader_args("pwsh.exe", &[], home, Os::Windows, false).expect("loader");
+    assert!(got[3].contains("it\u{2019}\u{2019}s '' \" $x `y"));
+    assert!(!got[3].contains("it\u{2019}s '"));
 }

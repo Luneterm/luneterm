@@ -19,7 +19,7 @@ pub fn new() -> io::Result<String> {
 }
 
 #[cfg(unix)]
-fn random(out: &mut [u8]) -> io::Result<()> {
+pub(crate) fn random(out: &mut [u8]) -> io::Result<()> {
     use std::io::Read;
 
     std::fs::File::open("/dev/urandom")?.read_exact(out)
@@ -27,7 +27,7 @@ fn random(out: &mut [u8]) -> io::Result<()> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn random(out: &mut [u8]) -> io::Result<()> {
+pub(crate) fn random(out: &mut [u8]) -> io::Result<()> {
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
     };
