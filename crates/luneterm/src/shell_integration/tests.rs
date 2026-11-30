@@ -540,6 +540,9 @@ mod fs {
         // `check_dir` against the real facts of a directory we made, with another euid.
         let cfg = scratch("owner");
         std::fs::create_dir_all(&cfg).expect("create");
+        // 0700, as the install makes its directories: `create_dir_all` follows the umask, and
+        // under 002 the directory would be group-writable and fail the check for that instead.
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         let facts = platform::facts(&cfg).expect("stat");
         let me = platform::euid();
         assert_eq!(check_dir(&facts, me), Ok(()));
