@@ -889,3 +889,185 @@ fn the_sweep_leaves_a_renamed_folder_that_is_a_link() {
         Err(DeleteError::Link)
     );
 }
+
+// ------------------------------------------------------------------------------- mount points
+
+/// A staged mount table of exactly these points (a real mount needs privileges).
+fn table(points: Vec<PathBuf>) -> impl Fn() -> io::Result<Vec<PathBuf>> {
+    move || Ok(points.clone())
+}
+
+fn unreadable() -> io::Result<Vec<PathBuf>> {
+    Err(io::ErrorKind::PermissionDenied.into())
+}
+
+/// [`commit_and_erase`] with the children exited and a staged table; its messages and outcome.
+fn commit_with(
+    config: &Path,
+    pid: &ProfileId,
+    real: &RealPaths,
+    mounts: MountTable,
+) -> (Vec<Message>, Done) {
+    let mut got = Vec::new();
+    let done = commit_and_erase(config, pid, Some(real), true, mounts, &mut |m| got.push(m));
+    (got, done)
+}
+
+#[cfg(unix)]
+#[test]
+fn mountinfo_lines_give_their_unescaped_mount_points() {
+    let table = b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+        41 22 0:40 / /home/u/.luneterm/profiles/p7k2m/home/my\\040drive rw - fuse.rclone r: rw\n\
+        42 22 0:41 /x /a\\011b\\012c\\134d rw - tmpfs tmpfs rw\n";
+    let points = mounts::parse_mountinfo(table).expect("parsed");
+    assert_eq!(
+        points,
+        vec![
+            PathBuf::from("/"),
+            PathBuf::from("/home/u/.luneterm/profiles/p7k2m/home/my drive"),
+            PathBuf::from("/a\tb\nc\\d"),
+        ]
+    );
+    assert_eq!(
+        mounts::parse_mountinfo(b"").expect("empty"),
+        Vec::<PathBuf>::new()
+    );
+    for bad in [
+        &b"22 1 8:1 /\n"[..],
+        b"22 1 8:1 / relative rw - ext4 x rw\n",
+        b"22 1 8:1 / /a\\04 rw - ext4 x rw\n",
+        b"22 1 8:1 / /a\\08x rw - ext4 x rw\n",
+        b"22 1 8:1 / /a\\400 rw - ext4 x rw\n",
+        b"22 1 8:1 / /a\\ rw - ext4 x rw\n",
+    ] {
+        assert!(mounts::parse_mountinfo(bad).is_err());
+    }
+}
+
+/// The real table of this OS: `/` is a mount point on Linux and macOS (a known answer); Windows
+/// has none to read.
+#[test]
+fn the_real_mount_table_is_read() {
+    let points = mounts::mount_points().expect("mount table");
+    if cfg!(windows) {
+        assert!(points.is_empty());
+    } else {
+        assert!(
+            points.iter().any(|p| p == Path::new("/")),
+            "{} points",
+            points.len()
+        );
+        assert!(points.iter().all(|p| p.is_absolute()));
+    }
+}
+
+/// A file system mounted at or under the profile's folder: refused before the rename as "in use";
+/// nothing on disk changes, the files "in the mount" are still there.
+#[test]
+fn a_mount_point_in_the_folder_refuses_the_delete_before_the_rename() {
+    let (s, config, _profiles, real, pid) = setup("mounted");
+    let remote = s.file("cfg/profiles/p7k2m/home/drive/remote.txt", b"remote");
+    let folder = profile_dir(&config, &pid);
+    for point in [
+        folder.join("home/drive"),
+        folder.join("home"),
+        folder.clone(),
+    ] {
+        let mounts = table(vec![PathBuf::from("/"), point]);
+        assert_eq!(
+            check_profile_dir_in(&config, &pid, Some(&real), &mounts),
+            Err(DeleteError::Mounted)
+        );
+        let (messages, done) = commit_with(&config, &pid, &real, &mounts);
+        assert_eq!(done, Done::NotDeleted(NotDeleted::InUse));
+        assert!(!committed(&messages));
+        assert_eq!(listing(&config), vec!["p7k2m".to_owned()]);
+        assert_eq!(fs::read(&remote).expect("remote"), b"remote");
+    }
+}
+
+/// A mount table that cannot be read: nothing is renamed or erased.
+#[test]
+fn an_unreadable_mount_table_refuses_the_delete() {
+    let (s, config, _profiles, real, pid) = setup("no-table");
+    let history = s.file("cfg/profiles/p7k2m/home/.zsh_history", b"ls\n");
+    let (messages, done) = commit_with(&config, &pid, &real, &unreadable);
+    assert_eq!(
+        done,
+        Done::NotDeleted(NotDeleted::Unchecked(DeleteError::Io(
+            io::ErrorKind::PermissionDenied
+        )))
+    );
+    assert!(!committed(&messages));
+    assert_eq!(fs::read(&history).expect("history"), b"ls\n");
+}
+
+/// Mount points beside the folder, above it, or sharing its name as a prefix do not stop it.
+#[test]
+fn mount_points_outside_the_folder_do_not_stop_the_delete() {
+    let (s, config, _profiles, real, pid) = setup("mounted-beside");
+    s.file("cfg/profiles/p7k2m/home/.zsh_history", b"ls\n");
+    let other = s.dir("cfg/profiles/p7k2mx/home");
+    let mounts = table(vec![
+        PathBuf::from("/"),
+        config.clone(),
+        config.join("profiles"),
+        config.join("profiles/p7k2mx"),
+        other.clone(),
+    ]);
+    let (messages, done) = commit_with(&config, &pid, &real, &mounts);
+    assert!(committed(&messages));
+    assert_eq!(done, Done::Deleted);
+    assert_eq!(listing(&config), vec!["p7k2mx".to_owned()]);
+}
+
+/// A mount point that shows up in the renamed folder (or a table that cannot be read then): a
+/// leftover, nothing erased.
+#[test]
+fn a_mount_point_in_the_renamed_folder_is_a_leftover_and_nothing_is_erased() {
+    let (s, config, _profiles, real, pid) = setup("mounted-trash");
+    let trash = Trash::new(&pid, 3);
+    let at = config.join("profiles").join(trash.name());
+    fs::rename(profile_dir(&config, &pid), &at).expect("rename");
+    let remote = s.file(
+        &format!("cfg/profiles/{}/home/drive/remote.txt", trash.name()),
+        b"remote",
+    );
+    let mounts = table(vec![at.join("home/drive")]);
+    assert_eq!(
+        erase(&config, &trash, Some(&real), &mounts),
+        Done::Leftover(at.clone(), DeleteError::Mounted)
+    );
+    assert!(matches!(
+        erase(&config, &trash, Some(&real), &unreadable),
+        Done::Leftover(_, DeleteError::Io(_))
+    ));
+    assert_eq!(fs::read(&remote).expect("remote"), b"remote");
+}
+
+/// The start sweep checks the mount table as the worker does: a renamed folder with a mount point
+/// in it, or any while the table cannot be read, is left whole; one without is erased.
+#[test]
+fn the_sweep_leaves_a_renamed_folder_with_a_mount_point() {
+    let (s, config, _profiles, real, pid) = setup("sweep-mount");
+    let mounted = Trash::new(&pid, 1);
+    let plain = Trash::new(&pid, 2);
+    let remote = s.file(
+        &format!("cfg/profiles/{}/home/drive/remote.txt", mounted.name()),
+        b"remote",
+    );
+    let kept = s.file(&format!("cfg/profiles/{}/home/.x", plain.name()), b"x");
+    fs::remove_dir_all(profile_dir(&config, &pid)).expect("live folder");
+    sweep_in(&config, Some(&real), &unreadable);
+    assert_eq!(fs::read(&kept).expect("kept while unreadable"), b"x");
+    let mounts = table(vec![
+        PathBuf::from("/"),
+        config
+            .join("profiles")
+            .join(mounted.name())
+            .join("home/drive"),
+    ]);
+    sweep_in(&config, Some(&real), &mounts);
+    assert_eq!(listing(&config), vec![mounted.name()]);
+    assert_eq!(fs::read(&remote).expect("remote"), b"remote");
+}

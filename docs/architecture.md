@@ -1865,20 +1865,27 @@ stays listed; after it the profile is gone and only leftovers can remain (`profi
 3. Worker, immediately before the rename: the config directory is absolute and UTF-8; `profiles` and
    `profiles/<id>` are real directories (not links, no Windows reparse point, on Unix owned by this
    user); the canonical folder sits directly in the canonical `profiles` under its own name; the real
-   home is not inside it. The config directory itself may be a link, nothing below it may.
+   home is not inside it. The config directory itself may be a link, nothing below it may. No file
+   system is mounted at or under the canonical folder (an `sshfs`, `rclone mount` or bind mount the
+   user put in the profile's home; its daemon outlives the closed tabs, and `remove_dir_all` has no
+   device check, so it would erase the mounted files): Linux reads `/proc/self/mountinfo`, macOS
+   `getfsstat` (`MNT_NOWAIT`), compared by path component; a mount table that cannot be read fails
+   the check. Windows has no table to read: a volume mount point is a reparse point, refused at the
+   folder and not descended into below it (`profiles/delete/mounts.rs`).
 4. Worker: rename to `.deleted-<id>-<n>`. On Windows an in-use error is retried every 100 ms for up
    to 3 s.
 5. UI, on the worker's message: the profile leaves the list (and "Use for new tabs") and
    `profiles.json` is saved.
-6. Worker: the checks of 3 on the renamed folder, then `std::fs::remove_dir_all` (it follows no
-   link; there is no hand-written walk).
+6. Worker: the checks of 3 on the renamed folder (the mount table again: on Linux and macOS a mount
+   moves with a renamed parent, measured), then `std::fs::remove_dir_all` (it follows no link; there
+   is no hand-written walk).
 
-A refusal before the rename shows why ("a program in it did not stop", "its folder is in use", "its
-folder could not be checked", "this Luneterm was started inside it"). A failure after it leaves a
+A refusal before the rename shows why ("a program in it did not stop", "its folder is in use" (also
+for a mount point in it), "its folder could not be checked", "this Luneterm was started inside it"). A failure after it leaves a
 **leftover**: the profile is deleted and the notice names the folder. At every start, a listed
 profile whose folder was renamed but whose removal from the list was not saved is dropped (its saved
-tabs are not restored), and each `.deleted-<id>-<n>` folder is checked and erased again on a thread;
-a failure is one line on stderr, and no other entry is touched.
+tabs are not restored), and each `.deleted-<id>-<n>` folder is checked (mount points included) and
+erased again on a thread; a failure is one line on stderr, and no other entry is touched.
 
 Limits:
 
@@ -1887,6 +1894,8 @@ Limits:
   Windows one that holds the folder makes the rename fail, and nothing is deleted).
 - On Linux under a pid 1 that never reaps (a container without an init) the delete reports a program
   that did not stop.
+- A file system mounted in the profile's folder after the check and before the erase (a window of
+  one rename) is not seen; the check refuses any mounted before.
 - A read-only directory inside (Go's module cache is 0555) cannot be erased and is reported as a
   leftover.
 - A listed profile whose folder is missing cannot be deleted until a tab or the page's reveal button

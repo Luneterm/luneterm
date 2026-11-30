@@ -16,6 +16,10 @@
 //!    Windows reparse point, owned by the effective user on Unix), the canonical entry sits
 //!    directly in the canonical `profiles` under its own name, and the real home is not inside
 //!    it. The config directory itself may be a link (a dotfile manager's); nothing below it may.
+//!    No mount point lies at or under the canonical entry ([`mounts`]; an unreadable mount table
+//!    fails the check): `remove_dir_all` has no device check and would erase a mounted file
+//!    system's files (an `sshfs` or `rclone mount` the user put in the profile's home, whose daemon
+//!    the closed tabs do not stop).
 //!  - The erase is `std::fs::remove_dir_all`, never a hand-written walk: std does not follow
 //!    links and guards the race between the check and the removal with directory-relative calls
 //!    (`openat`/`unlinkat` on Unix, handle-relative on Windows). A read-only directory inside is
@@ -49,6 +53,9 @@ const RENAME_WAIT: Duration = Duration::from_secs(3);
 pub const WORKER_THREAD: &str = "luneterm-profile-delete";
 /// What every renamed folder's name starts with. A [`ProfileId`] never starts with `.`.
 const TRASH_PREFIX: &str = ".deleted-";
+/// The mount points the checks look at: [`mounts::mount_points`], or a staged table in tests.
+type MountTable<'a> = &'a dyn Fn() -> io::Result<Vec<PathBuf>>;
+
 /// Free trash names tried before the rename gives up (the clock gave the same one).
 const TRASH_TRIES: u128 = 16;
 
@@ -68,6 +75,8 @@ pub enum DeleteError {
     NoHome,
     /// The real home is inside the folder: this Luneterm was started from one of its tabs.
     InsideThisApp,
+    /// A mount point lies at or under the folder: erasing it would erase another file system.
+    Mounted,
     Io(io::ErrorKind),
 }
 
@@ -76,7 +85,8 @@ pub enum DeleteError {
 pub enum NotDeleted {
     /// A child of its tabs was not seen to exit in time.
     StillRunning,
-    /// Windows: the rename kept failing on a handle inside the folder.
+    /// Windows: the rename kept failing on a handle inside the folder. Any OS: a file system is
+    /// mounted at or under the folder ([`DeleteError::Mounted`]).
     InUse,
     /// The folder failed its check ([`check_profile_dir`]).
     Unchecked(DeleteError),
@@ -228,11 +238,14 @@ fn home_inside(dir: &Path, real: Option<&RealPaths>) -> Result<bool, DeleteError
     })
 }
 
-/// The checks of 10.3 for `<config_dir>/profiles/<name>`; the path when all hold.
+/// The checks of 10.3 for `<config_dir>/profiles/<name>`, then that no mount point of `mounts`
+/// lies at or under the canonical entry (component-wise); the path when all hold. A table that
+/// cannot be read fails the check.
 fn check_entry(
     config_dir: &Path,
     name: &str,
     real: Option<&RealPaths>,
+    mounts: MountTable,
 ) -> Result<PathBuf, DeleteError> {
     let config = config_of(config_dir)?;
     let profiles = config.join("profiles");
@@ -250,6 +263,13 @@ fn check_entry(
     if home_inside(&dir, real)? {
         return Err(DeleteError::InsideThisApp);
     }
+    if mounts()
+        .map_err(io)?
+        .iter()
+        .any(|p| p.starts_with(&canonical))
+    {
+        return Err(DeleteError::Mounted);
+    }
     Ok(dir)
 }
 
@@ -261,7 +281,16 @@ pub fn check_profile_dir(
     id: &ProfileId,
     real: Option<&RealPaths>,
 ) -> Result<PathBuf, DeleteError> {
-    let dir = check_entry(config_dir, id.as_str(), real)?;
+    check_profile_dir_in(config_dir, id, real, &mounts::mount_points)
+}
+
+fn check_profile_dir_in(
+    config_dir: &Path,
+    id: &ProfileId,
+    real: Option<&RealPaths>,
+    mounts: MountTable,
+) -> Result<PathBuf, DeleteError> {
+    let dir = check_entry(config_dir, id.as_str(), real, mounts)?;
     debug_assert_eq!(dir, profile_dir(config_dir, id));
     Ok(dir)
 }
@@ -272,7 +301,7 @@ pub fn check_trash(
     trash: &Trash,
     real: Option<&RealPaths>,
 ) -> Result<PathBuf, DeleteError> {
-    check_entry(config_dir, &trash.name(), real)
+    check_entry(config_dir, &trash.name(), real, &mounts::mount_points)
 }
 
 /// The UI's own check before anything closes: a Luneterm started inside the profile cannot
@@ -414,7 +443,14 @@ pub fn run(job: Job, exit_wait: Duration, send: &mut dyn FnMut(Message)) {
         // Every one is waited for, also after one did not exit.
         exited &= session.close_reaped(deadline.saturating_duration_since(Instant::now()));
     }
-    let done = commit_and_erase(&config_dir, &id, real.as_ref(), exited, send);
+    let done = commit_and_erase(
+        &config_dir,
+        &id,
+        real.as_ref(),
+        exited,
+        &mounts::mount_points,
+        send,
+    );
     send(Message::Done {
         id,
         name,
@@ -428,14 +464,16 @@ fn commit_and_erase(
     id: &ProfileId,
     real: Option<&RealPaths>,
     exited: bool,
+    mounts: MountTable,
     send: &mut dyn FnMut(Message),
 ) -> Done {
     if !exited {
         return Done::NotDeleted(NotDeleted::StillRunning);
     }
-    let dir = match check_profile_dir(config_dir, id, real) {
+    let dir = match check_profile_dir_in(config_dir, id, real, mounts) {
         Ok(dir) => dir,
         Err(DeleteError::InsideThisApp) => return Done::NotDeleted(NotDeleted::InsideThisApp),
+        Err(DeleteError::Mounted) => return Done::NotDeleted(NotDeleted::InUse),
         Err(e) => return Done::NotDeleted(NotDeleted::Unchecked(e)),
     };
     let trash = match rename_out(&dir, config_dir, id) {
@@ -443,13 +481,14 @@ fn commit_and_erase(
         Err(why) => return Done::NotDeleted(why),
     };
     send(Message::Committed(id.clone()));
-    erase(config_dir, &trash, real)
+    erase(config_dir, &trash, real, mounts)
 }
 
-/// Checks the renamed folder, then `remove_dir_all` of it.
-fn erase(config_dir: &Path, trash: &Trash, real: Option<&RealPaths>) -> Done {
+/// Checks the renamed folder (a mount point in it is a leftover, nothing erased), then
+/// `remove_dir_all` of it.
+fn erase(config_dir: &Path, trash: &Trash, real: Option<&RealPaths>, mounts: MountTable) -> Done {
     let path = config_dir.join("profiles").join(trash.name());
-    match check_trash(config_dir, trash, real) {
+    match check_entry(config_dir, &trash.name(), real, mounts) {
         Ok(checked) => match fs::remove_dir_all(&checked) {
             Ok(()) => Done::Deleted,
             Err(e) => Done::Leftover(checked, DeleteError::Io(e.kind())),
@@ -540,11 +579,15 @@ pub fn replay_commits(config_dir: &Path, profiles: &mut Profiles) -> Vec<Profile
 }
 
 /// At start, on a thread (10.7): every `.deleted-<valid id>-<digits>` in `profiles` is checked
-/// ([`check_trash`]) and erased. A failure is one stderr line with a kind; no other entry is
-/// touched.
+/// ([`check_trash`], so one with a mount point in it is left whole) and erased. A failure is one
+/// stderr line with a kind; no other entry is touched.
 pub fn sweep(config_dir: &Path, real: Option<&RealPaths>) {
+    sweep_in(config_dir, real, &mounts::mount_points);
+}
+
+fn sweep_in(config_dir: &Path, real: Option<&RealPaths>, mounts: MountTable) {
     for trash in trashes(config_dir) {
-        let result = check_trash(config_dir, &trash, real)
+        let result = check_entry(config_dir, &trash.name(), real, mounts)
             .and_then(|path| fs::remove_dir_all(path).map_err(|e| DeleteError::Io(e.kind())));
         if let Err(e) = result {
             eprintln!("luneterm: a deleted profile's folder was not erased: {e:?}");
@@ -640,6 +683,8 @@ pub fn required_keys() -> Vec<String> {
     .map(str::to_owned)
     .collect()
 }
+
+mod mounts;
 
 #[cfg(test)]
 mod tests;
