@@ -1894,8 +1894,8 @@ Limits:
   Windows one that holds the folder makes the rename fail, and nothing is deleted).
 - On Linux under a pid 1 that never reaps (a container without an init) the delete reports a program
   that did not stop.
-- A file system mounted in the profile's folder after the check and before the erase (a window of
-  one rename) is not seen; the check refuses any mounted before.
+- A file system mounted in the profile's folder after the last check (immediately before the
+  erase) is not seen; any mounted before it is refused.
 - A read-only directory inside (Go's module cache is 0555) cannot be erased and is reported as a
   leftover.
 - A listed profile whose folder is missing cannot be deleted until a tab or the page's reveal button
