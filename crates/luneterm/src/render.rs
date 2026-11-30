@@ -1764,6 +1764,30 @@ mod pool_tests {
     }
 }
 
+/// A test's renderer with the crate's GPU turn ([`crate::dump::gpu_turn`]): the renderer (and
+/// its device) is dropped first, then the turn is released. A test that wants a second one drops
+/// the first, or it waits for itself.
+#[cfg(test)]
+struct Held {
+    r: Renderer,
+    _turn: crate::dump::GpuTurn,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for Held {
+    type Target = Renderer;
+    fn deref(&self) -> &Renderer {
+        &self.r
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Renderer {
+        &mut self.r
+    }
+}
+
 #[cfg(test)]
 mod text_tests {
     use super::*;
@@ -1772,11 +1796,12 @@ mod text_tests {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
     const SIZE: (u32, u32) = (640, 400);
 
-    fn renderer() -> Option<Renderer> {
+    fn renderer() -> Option<Held> {
         renderer_with(&Settings::default().clamped())
     }
 
-    fn renderer_with(settings: &Settings) -> Option<Renderer> {
+    fn renderer_with(settings: &Settings) -> Option<Held> {
+        let turn = crate::dump::gpu_turn();
         let gpu = match pollster::block_on(Gpu::new(lune_ui::gpu::instance(None), None)) {
             Ok(gpu) => gpu,
             Err(e) if crate::dump::require_gpu() => {
@@ -1787,13 +1812,10 @@ mod text_tests {
                 return None;
             }
         };
-        Some(Renderer::new(
-            gpu,
-            fonts::bundled_text_cache(),
-            FORMAT,
-            settings,
-            true,
-        ))
+        Some(Held {
+            r: Renderer::new(gpu, fonts::bundled_text_cache(), FORMAT, settings, true),
+            _turn: turn,
+        })
     }
 
     /// `set_glass` is the one door: the renderer's theme and tint are the pair's.
@@ -1833,6 +1855,7 @@ mod text_tests {
     fn the_setting_picks_the_starting_text_rendering() {
         let Some(r) = renderer() else { return };
         assert_eq!(r.text_rendering(), TextRendering::SMOOTH);
+        drop(r);
         let off = Settings {
             font_smoothing: false,
             ..Settings::default()
@@ -1846,7 +1869,9 @@ mod text_tests {
     /// change reaches all of them on the next frame.
     #[test]
     fn one_setting_reaches_the_frame_and_every_grid_view() {
-        let Some(mut r) = renderer() else { return };
+        let Some(mut held) = renderer() else { return };
+        // The plain `&mut Renderer`, so its fields borrow apart.
+        let r = &mut *held;
         let texture = lune_ui::dump::target(&r.gpu.device, FORMAT, SIZE);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let input = lune_ui::input::RawInput {
@@ -1973,7 +1998,8 @@ mod switch_harness {
         g
     }
 
-    fn renderer(text: TextRendering) -> Option<Renderer> {
+    fn renderer(text: TextRendering) -> Option<Held> {
+        let turn = crate::dump::gpu_turn();
         let gpu = match pollster::block_on(Gpu::new(lune_ui::gpu::instance(None), None)) {
             Ok(gpu) => gpu,
             Err(e) if crate::dump::require_gpu() => {
@@ -1993,7 +2019,7 @@ mod switch_harness {
         );
         r.set_text_rendering(text);
         r.set_phase_trace(true);
-        Some(r)
+        Some(Held { r, _turn: turn })
     }
 
     /// The smallest logical window (in 8 px steps) whose grid holds `cols` x `rows`.

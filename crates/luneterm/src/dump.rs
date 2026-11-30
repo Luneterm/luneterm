@@ -2735,14 +2735,41 @@ pub fn require_gpu() -> bool {
     std::env::var("LUNE_REQUIRE_GPU").is_ok_and(|v| v == "1")
 }
 
+/// One GPU device at a time in this crate's tests, as in lune-termview's (`tests/common`): Windows'
+/// software adapter (WARP, `d3d10warp.dll`, what the CI VM has) crashes the process with an access
+/// violation when several devices render at once (F16).
+#[cfg(test)]
+static GPU_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held while a test's device exists. Take it before the device so it is released after it.
+#[cfg(test)]
+pub(crate) type GpuTurn = std::sync::MutexGuard<'static, ()>;
+
+/// Waits for the test before it to drop its device.
+#[cfg(test)]
+pub(crate) fn gpu_turn() -> GpuTurn {
+    // A failed test poisons the lock; the next test's device does not depend on that one.
+    GPU_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A directory name that does not exist yet. A crashed run leaves its directories behind and
+    /// a later run can get the same pid, so a taken name gets the first free `-<n>` suffix; nothing
+    /// left behind is touched.
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("luneterm-dump-{}-{tag}", std::process::id()));
-        assert!(!dir.exists(), "{} already exists", dir.display());
-        dir
+        let base = format!("luneterm-dump-{}-{tag}", std::process::id());
+        (0u32..1000)
+            .map(|n| match n {
+                0 => std::env::temp_dir().join(&base),
+                n => std::env::temp_dir().join(format!("{base}-{n}")),
+            })
+            .find(|dir| !dir.exists())
+            .unwrap_or_else(|| panic!("no free scratch name for {base}"))
     }
 
     #[test]
@@ -2775,6 +2802,7 @@ mod tests {
     /// smoothed frame differs from the unsmoothed one.
     #[test]
     fn the_text_setting_changes_pixels_not_geometry() {
+        let _turn = gpu_turn();
         let (on, off) = (scratch("text-on"), scratch("text-off"));
         let a = match dump_frames_text(&on, TextRendering::SMOOTH) {
             Ok(f) => f,
@@ -2797,12 +2825,15 @@ mod tests {
             changed += usize::from(bx != by);
         }
         assert!(changed > 0, "no dump differs between on and off");
+        std::fs::remove_dir_all(&on).expect("remove on");
+        std::fs::remove_dir_all(&off).expect("remove off");
     }
 
     /// Every scene is written, is the right size, is not blank, and two runs give byte-identical
     /// files.
     #[test]
     fn two_dumps_are_byte_identical() {
+        let _turn = gpu_turn();
         let (a, b) = (scratch("a"), scratch("b"));
         let gated = match dump_frames_gated(&a) {
             Ok(f) => f,
