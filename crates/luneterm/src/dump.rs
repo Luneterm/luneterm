@@ -2375,6 +2375,8 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
         start: (2, 4),
         end: (4, 30),
         kind: SelectionKind::Linear,
+        continues_above: false,
+        continues_below: false,
     }];
     let mut model = match scene.menu {
         MenuScene::None => None,

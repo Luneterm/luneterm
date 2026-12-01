@@ -957,6 +957,7 @@ impl Renderer {
             blink_on: content.blink_on,
             selection: content.selection,
             hover_link: content.hover_link,
+            hug_text: false,
         };
         self.term.set_opacity(content.grid_alpha);
         self.term.update(
@@ -985,6 +986,7 @@ impl Renderer {
                 blink_on: content.blink_on,
                 selection: &[],
                 hover_link: 0,
+                hug_text: false,
             };
             fv.view.update(
                 &mut self.text.fonts,

@@ -53,6 +53,7 @@ fn view() -> ViewState<'static> {
         blink_on: true,
         selection: &[],
         hover_link: 0,
+        hug_text: false,
     }
 }
 

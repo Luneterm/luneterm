@@ -6,14 +6,15 @@
 //! buffer, so rows never overlap and an unchanged row is never rewritten. Growing `cap` (or the
 //! row count) re-creates the buffers and rewrites every row in the same `prepare`. Draws are one
 //! instanced draw per non-empty row and kind, in the D9 order; the overlay (cursor, selection,
-//! link hover) lives in one small buffer rewritten every frame.
+//! link hover) lives in one small buffer rewritten every frame and is drawn by its own pipeline
+//! (rounded corners).
 
 use cosmic_text::FontSystem;
 use lune_ui::custom::{CustomDraw, CustomFrame};
 use lune_ui::text::TextRendering;
 
 use crate::atlas::{Atlas, Page};
-use crate::build::{Builder, DecoInst, GlyphInst, RectInst, RowInstances};
+use crate::build::{Builder, DecoInst, GlyphInst, OverlayInst, RectInst, RowInstances};
 use crate::layout::CellMetrics;
 use crate::model::{Grid, ViewState};
 use crate::text::TermFonts;
@@ -62,6 +63,7 @@ struct RowBuffers {
 #[derive(Debug)]
 struct Pipelines {
     rect: wgpu::RenderPipeline,
+    overlay: wgpu::RenderPipeline,
     mask: wgpu::RenderPipeline,
     color: wgpu::RenderPipeline,
     deco: wgpu::RenderPipeline,
@@ -99,7 +101,7 @@ pub struct TermView {
     drawn: Vec<[u32; 4]>,
     overlay_buf: Option<(wgpu::Buffer, usize)>,
     overlay_n: u32,
-    overlay_scratch: Vec<RectInst>,
+    overlay_scratch: Vec<OverlayInst>,
 }
 
 impl TermView {
@@ -306,7 +308,7 @@ impl TermView {
             let cap = n.next_power_of_two().max(16);
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("termview overlay"),
-                size: (cap * STRIDE[0]) as u64,
+                size: (cap * std::mem::size_of::<OverlayInst>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -362,7 +364,7 @@ impl CustomDraw for TermView {
         if self.overlay_n > 0
             && let Some((buf, _)) = &self.overlay_buf
         {
-            pass.set_pipeline(&self.pipelines.rect);
+            pass.set_pipeline(&self.pipelines.overlay);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..4, 0..self.overlay_n);
         }
@@ -444,8 +446,16 @@ fn make_pipelines(
     let rect_layout = instance_layout(STRIDE[0], &rect_attrs);
     let glyph_layout = instance_layout(STRIDE[1], &glyph_attrs);
     let deco_layout = instance_layout(STRIDE[3], &deco_attrs);
+    // an `OverlayInst` has the layout of a `DecoInst`: three vec4s
+    let overlay_layout = instance_layout(std::mem::size_of::<OverlayInst>(), &deco_attrs);
     Pipelines {
         rect: make("termview rects", "vs_rect", "fs_rect", rect_layout),
+        overlay: make(
+            "termview overlay",
+            "vs_overlay",
+            "fs_overlay",
+            overlay_layout,
+        ),
         mask: make(
             "termview mask glyphs",
             "vs_glyph",

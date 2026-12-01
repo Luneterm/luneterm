@@ -300,6 +300,8 @@ struct Scene {
     focused: bool,
     blink_on: bool,
     selection: Vec<SelectionRange>,
+    /// The theme's selection corner radius, logical px.
+    selection_radius: f32,
     hover_link: u32,
 }
 
@@ -314,6 +316,7 @@ impl Scene {
             focused: true,
             blink_on: true,
             selection: Vec::new(),
+            selection_radius: TermTheme::lunegit_one_dark().selection_radius,
             hover_link: 0,
         }
     }
@@ -342,18 +345,16 @@ fn render_with(
     clear: [u8; 4],
     text: TextRendering,
 ) -> Frame {
-    let mut tv = TermView::new(
-        &cx.device,
-        FORMAT,
-        cx.fonts.clone(),
-        TermTheme::lunegit_one_dark(),
-    );
+    let mut theme = TermTheme::lunegit_one_dark();
+    theme.selection_radius = scene.selection_radius;
+    let mut tv = TermView::new(&cx.device, FORMAT, cx.fonts.clone(), theme);
     let view = ViewState {
         cursor: scene.cursor,
         focused: scene.focused,
         blink_on: scene.blink_on,
         selection: &scene.selection,
         hover_link: scene.hover_link,
+        hug_text: false,
     };
     tv.update(
         &mut cx.fs,
@@ -797,7 +798,11 @@ fn selection_scene() -> Scene {
         start: a,
         end: b,
         kind,
+        continues_above: false,
+        continues_below: false,
     };
+    // square corners: this golden pins which cells a selection covers and in what colour
+    sc.selection_radius = 0.0;
     sc.selection = vec![
         sel((0, 8), (2, 10), SelectionKind::Linear),
         sel((6, 12), (4, 5), SelectionKind::Block),

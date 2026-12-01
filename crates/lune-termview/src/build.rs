@@ -18,21 +18,36 @@ use crate::atlas::{AtlasCore, AtlasKey, CustomKey, Entry, Full, Page, SwashRaste
 use crate::contain::{base_advance, glyph_x, is_blank, next_cell_blank, place};
 use crate::custom_glyphs::has_custom_char;
 use crate::layout::{CellMetrics, GridLayout};
-use crate::model::{Attrs, Cell, Cursor, CursorShape, Grid, UnderlineStyle, ViewState};
+use crate::model::{
+    Attrs, Cell, Cursor, CursorShape, Grid, SelectionRange, UnderlineStyle, ViewState,
+};
 use crate::text::{ShapedGlyph, Shaper, TermFonts, cell_metrics};
 use crate::theme::{TermTheme, resolve};
 
 /// Most glyphs drawn for one cell (plan D11): a combining-mark flood stays bounded.
 pub const MAX_GLYPHS_PER_CELL: usize = 8;
 
-/// A filled rectangle (cell backgrounds, cursor, selection, link hover). Physical px,
-/// premultiplied colour.
+/// A filled rectangle (cell backgrounds). Physical px, premultiplied colour.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct RectInst {
     /// x, y, w, h
     pub rect: [f32; 4],
     pub color: [f32; 4],
+}
+
+/// A rectangle with rounded corners (cursor, selection, link hover). Physical px, premultiplied
+/// colour.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct OverlayInst {
+    /// x, y, w, h of the core rectangle.
+    pub rect: [f32; 4],
+    pub color: [f32; 4],
+    /// Corner radii: top-left, top-right, bottom-right, bottom-left. `> 0` cuts a convex quarter
+    /// circle out of that corner; `< 0` adds a concave fillet of `-r` px outside the core on that
+    /// side, in the band between `rect`'s top and bottom; `0` is square.
+    pub radii: [f32; 4],
 }
 
 /// One glyph bitmap. `uv` is x, y, w, h in the atlas page's texels; `clip` is x0, y0, x1, y1.
@@ -75,14 +90,14 @@ pub struct RowInstances {
 /// Cursor, selection and link-hover rects, rebuilt every update.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Overlay {
-    pub cursor: Vec<RectInst>,
-    pub selection: Vec<RectInst>,
-    pub link: Vec<RectInst>,
+    pub cursor: Vec<OverlayInst>,
+    pub selection: Vec<OverlayInst>,
+    pub link: Vec<OverlayInst>,
 }
 
 impl Overlay {
     /// All rects in paint order: cursor, selection, link hover (plan D9).
-    pub fn rects(&self) -> impl Iterator<Item = &RectInst> {
+    pub fn rects(&self) -> impl Iterator<Item = &OverlayInst> {
         self.cursor.iter().chain(&self.selection).chain(&self.link)
     }
 
@@ -110,6 +125,15 @@ fn rect(x: i32, y: i32, w: i32, h: i32, color: [f32; 4]) -> RectInst {
     RectInst {
         rect: [x as f32, y as f32, w.max(0) as f32, h.max(0) as f32],
         color,
+    }
+}
+
+/// A square-cornered overlay instance.
+fn square(x: i32, y: i32, w: i32, h: i32, color: [f32; 4]) -> OverlayInst {
+    OverlayInst {
+        rect: rect(x, y, w, h, color).rect,
+        color,
+        radii: [0.0; 4],
     }
 }
 
@@ -780,6 +804,111 @@ fn decorations(
     }
 }
 
+/// One grid row's share of a selection: the columns `lo..hi` of `row`, never empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    row: usize,
+    lo: usize,
+    hi: usize,
+}
+
+impl Span {
+    /// Two spans on adjacent rows join into one shape only when their columns overlap; meeting at
+    /// a corner point is not enough.
+    fn touches(self, other: Span) -> bool {
+        self.lo < other.hi && other.lo < self.hi
+    }
+}
+
+/// The column where a row's text ends: past the last cell holding text (a wide character covers
+/// its spacer), 0 for a row without text. This is where copying trims the same line.
+fn text_end(row: &[Cell]) -> usize {
+    row.iter()
+        .enumerate()
+        .rev()
+        .find(|(_, c)| !c.text().is_empty())
+        .map_or(0, |(i, c)| (i + usize::from(c.width.max(1))).min(row.len()))
+}
+
+/// The spans of one range, top to bottom, at most one per row. With `hug` each row stops at the
+/// end of its text, and a row with nothing left is dropped.
+fn selection_spans(grid: &Grid, range: &SelectionRange, hug: bool) -> Vec<Span> {
+    (0..grid.rows())
+        .filter_map(|row| {
+            let cols = range.cols_in_row(row, grid.cols())?;
+            let hi = if hug {
+                cols.end.min(grid.row(row).map_or(0, text_end))
+            } else {
+                cols.end
+            };
+            (cols.start < hi).then_some(Span {
+                row,
+                lo: cols.start,
+                hi,
+            })
+        })
+        .collect()
+}
+
+/// Turns one range's spans into rounded instances, one per span. Spans on adjacent rows that
+/// overlap make one shape: where a side steps, the row that sticks out gets a convex corner and the
+/// row inside it a concave fillet beside its own core (negative radius), both at most half the step
+/// they share; equal edges stay square. An edge with no joined row is convex at both ends. Cores sit
+/// on whole pixels in their own row band and a fillet stays in its row's band within the wider row's
+/// width, so no two instances of one range cover the same pixel. A corner cut off by the grid's top
+/// or bottom (the range goes on out of view) is square. `radius` is in physical px.
+fn shape_selection(
+    out: &mut Vec<OverlayInst>,
+    spans: &[Span],
+    range: &SelectionRange,
+    layout: &GridLayout,
+    rows: usize,
+    radius: f32,
+    color: [f32; 4],
+) {
+    for (i, &s) in spans.iter().enumerate() {
+        let above = i
+            .checked_sub(1)
+            .and_then(|j| spans.get(j))
+            .copied()
+            .filter(|&a| a.row + 1 == s.row && a.touches(s));
+        let below = spans
+            .get(i + 1)
+            .copied()
+            .filter(|&b| s.row + 1 == b.row && s.touches(b));
+        let [x, y, w, h] = layout.cell_rect_px(s.row, s.lo, s.hi - s.lo);
+        let core = square(x, y, w, h, color);
+        let (w, h) = (core.rect[2], core.rect[3]);
+        let cell_w = layout.metrics.cell_w as f32;
+        let end = radius.min(w / 2.0).min(h / 2.0);
+        // The radius of a corner on a joined edge: `out_by` is how many columns this span's side
+        // reaches past the other row's (negative: it stops short of it).
+        let joined = |out_by: f32| {
+            let r = radius.min(out_by.abs() * cell_w / 2.0).min(h / 2.0);
+            if out_by < 0.0 { 0.0 - r } else { r }
+        };
+        let corners = |other: Option<Span>| match other {
+            None => (end, end),
+            Some(o) => (
+                joined(o.lo as f32 - s.lo as f32),
+                joined(s.hi as f32 - o.hi as f32),
+            ),
+        };
+        let (mut tl, mut tr) = corners(above);
+        let (mut bl, mut br) = corners(below);
+        if range.continues_above && s.row == 0 {
+            (tl, tr) = (0.0, 0.0);
+        }
+        if range.continues_below && s.row + 1 == rows {
+            (bl, br) = (0.0, 0.0);
+        }
+        out.push(OverlayInst {
+            radii: [tl, tr, br, bl],
+            ..core
+        });
+    }
+}
+
 /// Cursor, selection and link hover for this frame.
 fn build_overlay(
     grid: &Grid,
@@ -805,32 +934,30 @@ fn build_overlay(
         let color = premul(theme.cursor);
         if view.focused {
             match cur.shape {
-                CursorShape::Block => o.cursor.push(rect(x, y, w, h, color)),
+                CursorShape::Block => o.cursor.push(square(x, y, w, h, color)),
                 CursorShape::Underline => {
                     let t = thin.min(h);
-                    o.cursor.push(rect(x, y + h - t, w, t, color));
+                    o.cursor.push(square(x, y + h - t, w, t, color));
                 }
-                CursorShape::Bar => o.cursor.push(rect(x, y, thin.min(w), h, color)),
+                CursorShape::Bar => o.cursor.push(square(x, y, thin.min(w), h, color)),
             }
         } else {
             // outline; the side edges stop at the top and bottom edges so a translucent cursor
             // does not double up in the corners
             let t = thin.min(h / 2).min(w / 2).max(1);
-            o.cursor.push(rect(x, y, w, t, color));
-            o.cursor.push(rect(x, y + h - t, w, t, color));
-            o.cursor.push(rect(x, y + t, t, h - 2 * t, color));
-            o.cursor.push(rect(x + w - t, y + t, t, h - 2 * t, color));
+            o.cursor.push(square(x, y, w, t, color));
+            o.cursor.push(square(x, y + h - t, w, t, color));
+            o.cursor.push(square(x, y + t, t, h - 2 * t, color));
+            o.cursor.push(square(x + w - t, y + t, t, h - 2 * t, color));
         }
     }
 
     let sel = premul(theme.selection);
+    // `max` also turns a NaN radius into 0.
+    let radius = (theme.selection_radius * m.scale).max(0.0);
     for range in view.selection {
-        for r in 0..rows {
-            if let Some(cols_sel) = range.cols_in_row(r, cols) {
-                let [x, y, w, h] = layout.cell_rect_px(r, cols_sel.start, cols_sel.len());
-                o.selection.push(rect(x, y, w, h, sel));
-            }
-        }
+        let spans = selection_spans(grid, range, view.hug_text);
+        shape_selection(&mut o.selection, &spans, range, layout, rows, radius, sel);
     }
 
     if view.hover_link != 0 {
@@ -843,7 +970,7 @@ fn build_overlay(
                 if let Some((c0, c1)) = run.take() {
                     let [x, y, w, h] = layout.cell_rect_px(r, c0, c1 - c0);
                     let t = t.min(h);
-                    o.link.push(rect(x, y + h - t, w, t, color));
+                    o.link.push(square(x, y + h - t, w, t, color));
                 }
             };
             for (c, cell) in row.iter().enumerate() {
@@ -924,6 +1051,7 @@ mod tests {
             blink_on: true,
             selection,
             hover_link: 0,
+            hug_text: false,
         }
     }
 
@@ -1122,6 +1250,8 @@ mod tests {
             start: (1, 4),
             end: (3, 2),
             kind: SelectionKind::Linear,
+            continues_above: false,
+            continues_below: false,
         }];
         r.update_with(&view(&sel), 2.0);
         let s = &r.b.overlay().selection;
@@ -1129,6 +1259,494 @@ mod tests {
         assert_eq!(s[0].rect, [64.0, 34.0, 96.0, 34.0]);
         assert_eq!(s[1].rect, [0.0, 68.0, 160.0, 34.0]);
         assert_eq!(s[2].rect, [0.0, 102.0, 48.0, 34.0]);
+    }
+
+    fn range(start: (usize, usize), end: (usize, usize), kind: SelectionKind) -> SelectionRange {
+        SelectionRange {
+            start,
+            end,
+            kind,
+            continues_above: false,
+            continues_below: false,
+        }
+    }
+
+    fn lin(start: (usize, usize), end: (usize, usize)) -> SelectionRange {
+        range(start, end, SelectionKind::Linear)
+    }
+
+    impl Rig {
+        /// The selection instances of one update.
+        fn select(&mut self, sel: &[SelectionRange], hug: bool, scale: f32) -> Vec<OverlayInst> {
+            let mut v = view(sel);
+            v.hug_text = hug;
+            self.update_with(&v, scale);
+            self.b.overlay().selection.clone()
+        }
+
+        fn selection_radius(&mut self, radius: f32) {
+            let mut theme = TermTheme::lunegit_one_dark();
+            theme.selection_radius = radius;
+            self.b.set_theme(theme);
+        }
+
+        fn text(&mut self, row: usize, col: usize, s: &str) {
+            for (i, ch) in s.chars().enumerate() {
+                put(self, row, col + i, ch);
+            }
+        }
+    }
+
+    fn radii(s: &[OverlayInst]) -> Vec<[f32; 4]> {
+        s.iter().map(|i| i.radii).collect()
+    }
+
+    /// (row, first column, one past the last) of each instance, on a grid at the origin.
+    fn cells_of(s: &[OverlayInst], m: &CellMetrics) -> Vec<(usize, usize, usize)> {
+        let (cw, ch) = (m.cell_w as f32, m.cell_h as f32);
+        s.iter()
+            .map(|i| {
+                let [x, y, w, _] = i.rect;
+                (
+                    (y / ch) as usize,
+                    (x / cw) as usize,
+                    ((x + w) / cw) as usize,
+                )
+            })
+            .collect()
+    }
+
+    /// The magnitude a clamped radius has at the default theme radius.
+    fn clamp3(r: f32, half_a: f32, half_b: f32) -> f32 {
+        r.min(half_a).min(half_b)
+    }
+
+    #[test]
+    fn selection_word_has_four_convex_corners() {
+        let mut r = rig(10, 2);
+        for scale in [1.0, 2.0] {
+            let m = r.b.metrics(&mut r.fs, scale);
+            let s = r.select(&[lin((0, 1), (0, 4))], false, scale);
+            assert_eq!(s.len(), 1, "{s:?}");
+            let (w, h) = (s[0].rect[2], s[0].rect[3]);
+            assert_eq!((w, h), (4.0 * m.cell_w as f32, m.cell_h as f32));
+            let want = clamp3(4.0 * scale, w / 2.0, h / 2.0);
+            assert_eq!(
+                want,
+                4.0 * scale,
+                "the default radius fits a four-cell word"
+            );
+            assert_eq!(s[0].radii, [want; 4], "scale {scale}");
+        }
+        // a radius larger than the span is clamped to half the width, then half the height
+        r.selection_radius(40.0);
+        for scale in [1.0, 2.0] {
+            let m = r.b.metrics(&mut r.fs, scale);
+            let one = r.select(&[lin((0, 2), (0, 2))], false, scale);
+            assert_eq!(one[0].radii, [m.cell_w as f32 / 2.0; 4], "{scale}");
+            let wide = r.select(&[lin((0, 0), (0, 9))], false, scale);
+            assert_eq!(wide[0].radii, [m.cell_h as f32 / 2.0; 4], "{scale}");
+        }
+    }
+
+    #[test]
+    fn selection_three_linear_rows_round_out_and_in() {
+        let mut r = rig(30, 3);
+        let s = r.select(&[lin((0, 8), (2, 10))], false, 2.0);
+        let m = r.b.metrics(&mut r.fs, 2.0);
+        assert_eq!(cells_of(&s, &m), vec![(0, 8, 30), (1, 0, 30), (2, 0, 11)]);
+        // R = 8 fits every corner: h/2 = 17, the steps are 8 and 19 cells wide
+        let p = 8.0;
+        assert_eq!(
+            radii(&s),
+            vec![[p, p, 0.0, -p], [p, 0.0, p, 0.0], [0.0, -p, p, p],]
+        );
+    }
+
+    #[test]
+    fn selection_one_cell_step_halves_the_radius() {
+        let mut r = rig(30, 2);
+        r.selection_radius(9.0);
+        for scale in [1.0, 2.0] {
+            let m = r.b.metrics(&mut r.fs, scale);
+            let s = r.select(&[lin((0, 1), (1, 28))], false, scale);
+            assert_eq!(cells_of(&s, &m), vec![(0, 1, 30), (1, 0, 29)]);
+            let p = clamp3(9.0 * scale, m.cell_w as f32 / 2.0, m.cell_h as f32 / 2.0);
+            assert_eq!(p, m.cell_w as f32 / 2.0, "the step is the limit");
+            let end = clamp3(9.0 * scale, s[0].rect[2] / 2.0, m.cell_h as f32 / 2.0);
+            assert_eq!(
+                radii(&s),
+                vec![[end, end, p, -p], [p, -p, end, end]],
+                "scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_rows_meeting_at_a_corner_are_separate_pieces() {
+        let mut r = rig(10, 2);
+        // row 0 is [5, 10), row 1 is [0, 5)
+        let s = r.select(&[lin((0, 5), (1, 4))], false, 2.0);
+        assert_eq!(radii(&s), vec![[8.0; 4], [8.0; 4]], "{s:?}");
+    }
+
+    #[test]
+    fn selection_block_is_one_box() {
+        let mut r = rig(10, 4);
+        let s = r.select(&[range((0, 2), (2, 6), SelectionKind::Block)], false, 2.0);
+        let p = 8.0;
+        assert_eq!(
+            radii(&s),
+            vec![[p, p, 0.0, 0.0], [0.0; 4], [0.0, 0.0, p, p]]
+        );
+    }
+
+    #[test]
+    fn selection_cut_by_the_viewport_stays_square() {
+        let mut r = rig(10, 3);
+        let p = 8.0;
+        let at = |above: bool, below: bool| SelectionRange {
+            continues_above: above,
+            continues_below: below,
+            ..lin((0, 0), (2, 9))
+        };
+        let both = r.select(&[at(true, true)], false, 2.0);
+        assert_eq!(radii(&both), vec![[0.0; 4]; 3]);
+        let above = r.select(&[at(true, false)], false, 2.0);
+        assert_eq!(radii(&above), vec![[0.0; 4], [0.0; 4], [0.0, 0.0, p, p]]);
+        let below = r.select(&[at(false, true)], false, 2.0);
+        assert_eq!(radii(&below), vec![[p, p, 0.0, 0.0], [0.0; 4], [0.0; 4]]);
+        // only a span on the first or last grid row is cut: one inside the grid ends normally
+        let inside = SelectionRange {
+            continues_above: true,
+            continues_below: true,
+            ..lin((1, 2), (1, 5))
+        };
+        assert_eq!(radii(&r.select(&[inside], false, 2.0)), vec![[p; 4]]);
+        // the cut also leaves a step's own corners alone
+        let stepped = SelectionRange {
+            continues_above: true,
+            continues_below: true,
+            ..lin((0, 4), (1, 6))
+        };
+        let s = r.select(&[stepped], false, 2.0);
+        assert_eq!(radii(&s)[0][..2], [0.0, 0.0]);
+        assert!(radii(&s)[0][3] < 0.0, "{s:?}");
+    }
+
+    #[test]
+    fn selection_radius_zero_is_the_square_rects() {
+        let mut r = rig(10, 5);
+        r.selection_radius(0.0);
+        let sel = [
+            lin((0, 8), (2, 3)),
+            range((4, 7), (2, 5), SelectionKind::Block),
+        ];
+        let s = r.select(&sel, false, 2.0);
+        let m = r.b.metrics(&mut r.fs, 2.0);
+        let layout = GridLayout::new((0.0, 0.0), m);
+        let want: Vec<[f32; 4]> = sel
+            .iter()
+            .flat_map(|range| {
+                (0..5).filter_map(|row| {
+                    let c = range.cols_in_row(row, 10)?;
+                    Some(layout.cell_rect_px(row, c.start, c.len()).map(|v| v as f32))
+                })
+            })
+            .collect();
+        assert_eq!(s.iter().map(|i| i.rect).collect::<Vec<_>>(), want);
+        assert_eq!(radii(&s), vec![[0.0; 4]; want.len()]);
+        assert!(
+            s.iter()
+                .all(|i| i.color == premul([0x76, 0x7D, 0x85, 0x33]))
+        );
+    }
+
+    #[test]
+    fn selection_hug_stops_at_the_end_of_each_rows_text() {
+        let mut r = rig(12, 5);
+        let m = r.b.metrics(&mut r.fs, 2.0);
+        r.text(0, 0, "hello");
+        // row 1 is blank
+        r.text(2, 0, "ab");
+        // a wide character last: its spacer is part of it
+        let mut wide = Cell::default();
+        wide.set_text("\u{1F3A8}");
+        wide.width = 2;
+        r.grid.set(3, 3, wide);
+        let mut spacer = Cell::default();
+        spacer.width = 0;
+        r.grid.set(3, 4, spacer);
+        // a written space counts; a painted background without text does not
+        r.text(4, 0, "x ");
+        set_bg(&mut r, 4, 6, bg(1, 2, 3));
+        let all = lin((0, 0), (4, 11));
+
+        let hug = r.select(&[all], true, 2.0);
+        assert_eq!(
+            cells_of(&hug, &m),
+            vec![(0, 0, 5), (2, 0, 2), (3, 0, 5), (4, 0, 2)]
+        );
+        // the blank row splits the shape: row 0 stands alone, rows 2-4 join
+        assert_eq!(radii(&hug)[0], [8.0; 4]);
+        assert_eq!(radii(&hug)[1][..2], [8.0, 8.0]);
+        assert!(radii(&hug)[1][2] < 0.0, "row 3 is wider: a fillet {hug:?}");
+
+        // hug off: exactly the selected columns of every row
+        let plain = r.select(&[all], false, 2.0);
+        assert_eq!(
+            cells_of(&plain, &m),
+            (0..5).map(|row| (row, 0, 12)).collect::<Vec<_>>()
+        );
+
+        // a start past the text drops the row; the next row still starts its own piece
+        let s = r.select(&[lin((0, 7), (2, 11))], true, 2.0);
+        assert_eq!(cells_of(&s, &m), vec![(2, 0, 2)]);
+        assert_eq!(radii(&s), vec![[8.0; 4]]);
+
+        // Alt column selection hugs too
+        let block = range((0, 1), (4, 8), SelectionKind::Block);
+        let s = r.select(&[block], true, 2.0);
+        assert_eq!(
+            cells_of(&s, &m),
+            vec![(0, 1, 5), (2, 1, 2), (3, 1, 5), (4, 1, 2)]
+        );
+        let s = r.select(&[block], false, 2.0);
+        assert_eq!(
+            cells_of(&s, &m),
+            (0..5).map(|row| (row, 1, 9)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn selection_hug_over_trailing_blanks_draws_nothing() {
+        let mut r = rig(12, 2);
+        r.text(0, 0, "ab");
+        assert!(r.select(&[lin((0, 5), (1, 11))], true, 2.0).is_empty());
+        assert_eq!(r.select(&[lin((0, 5), (1, 11))], false, 2.0).len(), 2);
+    }
+
+    #[test]
+    fn selection_ranges_are_shaped_on_their_own() {
+        let mut r = rig(10, 2);
+        let s = r.select(&[lin((0, 0), (0, 4)), lin((1, 0), (1, 4))], false, 2.0);
+        assert_eq!(radii(&s), vec![[8.0; 4]; 2]);
+    }
+
+    /// One xorshift64 stream per seed: the same seed always rebuilds the same case.
+    fn sel_rng(seed: u64) -> impl FnMut(u64) -> u64 {
+        // splitmix64 finaliser: a seed's low bits spread over the whole state; never zero
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut x = (z ^ (z >> 31)) | 1;
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        }
+    }
+
+    /// The seeds of a run: `LUNE_TERMVIEW_SEL_SEED=<n>` replays one,
+    /// `LUNE_TERMVIEW_SEL_SEEDS=<n>` runs 1..=n (default 300).
+    fn sel_seeds() -> Vec<u64> {
+        let num = |name: &str| {
+            std::env::var(name).ok().map(|v| {
+                v.parse::<u64>()
+                    .unwrap_or_else(|_| panic!("{name} is a number"))
+            })
+        };
+        match num("LUNE_TERMVIEW_SEL_SEED") {
+            Some(seed) => vec![seed],
+            None => (1..=num("LUNE_TERMVIEW_SEL_SEEDS").unwrap_or(300)).collect(),
+        }
+    }
+
+    /// x0, y0, x1, y1
+    type Area = [f32; 4];
+
+    fn overlap(a: Area, b: Area) -> bool {
+        a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+    }
+
+    fn core(i: &OverlayInst) -> Area {
+        let [x, y, w, h] = i.rect;
+        [x, y, x + w, y + h]
+    }
+
+    /// The fillet boxes of an instance, as (corner index, area).
+    fn fillets(i: &OverlayInst) -> Vec<(usize, Area)> {
+        let [x0, y0, x1, y1] = core(i);
+        (0..4)
+            .filter(|&c| i.radii[c] < 0.0)
+            .map(|c| {
+                let f = -i.radii[c];
+                let (left, top) = (c == 0 || c == 3, c < 2);
+                let (a, b) = if left { (x0 - f, x0) } else { (x1, x1 + f) };
+                let (t, d) = if top { (y0, y0 + f) } else { (y1 - f, y1) };
+                (c, [a, t, b, d])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selection_shape_property() {
+        let mut r = rig(1, 1);
+        let scales = [1.0, 1.25, 1.5, 2.0];
+        let metrics = scales.map(|s| r.b.metrics(&mut r.fs, s));
+        let (mut instances, mut concave) = (0usize, 0usize);
+        let seeds = sel_seeds();
+        for &seed in &seeds {
+            let mut next = sel_rng(seed);
+            let (cols, rows) = (1 + next(14) as usize, 1 + next(7) as usize);
+            let mut grid = Grid::new(cols, rows);
+            for row in 0..rows {
+                let mut col = 0;
+                let fill = next(cols as u64 + 1) as usize;
+                while col < fill {
+                    let mut cell = Cell::default();
+                    match next(6) {
+                        0 => {}
+                        1 => cell.bg = bg(1, 2, 3),
+                        2 => cell.set_char(' '),
+                        3 if col + 1 < cols => {
+                            cell.set_text("\u{1F3A8}");
+                            cell.width = 2;
+                            let mut spacer = Cell::default();
+                            spacer.width = 0;
+                            grid.set(row, col + 1, spacer);
+                        }
+                        _ => cell.set_char('a'),
+                    }
+                    let width = usize::from(cell.width.max(1));
+                    grid.set(row, col, cell);
+                    col += width;
+                }
+            }
+            let mut point = || {
+                (
+                    next(rows as u64 + 1) as usize,
+                    next(cols as u64 + 1) as usize,
+                )
+            };
+            let (start, end) = (point(), point());
+            let kind = if next(2) == 0 {
+                SelectionKind::Linear
+            } else {
+                SelectionKind::Block
+            };
+            let sel = SelectionRange {
+                continues_above: next(2) == 0,
+                continues_below: next(2) == 0,
+                ..range(start, end, kind)
+            };
+            let hug = next(2) == 0;
+            let which = next(4) as usize;
+            let (scale, m) = (scales[which], metrics[which]);
+            let radius = [0.0, 4.0, 9.0][next(3) as usize];
+            let mut theme = TermTheme::lunegit_one_dark();
+            theme.selection_radius = radius;
+            let layout = GridLayout::new((0.0, 0.0), m);
+            let sels = [sel];
+            let mut v = view(&sels);
+            v.hug_text = hug;
+            let s = build_overlay(&grid, &v, &layout, &theme).selection;
+            let label = format!(
+                "seed {seed}: {cols}x{rows} {sel:?} hug {hug} scale {scale} radius {radius}\n{s:#?}"
+            );
+
+            // the cells: the selected columns, cut at the last cell with text when hugging
+            let want: Vec<(usize, usize, usize)> = (0..rows)
+                .filter_map(|row| {
+                    let c = sel.cols_in_row(row, cols)?;
+                    let end = (0..cols)
+                        .filter_map(|i| {
+                            let cell = grid.get(row, i)?;
+                            (!cell.text().is_empty())
+                                .then(|| (i + usize::from(cell.width.max(1))).min(cols))
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let hi = if hug { c.end.min(end) } else { c.end };
+                    (c.start < hi).then_some((row, c.start, hi))
+                })
+                .collect();
+            assert_eq!(cells_of(&s, &m), want, "{label}");
+
+            // I1: no two areas of the range cover the same pixels, fillets included
+            let areas: Vec<Area> = s
+                .iter()
+                .flat_map(|i| {
+                    std::iter::once(core(i)).chain(fillets(i).into_iter().map(|(_, a)| a))
+                })
+                .collect();
+            for (n, &a) in areas.iter().enumerate() {
+                for &b in &areas[n + 1..] {
+                    assert!(!overlap(a, b), "{a:?} and {b:?} overlap: {label}");
+                }
+            }
+
+            let ch = m.cell_h as f32;
+            let big = radius * scale;
+            for (n, i) in s.iter().enumerate() {
+                instances += 1;
+                let [x0, y0, x1, y1] = core(i);
+                let (row, _, _) = want[n];
+                // the joined neighbours: next row over with overlapping columns
+                let joined = |other: Option<&OverlayInst>, dy: f32| {
+                    other
+                        .copied()
+                        .filter(|o| o.rect[1] == y0 + dy && x0 < core(o)[2] && o.rect[0] < x1)
+                };
+                let above = joined(n.checked_sub(1).and_then(|j| s.get(j)), -ch);
+                let below = joined(s.get(n + 1), ch);
+                // I3: a fillet is in its own row band and within the row it joins
+                for (c, a) in fillets(i) {
+                    concave += 1;
+                    let o = if c < 2 { above } else { below };
+                    let o = o.unwrap_or_else(|| panic!("fillet {c} joins no row: {label}"));
+                    assert!(a[1] >= y0 && a[3] <= y1, "{a:?} leaves the band: {label}");
+                    assert!(
+                        a[0] >= core(&o)[0] && a[2] <= core(&o)[2],
+                        "{a:?} leaves the joined row: {label}"
+                    );
+                }
+                // every magnitude obeys the clamps
+                for c in 0..4 {
+                    let rad = i.radii[c];
+                    let (left, top) = (c == 0 || c == 3, c < 2);
+                    let cut = (top && sel.continues_above && row == 0)
+                        || (!top && sel.continues_below && row + 1 == rows);
+                    let at = format!("corner {c} of instance {n}: {label}");
+                    if cut {
+                        assert_eq!(rad, 0.0, "{at}");
+                        continue;
+                    }
+                    assert!(rad.abs() <= big && rad.abs() <= ch / 2.0, "{at}");
+                    if rad > 0.0 {
+                        assert!(rad <= (x1 - x0) / 2.0, "{at}");
+                    }
+                    match if top { above } else { below } {
+                        None => {
+                            let full = big.min((x1 - x0) / 2.0).min(ch / 2.0);
+                            assert_eq!(rad, full, "{at}");
+                        }
+                        Some(o) => {
+                            let [ox0, _, ox1, _] = core(&o);
+                            let out_by = if left { ox0 - x0 } else { x1 - ox1 };
+                            let want = big.min(out_by.abs() / 2.0).min(ch / 2.0);
+                            let want = if out_by < 0.0 { -want } else { want };
+                            assert_eq!(rad, want, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+        // a run of many seeds draws rows and both kinds of corner
+        if seeds.len() >= 300 {
+            assert!(instances > 300 && concave > 50, "{instances} {concave}");
+        }
     }
 
     #[test]
@@ -1484,6 +2102,8 @@ mod tests {
             start: (0, 0),
             end: (3, 3),
             kind: SelectionKind::Block,
+            continues_above: false,
+            continues_below: false,
         }];
         let mut v = view(&sel);
         v.cursor.visible = true;
@@ -1660,6 +2280,7 @@ mod lig_tests {
                 blink_on: true,
                 selection: &[],
                 hover_link: 0,
+                hug_text: false,
             };
             self.b.update(
                 &mut self.core,
@@ -1978,6 +2599,7 @@ mod lig_tests {
             blink_on: true,
             selection: &[],
             hover_link: 0,
+            hug_text: false,
         };
         b.update(
             &mut core,
