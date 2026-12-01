@@ -410,6 +410,13 @@ mod tests {
         assert!(text.contains("\"glass\":\"default\""), "{text}");
     }
 
+    /// The default palette is now "Luneterm One"; a saved "One Dark" is still One Dark (no migration).
+    #[test]
+    fn a_saved_one_dark_palette_loads_as_one_dark() {
+        let doc = parse_settings(br#"{"version":1,"palette":"One Dark"}"#).expect("parses");
+        assert_eq!(doc.settings.palette, "One Dark");
+    }
+
     #[test]
     fn a_wrong_typed_field_takes_its_default_and_keeps_the_rest() {
         let doc = parse_settings(

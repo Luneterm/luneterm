@@ -2583,7 +2583,7 @@ mod tests {
         assert_eq!(selected(&s, SettingId::WindowOpacity), 3);
         choose(&mut s, SettingId::Outline, 1);
         assert_eq!(s.outline, OutlineAnim::Comet);
-        choose(&mut s, SettingId::Palette, 4);
+        choose(&mut s, SettingId::Palette, 5);
         assert_eq!(s.palette, "Dracula");
         choose(&mut s, SettingId::Font, 0);
         assert_eq!(s.font, "", "the first font is the default, saved as empty");

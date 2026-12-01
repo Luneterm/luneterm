@@ -161,8 +161,9 @@ pub const MAX_CHANNEL_BYTES: usize = 32;
 /// Longest saved shell program and its arguments, in bytes.
 pub const MAX_SHELL_BYTES: usize = 1024;
 
-/// The palette used until one is chosen.
-pub const DEFAULT_PALETTE: &str = "One Dark";
+/// The palette used until one is chosen: "Luneterm One", Luneterm's own One Dark tuned for the
+/// glass. A saved palette name is kept as it is, so a settings file that says "One Dark" keeps it.
+pub const DEFAULT_PALETTE: &str = "Luneterm One";
 
 /// Defaults follow Lunegit's shipped defaults (`TerminalSettings.Default`).
 ///
@@ -680,6 +681,7 @@ mod tests {
         assert_eq!((s.font_size, s.scrollback), (14, 5000));
         assert!(s.osc_clipboard && s.confirm_close && s.font_smoothing);
         assert!(!s.report_iterm2 && !s.option_as_meta);
+        assert_eq!(s.palette, "Luneterm One");
         assert_eq!(s.clone().clamped(), s);
     }
 
