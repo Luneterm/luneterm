@@ -187,6 +187,10 @@ pub struct Settings {
     /// glyph where the font has one (`lune_termview` `calt`). A Luneterm-only setting: Lunegit
     /// has none.
     pub ligatures: bool,
+    /// The mouse selection stops where each row's text ends, instead of reaching the right edge
+    /// (file key `selection_hugs_text`). Copying is not affected. A Luneterm-only setting: Lunegit
+    /// has none.
+    pub selection_hugs_text: bool,
     pub palette: String,
     pub animate_outline: bool,
     pub outline: OutlineAnim,
@@ -251,6 +255,7 @@ impl Default for Settings {
             font_size: DEFAULT_FONT_SIZE,
             font_smoothing: true,
             ligatures: false,
+            selection_hugs_text: false,
             palette: DEFAULT_PALETTE.to_owned(),
             animate_outline: true,
             outline: OutlineAnim::Sweep,
@@ -389,6 +394,7 @@ impl Settings {
             font_size,
             font_smoothing,
             ligatures,
+            selection_hugs_text,
             palette,
             animate_outline,
             outline,
@@ -428,6 +434,10 @@ impl Settings {
                 *font_smoothing != other.font_smoothing,
             ),
             (SettingId::Ligatures, *ligatures != other.ligatures),
+            (
+                SettingId::SelectionHugsText,
+                *selection_hugs_text != other.selection_hugs_text,
+            ),
             (SettingId::Palette, *palette != other.palette),
             (
                 SettingId::AnimateOutline,
@@ -499,6 +509,7 @@ pub enum SettingId {
     FontSize,
     FontSmoothing,
     Ligatures,
+    SelectionHugsText,
     Palette,
     AnimateOutline,
     Outline,
@@ -521,7 +532,7 @@ pub enum SettingId {
 
 impl SettingId {
     /// Every setting, in the order of the [`Settings`] fields.
-    pub const ALL: [SettingId; 27] = [
+    pub const ALL: [SettingId; 28] = [
         SettingId::Theme,
         SettingId::Glass,
         SettingId::MenuBlur,
@@ -531,6 +542,7 @@ impl SettingId {
         SettingId::FontSize,
         SettingId::FontSmoothing,
         SettingId::Ligatures,
+        SettingId::SelectionHugsText,
         SettingId::Palette,
         SettingId::AnimateOutline,
         SettingId::Outline,
@@ -559,6 +571,7 @@ impl SettingId {
             SettingId::WindowOpacity => Effect::WindowOpacity,
             SettingId::Motion => Effect::Motion,
             SettingId::Font | SettingId::FontSize | SettingId::Ligatures => Effect::Font,
+            SettingId::SelectionHugsText => Effect::SelectionShape,
             SettingId::FontSmoothing => Effect::TextRendering,
             SettingId::Palette => Effect::Palette,
             SettingId::AnimateOutline | SettingId::Outline | SettingId::OutlineFullScreen => {
@@ -613,6 +626,8 @@ pub enum Effect {
     ConfirmClose,
     /// Read on each mouse-up that ends a selection.
     CopyOnSelect,
+    /// Read each frame: the selection shape (`Content::selection_hugs_text`).
+    SelectionShape,
     /// Nothing to do live: `pump` reads the field each time it handles a notification.
     OscNotifications,
     /// Nothing to do live: the UI thread reads the field for each control request.
@@ -855,6 +870,7 @@ mod tests {
             (S::FontSize, E::Font),
             (S::FontSmoothing, E::TextRendering),
             (S::Ligatures, E::Font),
+            (S::SelectionHugsText, E::SelectionShape),
             (S::Palette, E::Palette),
             (S::AnimateOutline, E::Outline),
             (S::Outline, E::Outline),
@@ -885,7 +901,7 @@ mod tests {
     #[test]
     fn changing_one_field_changes_exactly_its_id() {
         let d = Settings::default();
-        let cases: [(SettingId, Settings); 27] = [
+        let cases: [(SettingId, Settings); 28] = [
             (
                 SettingId::Theme,
                 Settings {
@@ -946,6 +962,13 @@ mod tests {
                 SettingId::Ligatures,
                 Settings {
                     ligatures: true,
+                    ..d.clone()
+                },
+            ),
+            (
+                SettingId::SelectionHugsText,
+                Settings {
+                    selection_hugs_text: true,
                     ..d.clone()
                 },
             ),
@@ -1137,6 +1160,24 @@ mod tests {
         assert_eq!(SettingId::Ligatures.effect(), Effect::Font);
         assert_eq!(effects(&on, &off), vec![Effect::Font]);
         assert_eq!(effects(&off, &on), vec![Effect::Font]);
+        assert_eq!(off.clone().clamped(), off);
+    }
+
+    #[test]
+    fn selection_hugs_text_default_off_and_apply_each_frame() {
+        let off = Settings::default();
+        let on = Settings {
+            selection_hugs_text: true,
+            ..off.clone()
+        };
+        assert!(!off.selection_hugs_text);
+        // Read each frame by the renderer (`Content::selection_hugs_text`): no rebuild, no restart.
+        assert_eq!(
+            SettingId::SelectionHugsText.effect(),
+            Effect::SelectionShape
+        );
+        assert_eq!(effects(&on, &off), vec![Effect::SelectionShape]);
+        assert_eq!(effects(&off, &on), vec![Effect::SelectionShape]);
         assert_eq!(off.clone().clamped(), off);
     }
 
