@@ -61,7 +61,7 @@ the grid (in the app, `session::apply_update` from the engine thread's Updates; 
   leading cell followed by a width-0 spacer (xterm.js convention). Cluster segmentation and widths
   are the producer's job; the renderer never computes Unicode widths. Per-frame `ViewState`
   carries cursor, selection ranges and whether they hug the text, focus, blink phase, the hovered
-  link id and the alpha of painted cell backgrounds.
+  link id and the floor opacity of painted cell backgrounds.
 - **API** (`TermView`): `new(device, format, TermFonts, TermTheme)`, `metrics(fs, scale)` (integer
   device-pixel cell size, so columns never drift), `update(fs, &mut Grid, &ViewState, origin,
   scale)` (rebuilds dirty rows on the CPU), and `impl CustomDraw` (`prepare` uploads, `render`
@@ -74,12 +74,16 @@ the grid (in the app, `session::apply_update` from the engine thread's Updates; 
   strikethrough, overline), cursor, selection, link hover (the last three share one overlay
   pipeline; only the selection has rounded corners). Glass, scrollbar and chrome are drawn by
   the app around the grid.
-- **Background alpha:** `ViewState.bg_alpha` (255 = solid) scales the alpha of every painted
-  background run (palette, RGB, inverse) where `build.rs` flushes the run; glyphs, decorations and
-  the overlay are not scaled. It is part of the builder's `BuildKey`, so a change rebuilds every row.
-  The app computes it each frame with `render::cell_bg_alpha` (`Content.cell_bg_alpha`) and hands the
-  same value to the active grid and the fading ones: 255 when the `glassy_backgrounds` setting is off
-  or the window has no glass, else `GLASSY_BG_ALPHA` (`0x80`) raised by Window opacity
+- **Background alpha:** `ViewState.bg_alpha` (255 = solid) is the floor opacity of painted cell
+  backgrounds. The curve lives in `lune-termview/src/glassy.rs`: a colour's alpha runs from the floor
+  to solid with its OKLab distance from the theme's `background` (a per-update memo holds recent
+  colours). `build.rs` applies it where it flushes each background run (palette, RGB, inverse) and,
+  in the procedural-glyph branch, to filled powerline shapes and block elements whose cell is
+  unpainted or at the floor, by their own colour. Other glyphs, decorations and the overlay are not
+  scaled. The floor is part of the builder's `BuildKey`, so a change rebuilds every row. The app
+  computes it each frame with `render::cell_bg_alpha` (`Content.cell_bg_alpha`) and hands the same
+  value to the active grid and the fading ones: 255 when the `glassy_backgrounds` setting is off or
+  the window has no glass, else `GLASSY_BG_ALPHA` (`0x80`) raised by Window opacity
   (`docs/glass-styling.md`).
 - **Text:** one-line cosmic-text shaping per cluster (`Shaping::Advanced`, with fallback),
   cached by (text, bold, italic). Clusters with U+FE0F try `TermFonts.emoji_family` first; a
@@ -951,7 +955,7 @@ global state (M10: a `Tab` owns a session and everything that used to be per-ses
 | `links` | `scan` (OSC 8 runs and bare `http(s)://` text), `open` (the closed URL grammar and the only code that opens anything), hover state |
 | `persist` | `settings.json`, `workspace.json` (tab groups included) and `profiles.json`: bounded JSON reader and writer, atomic 0600 writes, versioned, `.bak` on a file it cannot read, `SaveGuard` (ledger 12) |
 | `cwd` | The host's check of a directory a shell reported (`syntax`, `validated`) |
-| `outline`, `menus`, `palettes`, `settings_page` | The running-outline gate and command tracker; the app and terminal menus as data; the ten palettes (saved by name); the settings page model and its one draw function |
+| `outline`, `menus`, `palettes`, `settings_page` | The running-outline gate and command tracker; the app and terminal menus as data; the eleven palettes (saved by name; default Luneterm One); the settings page model and its one draw function |
 | `title`, `settings`, `fonts`, `dump`, `demo` | Title sanitizer; the settings model (Lunegit's `TerminalSettings` defaults plus Luneterm-only fields such as `selection_hugs_text`, default off, and `glassy_backgrounds`, default on; every field has a `SettingId` and an `Effect`); the six bundled faces plus the detected system fonts; `LUNETERM_DUMP_FRAMES`; the dump mode's placeholder grid |
 
 **Threads (D1).** Each session runs three: `luneterm-reader` blocks on the PTY and fills the inbox;

@@ -52,13 +52,21 @@ opaque (`opaque-toast@2x.png`, `opaque-inbox@2x.png` hold alpha 255 everywhere i
 6. **Tab chrome outline:** 1 px loop, card radius 8, seam radius 8, flare radius 6; colour
    `#1AFFFFFF`, `#30FFFFFF` when the panel has focus.
 7. **Terminal body** (padding 10): cells whose background is `#1E1E1E` are not painted, so the glass
-   shows through. Palettes therefore never carry a background. Painted backgrounds (palette, RGB,
-   inverse) follow a setting Lunegit does not have, "Glassy backgrounds" (Settings > Terminal >
-   Appearance, key `glassy_backgrounds`, on by default, applied on the next frame): when it is on and
-   the window has glass, they are drawn at alpha `0x80` (0.50, `render::GLASSY_BG_ALPHA`), raised by
-   Window opacity like the layers: 128, 160, 192, 223, 255 at 0, 25, 50, 75, 100 %. They are solid
-   when it is off and without glass (Linux, Glass style Off, a refused material). Text and glyphs stay
-   opaque, the procedural box, block and powerline glyphs included.
+   shows through. Palettes therefore never carry a background. The default palette is Luneterm's own,
+   "Luneterm One" (One Dark tuned for the glass: brighter text and bright black, DIM text at opacity
+   0.6); "One Dark", Lunegit's default, stays in the list (DIM 0.5, like the rest).
+   Painted backgrounds (palette, RGB, inverse) follow a setting Lunegit does not have, "Glassy
+   backgrounds" (Settings > Terminal > Appearance, key `glassy_backgrounds`, on by default, applied
+   on the next frame). When it is on and the window has glass, each takes an alpha from its OKLab
+   distance to the terminal background (the tab theme's, so a program's OSC 11 moves it), with
+   lightness counted on one side only (only as far as the colour is lighter than the background, so
+   black is not far from it): at most 0.18 it is at the floor, from 0.32 solid, a smoothstep between
+   (`lune-termview/src/glassy.rs`). The floor is `0x80` (0.50, `render::GLASSY_BG_ALPHA`), raised by
+   Window opacity like the layers: 128, 160, 192, 223, 255 at 0, 25, 50, 75, 100 %. Filled powerline
+   shapes (the even code points of U+E0B0 to U+E0BE) and block elements (U+2580-2590, U+2594-259F)
+   on the glass (their cell unpainted, or painted at the floor) follow their own colour by the same
+   rule. Thin separators, shades (U+2591-2593), box lines and text stay opaque. Everything is solid
+   when the setting is off and without glass (Linux, Glass style Off, a refused material).
 
 Header strip 32 px. Tabs: radius `8,8,0,0`, width 108–270, spacing 5.
 
@@ -112,11 +120,12 @@ the share p of what the layer still let through is given up. The lever is the bl
 effective tint opacity t = `tint_opacity` * `black_max_opacity` becomes t + (1 - t) * p, with
 `tint_opacity` = 1), not `material_opacity`, which adds grey and would lighten the glass. The floating
 surfaces' fill (`menu_glass`) follows: its alpha a becomes a + (255 - a) * p, rounded. The one thing
-it moves that is not a layer or that fill is the painted cell backgrounds under "Glassy backgrounds"
-(Layer stack, item 7): their alpha, by the same rule as the fill's. Only alphas move, never a colour.
-The rule is the same under both themes; at 100 % every layer, the floating fill and the cell
-backgrounds are solid. p = 0 (the default) leaves the layers at the approved look, unchanged to the
-byte. Where the window is already opaque (Linux, Glass style Off) the setting has no effect.
+it moves that is not a layer or that fill is the floor of "Glassy backgrounds" (Layer stack, item 7),
+by the same rule as the fill's alpha; colours between the floor and solid are computed from the floor,
+so they move with it. Only alphas move, never a colour. The rule is the same under both themes; at
+100 % every layer, the floating fill and the cell backgrounds are solid. p = 0 (the default) leaves
+the layers at the approved look, unchanged to the byte. Where the window is already opaque (Linux,
+Glass style Off) the setting has no effect.
 
 ## Open items
 
