@@ -37,37 +37,50 @@ fn oklab(c: Rgba) -> [f64; 3] {
     ]
 }
 
-/// The OKLab distance of `color` from `reference`, one-sided in lightness: only the part by which
-/// `color` is lighter counts, so a colour darker than the glass (black) is not far from it.
-fn distance(color: Rgba, reference: Rgba) -> f64 {
-    let (c, r) = (oklab(color), oklab(reference));
-    let dl = (c[0] - r[0]).max(0.0);
-    let (da, db) = (c[1] - r[1], c[2] - r[2]);
+/// The OKLab distance of `color` from the OKLab `reference`, one-sided in lightness: only the part
+/// by which `color` is lighter counts, so a colour darker than the glass (black) is not far from it.
+fn distance_from(color: Rgba, reference: [f64; 3]) -> f64 {
+    let c = oklab(color);
+    let dl = (c[0] - reference[0]).max(0.0);
+    let (da, db) = (c[1] - reference[1], c[2] - reference[2]);
     (dl * dl + da * da + db * db).sqrt()
 }
 
-/// The opacity of `color` on the glass: `floor` up to [`NEAR`] from `reference`, 255 from [`FAR`],
-/// a smoothstep between (rounded half up). A `floor` of 255 is solid for every colour. The alpha
-/// bytes of `color` and `reference` are ignored.
-pub(crate) fn cell_alpha(color: Rgba, floor: u8, reference: Rgba) -> u8 {
+/// The opacity of `color` on the glass: `floor` up to [`NEAR`] from the OKLab `reference`, 255 from
+/// [`FAR`], a smoothstep between (rounded half up). A `floor` of 255 is solid for every colour.
+fn alpha_from(color: Rgba, floor: u8, reference: [f64; 3]) -> u8 {
     if floor == 255 {
         return 255;
     }
-    let t = ((distance(color, reference) - NEAR) / (FAR - NEAR)).clamp(0.0, 1.0);
+    let t = ((distance_from(color, reference) - NEAR) / (FAR - NEAR)).clamp(0.0, 1.0);
     let floor = f64::from(floor);
     // in floor..=255, so the cast is exact
     (floor + (255.0 - floor) * t * t * (3.0 - 2.0 * t) + 0.5).floor() as u8
 }
 
+/// [`distance_from`] an sRGB reference.
+#[cfg(test)]
+fn distance(color: Rgba, reference: Rgba) -> f64 {
+    distance_from(color, oklab(reference))
+}
+
+/// [`alpha_from`] an sRGB reference, nothing remembered: what [`AlphaMemo`] is tested against. The
+/// alpha bytes of `color` and `reference` are ignored.
+#[cfg(test)]
+fn cell_alpha(color: Rgba, floor: u8, reference: Rgba) -> u8 {
+    alpha_from(color, floor, oklab(reference))
+}
+
 /// Slots of [`AlphaMemo`]: a power of two.
 const SLOTS: usize = 512;
 
-/// [`cell_alpha`] at one floor and reference, remembering recent colours, because a terminal paints
-/// the same few colours in many runs and one value costs six cube roots. Made for one update of the
-/// rows; direct-mapped, so it never grows.
+/// [`alpha_from`] at one floor and reference, remembering recent colours, because a terminal paints
+/// the same few colours in many runs and each value costs three cube roots. Made for one update of
+/// the rows; direct-mapped, so it never grows.
 pub(crate) struct AlphaMemo {
     floor: u8,
-    reference: Rgba,
+    /// The reference colour in OKLab.
+    reference: [f64; 3],
     /// (colour, its alpha), at [`slot`] of the colour.
     seen: [Option<([u8; 3], u8)>; SLOTS],
 }
@@ -82,12 +95,12 @@ impl AlphaMemo {
     pub(crate) fn new(floor: u8, reference: Rgba) -> AlphaMemo {
         AlphaMemo {
             floor,
-            reference,
+            reference: oklab(reference),
             seen: [None; SLOTS],
         }
     }
 
-    /// What [`cell_alpha`] gives for `color`.
+    /// The opacity of `color` ([`alpha_from`]).
     pub(crate) fn alpha(&mut self, color: Rgba) -> u8 {
         if self.floor == 255 {
             return 255;
@@ -97,7 +110,7 @@ impl AlphaMemo {
         match self.seen[i] {
             Some((k, alpha)) if k == key => alpha,
             _ => {
-                let alpha = cell_alpha(color, self.floor, self.reference);
+                let alpha = alpha_from(color, self.floor, self.reference);
                 self.seen[i] = Some((key, alpha));
                 alpha
             }
