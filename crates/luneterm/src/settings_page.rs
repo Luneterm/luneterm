@@ -224,6 +224,11 @@ static TERMINAL: [Group; 3] = [
                 "settings.terminal.appearance.colorTheme",
             ),
             row(
+                SettingId::GlassyBackgrounds,
+                Control::Toggle,
+                "settings.terminal.appearance.glassyBackgrounds",
+            ),
+            row(
                 SettingId::AnimateOutline,
                 Control::Toggle,
                 "settings.terminal.appearance.runningOutline",
@@ -381,9 +386,12 @@ const NOTICES: [(&str, &str); 7] = [
     ),
 ];
 
-/// The key of the description of `row`: the glass and efficiency rows' depend on the OS.
+/// The key of the description of `row`: the glass, glassy backgrounds and efficiency rows' depend on the OS.
 fn desc_key(row: &Row) -> String {
-    if row.id == SettingId::Glass || row.id == SettingId::EfficiencyMode {
+    if row.id == SettingId::Glass
+        || row.id == SettingId::GlassyBackgrounds
+        || row.id == SettingId::EfficiencyMode
+    {
         format!("{}.desc.{OS}", row.key)
     } else {
         format!("{}.desc", row.key)
@@ -590,6 +598,7 @@ pub fn flag(settings: &Settings, id: SettingId) -> Option<bool> {
         SettingId::FontSmoothing => settings.font_smoothing,
         SettingId::Ligatures => settings.ligatures,
         SettingId::SelectionHugsText => settings.selection_hugs_text,
+        SettingId::GlassyBackgrounds => settings.glassy_backgrounds,
         SettingId::AnimateOutline => settings.animate_outline,
         SettingId::OutlineFullScreen => settings.outline_full_screen,
         SettingId::ReportIterm2 => settings.report_iterm2,
@@ -612,6 +621,7 @@ pub fn set_flag(settings: &mut Settings, id: SettingId, on: bool) {
         SettingId::FontSmoothing => settings.font_smoothing = on,
         SettingId::Ligatures => settings.ligatures = on,
         SettingId::SelectionHugsText => settings.selection_hugs_text = on,
+        SettingId::GlassyBackgrounds => settings.glassy_backgrounds = on,
         SettingId::AnimateOutline => settings.animate_outline = on,
         SettingId::OutlineFullScreen => settings.outline_full_screen = on,
         SettingId::ReportIterm2 => settings.report_iterm2 = on,
@@ -2573,7 +2583,7 @@ mod tests {
         assert_eq!(selected(&s, SettingId::WindowOpacity), 3);
         choose(&mut s, SettingId::Outline, 1);
         assert_eq!(s.outline, OutlineAnim::Comet);
-        choose(&mut s, SettingId::Palette, 4);
+        choose(&mut s, SettingId::Palette, 5);
         assert_eq!(s.palette, "Dracula");
         choose(&mut s, SettingId::Font, 0);
         assert_eq!(s.font, "", "the first font is the default, saved as empty");
@@ -2756,6 +2766,7 @@ mod tests {
             SettingId::FontSmoothing,
             SettingId::Ligatures,
             SettingId::SelectionHugsText,
+            SettingId::GlassyBackgrounds,
             SettingId::AnimateOutline,
             SettingId::OutlineFullScreen,
             SettingId::ReportIterm2,

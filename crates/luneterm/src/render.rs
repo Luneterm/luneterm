@@ -78,6 +78,26 @@ pub fn theme(glass: bool, look: LookTheme, opacity: WindowOpacity) -> Theme {
     t
 }
 
+/// The floor of the painted cell backgrounds' alpha (`ViewState.bg_alpha`) at 0% Window opacity:
+/// 0x80, 0.50, the strength the user chose in the real window. `lune-termview` keeps dark colours
+/// at the floor and lets bright ones go solid; filled powerline shapes and block elements on the
+/// glass follow their colour the same way. Text, the cursor and the selection are not scaled by it.
+pub const GLASSY_BG_ALPHA: u8 = 0x80;
+
+/// The floor alpha of the painted cell backgrounds of a frame. Solid (255) when the setting is off,
+/// or the window has no glass (Linux, Glass style Off, a refused material). Otherwise
+/// [`GLASSY_BG_ALPHA`] raised by Window opacity as the glass layers are (`theme`): a' = a + (255 - a) p,
+/// so 100% is solid.
+pub fn cell_bg_alpha(on: bool, glass: bool, opacity: WindowOpacity) -> u8 {
+    if !on || !glass {
+        return 255;
+    }
+    let a = f32::from(GLASSY_BG_ALPHA);
+    (a + (255.0 - a) * opacity.fraction())
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
 /// Raises a black glass layer's tint so its composite alpha A becomes A + (1 - A) * p.
 ///
 /// The layers are tinted black at alpha 255, so the tint's effective opacity is
@@ -122,6 +142,8 @@ pub struct Content<'a> {
     pub selection: &'a [SelectionRange],
     /// The Selection hugs the text setting: each selected row is tinted only up to its text.
     pub selection_hugs_text: bool,
+    /// The alpha of painted cell backgrounds (`cell_bg_alpha`): 255 is solid.
+    pub cell_bg_alpha: u8,
     /// The link id under the pointer (0: none), underlined. Only a link that would open is one.
     pub hover_link: u32,
     /// The link modifier is held over a hovered link: the pointer becomes a hand (the click opens).
@@ -960,6 +982,7 @@ impl Renderer {
             selection: content.selection,
             hover_link: content.hover_link,
             hug_text: content.selection_hugs_text,
+            bg_alpha: content.cell_bg_alpha,
         };
         self.term.set_opacity(content.grid_alpha);
         self.term.update(
@@ -989,6 +1012,7 @@ impl Renderer {
                 selection: &[],
                 hover_link: 0,
                 hug_text: false,
+                bg_alpha: content.cell_bg_alpha,
             };
             fv.view.update(
                 &mut self.text.fonts,
@@ -1521,6 +1545,26 @@ mod theme_tests {
         }
     }
 
+    /// The cell alpha: solid when off or without glass at every opacity; with both, the five
+    /// values 128, 160, 192, 223, 255 for 0, 25, 50, 75, 100 %.
+    #[test]
+    fn cell_bg_alpha_is_solid_unless_glassy_and_glass() {
+        for w in WindowOpacity::ALL.iter().copied() {
+            assert_eq!(cell_bg_alpha(false, true, w), 255, "off at {w:?}");
+            assert_eq!(
+                cell_bg_alpha(false, false, w),
+                255,
+                "off, no glass at {w:?}"
+            );
+            assert_eq!(cell_bg_alpha(true, false, w), 255, "no glass at {w:?}");
+        }
+        let on: Vec<u8> = WindowOpacity::ALL
+            .iter()
+            .map(|&w| cell_bg_alpha(true, true, w))
+            .collect();
+        assert_eq!(on, vec![128, 160, 192, 223, 255]);
+    }
+
     /// The three layers of a theme, by name.
     fn layers(t: &Theme) -> [(&'static str, GlassLayer); 3] {
         [
@@ -1907,6 +1951,7 @@ mod text_tests {
                 grid: &mut active,
                 selection: &[],
                 selection_hugs_text: false,
+                cell_bg_alpha: 255,
                 hover_link: 0,
                 link_hand: false,
                 link_tip: None,
@@ -2111,6 +2156,7 @@ mod switch_harness {
             grid,
             selection: &[],
             selection_hugs_text: false,
+            cell_bg_alpha: 255,
             hover_link: 0,
             link_hand: false,
             link_tip: None,

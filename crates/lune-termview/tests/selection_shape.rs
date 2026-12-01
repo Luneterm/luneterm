@@ -184,6 +184,7 @@ fn selection_shape_property() {
             selection: &sels,
             hover_link: 0,
             hug_text: hug,
+            bg_alpha: 255,
         };
         builder.update(
             &mut atlas,

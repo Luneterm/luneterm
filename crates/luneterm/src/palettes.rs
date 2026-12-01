@@ -1,6 +1,7 @@
-//! The terminal colour palettes (Lunegit's `TerminalPalettePresets.cs`): ten named sets of the 16
-//! ANSI colours and a foreground. The background stays fixed (#1E1E1E), as in Lunegit. A palette
-//! is saved by its name (plan M10 D5), so adding or reordering one cannot remap a saved choice.
+//! The terminal colour palettes (Lunegit's `TerminalPalettePresets.cs`): eleven named sets of the 16
+//! ANSI colours and a foreground. The first, "Luneterm One", is Luneterm's own (One Dark tuned for
+//! the glass); the other ten are Lunegit's. The background stays fixed (#1E1E1E), as in Lunegit. A
+//! palette is saved by its name (plan M10 D5), so adding or reordering one cannot remap a saved choice.
 
 use lune_termview::TermTheme;
 
@@ -15,6 +16,8 @@ pub struct Palette {
     pub name: &'static str,
     pub ansi: [u32; 16],
     pub fg: u32,
+    /// Opacity of DIM text, `TermTheme::dim_opacity`.
+    pub dim: f32,
 }
 
 fn rgb(v: u32) -> [u8; 4] {
@@ -24,11 +27,22 @@ fn rgb(v: u32) -> [u8; 4] {
 impl Palette {
     /// The terminal theme of this palette.
     pub fn theme(&self) -> TermTheme {
-        TermTheme::from_ansi16(self.ansi.map(rgb), rgb(self.fg), rgb(BACKGROUND))
+        let mut theme = TermTheme::from_ansi16(self.ansi.map(rgb), rgb(self.fg), rgb(BACKGROUND));
+        theme.dim_opacity = self.dim;
+        theme
     }
 }
 
-pub static PALETTES: [Palette; 10] = [
+pub static PALETTES: [Palette; 11] = [
+    Palette {
+        name: "Luneterm One",
+        ansi: [
+            0x282C34, 0xF68088, 0xA0CC81, 0xECC781, 0x66B4F5, 0xD48AEA, 0x67C7D3, 0xC9CFD9,
+            0x7D8594, 0xFE979C, 0xB3E291, 0xFEDA95, 0x8CC9FE, 0xE4A5F6, 0x7EDDE9, 0xF4F6FA,
+        ],
+        fg: 0xC9CFD9,
+        dim: 0.6,
+    },
     Palette {
         name: "One Dark",
         ansi: [
@@ -36,6 +50,7 @@ pub static PALETTES: [Palette; 10] = [
             0x5C6370, 0xE06C75, 0x98C379, 0xE5C07B, 0x61AFEF, 0xC678DD, 0x56B6C2, 0xFFFFFF,
         ],
         fg: 0xABB2BF,
+        dim: 0.5,
     },
     Palette {
         name: "xterm",
@@ -44,6 +59,7 @@ pub static PALETTES: [Palette; 10] = [
             0x7F7F7F, 0xFF0000, 0x00FF00, 0xFFFF00, 0x5C5CFF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
         ],
         fg: 0xCCCCCC,
+        dim: 0.5,
     },
     Palette {
         name: "Solarized Dark",
@@ -52,6 +68,7 @@ pub static PALETTES: [Palette; 10] = [
             0x002B36, 0xCB4B16, 0x586E75, 0x657B83, 0x839496, 0x6C71C4, 0x93A1A1, 0xFDF6E3,
         ],
         fg: 0x839496,
+        dim: 0.5,
     },
     Palette {
         name: "Gruvbox Dark",
@@ -60,6 +77,7 @@ pub static PALETTES: [Palette; 10] = [
             0x928374, 0xFB4934, 0xB8BB26, 0xFABD2F, 0x83A598, 0xD3869B, 0x8EC07C, 0xEBDBB2,
         ],
         fg: 0xEBDBB2,
+        dim: 0.5,
     },
     Palette {
         name: "Dracula",
@@ -68,6 +86,7 @@ pub static PALETTES: [Palette; 10] = [
             0x6272A4, 0xFF6E6E, 0x69FF94, 0xFFFFA5, 0xD6ACFF, 0xFF92DF, 0xA4FFFF, 0xFFFFFF,
         ],
         fg: 0xF8F8F2,
+        dim: 0.5,
     },
     Palette {
         name: "Nord",
@@ -76,6 +95,7 @@ pub static PALETTES: [Palette; 10] = [
             0x4C566A, 0xBF616A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xB48EAD, 0x8FBCBB, 0xECEFF4,
         ],
         fg: 0xD8DEE9,
+        dim: 0.5,
     },
     Palette {
         name: "Tokyo Night",
@@ -84,6 +104,7 @@ pub static PALETTES: [Palette; 10] = [
             0x414868, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xC0CAF5,
         ],
         fg: 0xC0CAF5,
+        dim: 0.5,
     },
     Palette {
         name: "Catppuccin Mocha",
@@ -92,6 +113,7 @@ pub static PALETTES: [Palette; 10] = [
             0x585B70, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xA6ADC8,
         ],
         fg: 0xCDD6F4,
+        dim: 0.5,
     },
     Palette {
         name: "Monokai",
@@ -100,6 +122,7 @@ pub static PALETTES: [Palette; 10] = [
             0x75715E, 0xF92672, 0xA6E22E, 0xF4BF75, 0x66D9EF, 0xAE81FF, 0xA1EFE4, 0xF9F8F5,
         ],
         fg: 0xF8F8F2,
+        dim: 0.5,
     },
     Palette {
         name: "Campbell",
@@ -108,10 +131,11 @@ pub static PALETTES: [Palette; 10] = [
             0x767676, 0xE74856, 0x16C60C, 0xF9F1A5, 0x3B78FF, 0xB4009E, 0x61D6D6, 0xF2F2F2,
         ],
         fg: 0xCCCCCC,
+        dim: 0.5,
     },
 ];
 
-/// The palette called `name`, `None` for a name that is none of the ten.
+/// The palette called `name`, `None` for a name that is none of the eleven.
 pub fn by_name(name: &str) -> Option<&'static Palette> {
     PALETTES.iter().find(|p| p.name == name)
 }
@@ -128,8 +152,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_are_ten_uniquely_named_palettes_and_the_default_is_one_of_them() {
-        assert_eq!(PALETTES.len(), 10);
+    fn there_are_eleven_uniquely_named_palettes_and_the_default_is_one_of_them() {
+        assert_eq!(PALETTES.len(), 11);
         for (i, p) in PALETTES.iter().enumerate() {
             assert!(
                 PALETTES.iter().skip(i + 1).all(|q| q.name != p.name),
@@ -139,7 +163,35 @@ mod tests {
             assert!(!p.name.is_empty() && p.name.len() <= crate::settings::MAX_NAME_BYTES);
         }
         assert!(by_name(DEFAULT_PALETTE).is_some());
-        assert_eq!(PALETTES[0].name, "One Dark");
+        assert_eq!(PALETTES[0].name, "Luneterm One");
+        assert_eq!(
+            by_name(DEFAULT_PALETTE).map(|p| p.name),
+            Some("Luneterm One")
+        );
+    }
+
+    #[test]
+    fn luneterm_one_has_the_decided_colours_and_dims_at_60_percent() {
+        // D13, written out here rather than copied from the table.
+        let expected_ansi: [u32; 16] = [
+            0x282C34, 0xF68088, 0xA0CC81, 0xECC781, 0x66B4F5, 0xD48AEA, 0x67C7D3, 0xC9CFD9,
+            0x7D8594, 0xFE979C, 0xB3E291, 0xFEDA95, 0x8CC9FE, 0xE4A5F6, 0x7EDDE9, 0xF4F6FA,
+        ];
+        let p = by_name("Luneterm One").expect("listed");
+        assert_eq!(p.ansi, expected_ansi);
+        assert_eq!(p.fg, 0xC9CFD9);
+        assert_eq!(theme_of("Luneterm One").dim_opacity, 0.6);
+        assert_eq!(theme_of("Luneterm One").foreground, rgb(0xC9CFD9));
+    }
+
+    #[test]
+    fn every_other_palette_dims_at_half_and_one_dark_is_unchanged() {
+        for p in PALETTES.iter().filter(|p| p.name != "Luneterm One") {
+            assert_eq!(p.dim, 0.5, "{}", p.name);
+            assert_eq!(p.theme().dim_opacity, 0.5, "{}", p.name);
+        }
+        assert_eq!(theme_of("One Dark").dim_opacity, 0.5);
+        assert_eq!(theme_of("One Dark"), TermTheme::lunegit_one_dark());
     }
 
     #[test]
@@ -167,5 +219,6 @@ mod tests {
         assert!(by_name("one dark").is_none());
         assert!(by_name("").is_none());
         assert_eq!(theme_of("nope"), theme_of(DEFAULT_PALETTE));
+        assert_eq!(theme_of("nope"), theme_of("Luneterm One"));
     }
 }

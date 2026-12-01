@@ -7,6 +7,7 @@ pub mod atlas;
 pub mod build;
 pub mod contain;
 pub mod custom_glyphs;
+mod glassy;
 pub mod glyph_canvas;
 pub mod layout;
 pub mod model;

@@ -1252,6 +1252,7 @@ fn draw_png(r: &mut Renderer, grid: &mut Grid, cursor: &ViewportCursor) -> Resul
             grid,
             selection: &[],
             selection_hugs_text: false,
+            cell_bg_alpha: 255,
             hover_link: 0,
             link_hand: false,
             link_tip: None,

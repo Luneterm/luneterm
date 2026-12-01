@@ -304,6 +304,8 @@ struct Scene {
     selection_radius: f32,
     /// The selection stops at the end of each row's text.
     hug_text: bool,
+    /// Opacity of painted cell backgrounds, 255 = solid.
+    bg_alpha: u8,
     hover_link: u32,
 }
 
@@ -320,6 +322,7 @@ impl Scene {
             selection: Vec::new(),
             selection_radius: TermTheme::lunegit_one_dark().selection_radius,
             hug_text: false,
+            bg_alpha: 255,
             hover_link: 0,
         }
     }
@@ -358,6 +361,7 @@ fn render_with(
         selection: &scene.selection,
         hover_link: scene.hover_link,
         hug_text: scene.hug_text,
+        bg_alpha: scene.bg_alpha,
     };
     tv.update(
         &mut cx.fs,
@@ -724,6 +728,37 @@ fn colours_scene() -> Scene {
     blanks(g, 31, 4, 4, s().bg(Color::Rgb(0x1E, 0x1E, 0x1E)));
     blanks(g, 31, 8, 4, s().bg(Color::Rgb(0x1F, 0x1E, 0x1E)));
     blanks(g, 31, 12, 4, s().bg(pal(0)));
+    sc
+}
+
+/// A powerline prompt and half blocks at the app's glass floor: an agnoster-like row, ▀ ▄ █ in a
+/// bright and a dark colour on unpainted and dark cells, and a thin separator and a shade, which
+/// stay opaque.
+fn powerline_glassy_scene() -> Scene {
+    const BLUE: Color = Color::Rgb(0x61, 0xAF, 0xEF);
+    const SLATE: Color = Color::Rgb(0x3E, 0x44, 0x52);
+    const DARK: Color = Color::Rgb(0x26, 0x26, 0x26);
+    let mut sc = Scene::new(16, 5);
+    sc.bg_alpha = 0x80;
+    let g = &mut sc.grid;
+    // row 0: dark text on blue, arrow into a slate segment, arrow into the default background
+    let c = put(g, 0, 0, " ~/p ", s().fg(pal(0)).bg(BLUE));
+    let c = cluster(g, 0, c, "\u{E0B0}", 1, s().fg(BLUE).bg(SLATE));
+    let c = put(g, 0, c, " main ", s().bg(SLATE));
+    cluster(g, 0, c, "\u{E0B0}", 1, s().fg(SLATE));
+    // row 2: blue and dark blocks, on unpainted cells and on dark cells
+    for (col, st) in [
+        (0, s().fg(BLUE)),
+        (4, s().fg(DARK)),
+        (8, s().fg(BLUE).bg(DARK)),
+        (12, s().fg(DARK).bg(DARK)),
+    ] {
+        put(g, 2, col, "\u{2580}\u{2584}\u{2588}", st);
+    }
+    // row 4: a thin separator and a shade, for contrast
+    for (col, st) in [(0, s().fg(SLATE)), (4, s().fg(BLUE))] {
+        put(g, 4, col, "\u{E0B1}\u{2591}", st);
+    }
     sc
 }
 
@@ -1273,6 +1308,20 @@ fn colours() {
         near(painted, [0x1F, 0x1E, 0x1E, 0xFF], 1),
         "#1F1E1E paints: {painted:?}"
     );
+}
+
+/// [`colours_scene`] over the stand-in with the glass floor at 0xA6: dark backgrounds see-through,
+/// bright ones solid.
+#[test]
+fn colours_glassy() {
+    let mut scene = colours_scene();
+    scene.bg_alpha = 0xA6;
+    golden_scene("colours_glassy", 2.0, &mut scene);
+}
+
+#[test]
+fn powerline_glassy() {
+    golden_scene("powerline_glassy", 2.0, &mut powerline_glassy_scene());
 }
 
 #[test]

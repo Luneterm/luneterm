@@ -161,8 +161,9 @@ pub const MAX_CHANNEL_BYTES: usize = 32;
 /// Longest saved shell program and its arguments, in bytes.
 pub const MAX_SHELL_BYTES: usize = 1024;
 
-/// The palette used until one is chosen.
-pub const DEFAULT_PALETTE: &str = "One Dark";
+/// The palette used until one is chosen: "Luneterm One", Luneterm's own One Dark tuned for the
+/// glass. A saved palette name is kept as it is, so a settings file that says "One Dark" keeps it.
+pub const DEFAULT_PALETTE: &str = "Luneterm One";
 
 /// Defaults follow Lunegit's shipped defaults (`TerminalSettings.Default`).
 ///
@@ -192,6 +193,11 @@ pub struct Settings {
     /// has none.
     pub selection_hugs_text: bool,
     pub palette: String,
+    /// Painted cell backgrounds (a program's colours, reverse video) let the window glass show
+    /// through, at [`crate::render::cell_bg_alpha`] (file key `glassy_backgrounds`). Off: they are
+    /// drawn solid, as before. Linux and the Glass style Off draw them solid whatever this says.
+    /// A Luneterm-only setting: Lunegit has none.
+    pub glassy_backgrounds: bool,
     pub animate_outline: bool,
     pub outline: OutlineAnim,
     pub outline_full_screen: bool,
@@ -257,6 +263,7 @@ impl Default for Settings {
             ligatures: false,
             selection_hugs_text: false,
             palette: DEFAULT_PALETTE.to_owned(),
+            glassy_backgrounds: true,
             animate_outline: true,
             outline: OutlineAnim::Sweep,
             outline_full_screen: false,
@@ -396,6 +403,7 @@ impl Settings {
             ligatures,
             selection_hugs_text,
             palette,
+            glassy_backgrounds,
             animate_outline,
             outline,
             outline_full_screen,
@@ -439,6 +447,10 @@ impl Settings {
                 *selection_hugs_text != other.selection_hugs_text,
             ),
             (SettingId::Palette, *palette != other.palette),
+            (
+                SettingId::GlassyBackgrounds,
+                *glassy_backgrounds != other.glassy_backgrounds,
+            ),
             (
                 SettingId::AnimateOutline,
                 *animate_outline != other.animate_outline,
@@ -511,6 +523,7 @@ pub enum SettingId {
     Ligatures,
     SelectionHugsText,
     Palette,
+    GlassyBackgrounds,
     AnimateOutline,
     Outline,
     OutlineFullScreen,
@@ -532,7 +545,7 @@ pub enum SettingId {
 
 impl SettingId {
     /// Every setting, in the order of the [`Settings`] fields.
-    pub const ALL: [SettingId; 28] = [
+    pub const ALL: [SettingId; 29] = [
         SettingId::Theme,
         SettingId::Glass,
         SettingId::MenuBlur,
@@ -544,6 +557,7 @@ impl SettingId {
         SettingId::Ligatures,
         SettingId::SelectionHugsText,
         SettingId::Palette,
+        SettingId::GlassyBackgrounds,
         SettingId::AnimateOutline,
         SettingId::Outline,
         SettingId::OutlineFullScreen,
@@ -574,6 +588,7 @@ impl SettingId {
             SettingId::SelectionHugsText => Effect::SelectionShape,
             SettingId::FontSmoothing => Effect::TextRendering,
             SettingId::Palette => Effect::Palette,
+            SettingId::GlassyBackgrounds => Effect::CellBackgrounds,
             SettingId::AnimateOutline | SettingId::Outline | SettingId::OutlineFullScreen => {
                 Effect::Outline
             }
@@ -628,6 +643,8 @@ pub enum Effect {
     CopyOnSelect,
     /// Read each frame: the selection shape (`Content::selection_hugs_text`).
     SelectionShape,
+    /// Read each frame: the opacity of painted cell backgrounds (`Content::cell_bg_alpha`).
+    CellBackgrounds,
     /// Nothing to do live: `pump` reads the field each time it handles a notification.
     OscNotifications,
     /// Nothing to do live: the UI thread reads the field for each control request.
@@ -664,6 +681,7 @@ mod tests {
         assert_eq!((s.font_size, s.scrollback), (14, 5000));
         assert!(s.osc_clipboard && s.confirm_close && s.font_smoothing);
         assert!(!s.report_iterm2 && !s.option_as_meta);
+        assert_eq!(s.palette, "Luneterm One");
         assert_eq!(s.clone().clamped(), s);
     }
 
@@ -872,6 +890,7 @@ mod tests {
             (S::Ligatures, E::Font),
             (S::SelectionHugsText, E::SelectionShape),
             (S::Palette, E::Palette),
+            (S::GlassyBackgrounds, E::CellBackgrounds),
             (S::AnimateOutline, E::Outline),
             (S::Outline, E::Outline),
             (S::OutlineFullScreen, E::Outline),
@@ -901,7 +920,7 @@ mod tests {
     #[test]
     fn changing_one_field_changes_exactly_its_id() {
         let d = Settings::default();
-        let cases: [(SettingId, Settings); 28] = [
+        let cases: [(SettingId, Settings); 29] = [
             (
                 SettingId::Theme,
                 Settings {
@@ -976,6 +995,13 @@ mod tests {
                 SettingId::Palette,
                 Settings {
                     palette: "Nord".into(),
+                    ..d.clone()
+                },
+            ),
+            (
+                SettingId::GlassyBackgrounds,
+                Settings {
+                    glassy_backgrounds: false,
                     ..d.clone()
                 },
             ),
@@ -1161,6 +1187,23 @@ mod tests {
         assert_eq!(effects(&on, &off), vec![Effect::Font]);
         assert_eq!(effects(&off, &on), vec![Effect::Font]);
         assert_eq!(off.clone().clamped(), off);
+    }
+
+    #[test]
+    fn glassy_backgrounds_default_on_and_apply_each_frame() {
+        let on = Settings::default();
+        let off = Settings {
+            glassy_backgrounds: false,
+            ..on.clone()
+        };
+        assert!(on.glassy_backgrounds);
+        // Read each frame by the renderer (`Content::cell_bg_alpha`): no rebuild, no restart.
+        assert_eq!(
+            SettingId::GlassyBackgrounds.effect(),
+            Effect::CellBackgrounds
+        );
+        assert_eq!(effects(&off, &on), vec![Effect::CellBackgrounds]);
+        assert_eq!(effects(&on, &off), vec![Effect::CellBackgrounds]);
     }
 
     #[test]

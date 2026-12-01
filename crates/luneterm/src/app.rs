@@ -91,7 +91,7 @@ use crate::profiles::home::{self, Outcome as FileOutcome, RealPaths, Why};
 use crate::profiles::{self, Choice, ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
-    Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
+    Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer, cell_bg_alpha,
 };
 use crate::session::{
     Command, CopyResult, HostPalette, MAX_COPY_BYTES, Scroll, SelectCmd, Session, SessionConfig,
@@ -2217,6 +2217,8 @@ impl App {
             Effect::CopyOnSelect => {}
             // Read each frame: `Content::selection_hugs_text` (step 3).
             Effect::SelectionShape => {}
+            // Read each frame: `Content::cell_bg_alpha` (step 2).
+            Effect::CellBackgrounds => {}
             // Nothing to do live: `pump` reads the field (step 5).
             Effect::OscNotifications => {}
             // Read per request (`control`).
@@ -2260,25 +2262,15 @@ impl App {
         }
     }
 
-    /// A new palette: every tab's colours at once. A colour a child set itself stays (the
-    /// session keeps it); the tab's own mirror follows in the session's next Update.
+    /// A new palette: every tab's at once ([`Tab::set_palette`]). A colour a child set itself
+    /// stays (the session keeps it); a running tab's colours follow in its next Update.
     fn apply_palette(&mut self) {
         let theme = palettes::theme_of(&self.settings.palette);
-        let host = HostPalette::from_theme(&theme);
-        let active = self.tabs.active();
-        for (id, tab) in self.tabs.iter_mut() {
-            match &tab.session {
-                Some(session) => session.send(Command::SetTheme(Box::new(host.clone()))),
-                None => {
-                    tab.theme = theme.clone();
-                    tab.grid.mark_all_dirty();
-                    if Some(id) == active
-                        && let Some(stack) = &mut self.stack
-                    {
-                        stack.renderer.set_term_theme(theme.clone());
-                    }
-                }
-            }
+        for (_, tab) in self.tabs.iter_mut() {
+            tab.set_palette(&theme);
+        }
+        if let (Some(stack), Some(tab)) = (&mut self.stack, self.tabs.active_item()) {
+            stack.renderer.set_term_theme(tab.theme.clone());
         }
     }
 
@@ -4415,6 +4407,11 @@ impl App {
             grid: &mut tab.grid,
             selection: &ranges,
             selection_hugs_text: self.settings.selection_hugs_text,
+            cell_bg_alpha: cell_bg_alpha(
+                self.settings.glassy_backgrounds,
+                self.glass,
+                self.settings.window_opacity,
+            ),
             hover_link: if overlay { 0 } else { tab.hover_id },
             link_hand,
             link_tip: tip.as_ref().map(|(rect, url, key)| LinkTip {

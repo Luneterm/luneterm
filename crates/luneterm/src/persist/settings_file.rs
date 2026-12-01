@@ -30,7 +30,7 @@ pub struct SettingsDoc {
 }
 
 /// The names this build writes, in the order it writes them.
-const KEYS: [&str; 31] = [
+const KEYS: [&str; 32] = [
     "theme",
     "glass",
     "menu_blur",
@@ -42,6 +42,7 @@ const KEYS: [&str; 31] = [
     "ligatures",
     "selection_hugs_text",
     "palette",
+    "glassy_backgrounds",
     "animate_outline",
     "outline",
     "outline_full_screen",
@@ -139,6 +140,7 @@ pub fn parse_settings(bytes: &[u8]) -> Result<SettingsDoc, Reject> {
     flag(members, "ligatures", &mut s.ligatures);
     flag(members, "selection_hugs_text", &mut s.selection_hugs_text);
     text(members, "palette", &mut s.palette);
+    flag(members, "glassy_backgrounds", &mut s.glassy_backgrounds);
     flag(members, "animate_outline", &mut s.animate_outline);
     named(members, "outline", &mut s.outline, OutlineAnim::from_name);
     flag(members, "outline_full_screen", &mut s.outline_full_screen);
@@ -195,6 +197,10 @@ pub fn render_settings(doc: &SettingsDoc) -> Result<String, WriteError> {
             Json::Bool(s.selection_hugs_text),
         ),
         ("palette".into(), Json::Str(s.palette)),
+        (
+            "glassy_backgrounds".into(),
+            Json::Bool(s.glassy_backgrounds),
+        ),
         ("animate_outline".into(), Json::Bool(s.animate_outline)),
         ("outline".into(), Json::Str(s.outline.name().into())),
         (
@@ -242,6 +248,7 @@ mod tests {
             ligatures: true,
             selection_hugs_text: true,
             palette: "Nord".into(),
+            glassy_backgrounds: false,
             animate_outline: false,
             outline: OutlineAnim::Comet,
             outline_full_screen: true,
@@ -403,6 +410,13 @@ mod tests {
         assert!(text.contains("\"glass\":\"default\""), "{text}");
     }
 
+    /// The default palette is now "Luneterm One"; a saved "One Dark" is still One Dark (no migration).
+    #[test]
+    fn a_saved_one_dark_palette_loads_as_one_dark() {
+        let doc = parse_settings(br#"{"version":1,"palette":"One Dark"}"#).expect("parses");
+        assert_eq!(doc.settings.palette, "One Dark");
+    }
+
     #[test]
     fn a_wrong_typed_field_takes_its_default_and_keeps_the_rest() {
         let doc = parse_settings(
@@ -528,6 +542,30 @@ mod tests {
         };
         let text = render_settings(&doc).expect("writes");
         assert!(text.contains("\"selection_hugs_text\":true"), "{text}");
+    }
+
+    /// A file with no `glassy_backgrounds` key: the cell backgrounds are glassy. A value of the
+    /// wrong type keeps the default (on); `false` reads off; the key is written.
+    #[test]
+    fn glassy_backgrounds_default_on_and_read_off() {
+        let read = |json: &str| parse_settings(json.as_bytes()).expect("parses").settings;
+        assert!(read(r#"{"version":1,"palette":"Nord"}"#).glassy_backgrounds);
+        let wrong = read(r#"{"version":1,"glassy_backgrounds":"off","palette":"Nord"}"#);
+        assert!(
+            wrong.glassy_backgrounds,
+            "a string is no bool: the default stays on"
+        );
+        assert_eq!(wrong.palette, "Nord");
+        assert!(!read(r#"{"version":1,"glassy_backgrounds":false}"#).glassy_backgrounds);
+        let doc = SettingsDoc {
+            settings: Settings {
+                glassy_backgrounds: true,
+                ..Settings::default()
+            },
+            unknown: Vec::new(),
+        };
+        let text = render_settings(&doc).expect("writes");
+        assert!(text.contains("\"glassy_backgrounds\":true"), "{text}");
     }
 
     /// A file with neither `copy_on_select` nor `efficiency_mode`: both are on. A value of the
