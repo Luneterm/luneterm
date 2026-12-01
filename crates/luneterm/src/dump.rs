@@ -2531,6 +2531,7 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
             grid: &mut grid,
             selection: if scene.selected { &selection } else { &[] },
             selection_hugs_text: false,
+            cell_bg_alpha: 255,
             hover_link: link_hover.as_ref().map_or(0, |(_, id)| *id),
             link_hand: false,
             link_tip: link_tip

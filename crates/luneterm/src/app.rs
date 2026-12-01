@@ -91,7 +91,7 @@ use crate::profiles::home::{self, Outcome as FileOutcome, RealPaths, Why};
 use crate::profiles::{self, Choice, ProfileId, Profiles};
 use crate::raise;
 use crate::render::{
-    Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer,
+    Content, FadingGrid, InboxDraw, LinkTip, MenuDraw, MenusDraw, Placed, Renderer, cell_bg_alpha,
 };
 use crate::session::{
     Command, CopyResult, HostPalette, MAX_COPY_BYTES, Scroll, SelectCmd, Session, SessionConfig,
@@ -2217,6 +2217,8 @@ impl App {
             Effect::CopyOnSelect => {}
             // Read each frame: `Content::selection_hugs_text` (step 3).
             Effect::SelectionShape => {}
+            // Read each frame: `Content::cell_bg_alpha` (step 2).
+            Effect::CellBackgrounds => {}
             // Nothing to do live: `pump` reads the field (step 5).
             Effect::OscNotifications => {}
             // Read per request (`control`).
@@ -4415,6 +4417,11 @@ impl App {
             grid: &mut tab.grid,
             selection: &ranges,
             selection_hugs_text: self.settings.selection_hugs_text,
+            cell_bg_alpha: cell_bg_alpha(
+                self.settings.glassy_backgrounds,
+                self.glass,
+                self.settings.window_opacity,
+            ),
             hover_link: if overlay { 0 } else { tab.hover_id },
             link_hand,
             link_tip: tip.as_ref().map(|(rect, url, key)| LinkTip {
