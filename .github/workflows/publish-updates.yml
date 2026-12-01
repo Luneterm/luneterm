@@ -5,14 +5,14 @@ name: publish-updates
 # the same one Whipspot uses); docs/updates.md here is the runbook (environments, tokens, key ceremony).
 #
 #   tools-linux  builds the lunepack CLI from the pin of Cargo.toml and reports its SHA-256; no secret
-#   tools-macos  (GitHub-hosted macos-14; contents: read, no secret) builds the macOS lunepack CLI from the
+#   tools-macos  (GitHub-hosted macos-15; contents: read, no secret) builds the macOS lunepack CLI from the
 #                same pin and reports its SHA-256, for the dmg job; it runs only when a dmg will be made
 #   pack         (environment release-pack)  release-pack.py pack: build inputs from the release, then
 #                `publish fetch`, `pack` and `setup` for the three targets; holds the release key only
 #   push         (environment release-push)  the OWNER APPROVES here: `publish push --dry-run`, then
 #                `publish push`; holds the release key and the push token
 #   attach       (no environment; GITHUB_TOKEN with contents: write only) the setup files to the release
-#   dmg          (GitHub-hosted macos-14; GITHUB_TOKEN with contents: write only, no environment) builds the
+#   dmg          (GitHub-hosted macos-15; GITHUB_TOKEN with contents: write only, no environment) builds the
 #                macOS installer (.dmg) from the release that was just published and attaches it, with the
 #                CLI of tools-macos checked against its hash: scripts/package-macos-dmg.sh, which is also
 #                the manual path (run it on a Mac at the tag). It compiles nothing.
@@ -46,7 +46,7 @@ name: publish-updates
 # wait up to 14 days for the owner's approval.
 #
 # Runners and their images: see ci.yml. The jobs run on the self-hosted Linux runner (never the
-# Windows VM), except tools-macos and dmg, which run on GitHub-hosted macos-14 (the only hosted jobs;
+# Windows VM), except tools-macos and dmg, which run on GitHub-hosted macos-15 (the only hosted jobs;
 # neither holds a secret). Whether a job's container is fresh is not checked here (docs/updates.md, "Runner").
 on:
   release:
@@ -134,7 +134,7 @@ jobs:
   # compiles nothing and runs this checked binary only (as the key jobs do with tools-linux).
   tools-macos:
     if: vars.PUBLISH_READY == 'true' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish' && !inputs.dry_run))
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     permissions:
       contents: read               # the checkout; no write permission, no environment, no secret
@@ -337,7 +337,7 @@ jobs:
   dmg:
     if: vars.PUBLISH_READY == 'true' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish' && !inputs.dry_run))
     needs: [tools-macos, attach]
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     permissions:
       contents: write              # the release's assets; no environment and no other secret

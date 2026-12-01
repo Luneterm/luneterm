@@ -68,16 +68,17 @@ pair from `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`, the private bucket's pair
    digests `pack` reported, attaches them and deletes the `*-build.*` inputs. Every job that holds a
    secret checks the CLI against the `tools-linux` hash before its first `lunepack` call and builds
    nothing.
-   After `attach`, the macOS installer: `tools-macos` (GitHub-hosted `macos-14`, `contents: read`, no
+   After `attach`, the macOS installer: `tools-macos` (GitHub-hosted `macos-15`, `contents: read`, no
    secret; it starts with the run) builds the macOS `lunepack` CLI from the same pin and reports its
-   SHA-256, and `dmg` (`macos-14`, `GITHUB_TOKEN` with `contents: write` only, no environment, compiles
+   SHA-256, and `dmg` (`macos-15`, `GITHUB_TOKEN` with `contents: write` only, no environment, compiles
    nothing) checks that CLI against it and runs `scripts/package-macos-dmg.sh <tag>`: it builds the
    `luneterm-<version>-macos-arm64-setup.dmg` (+ `.sha256`, unsigned) from the release that is now
    published and attaches both (never replacing an asset; a re-run finds them there and stops). Then
    `drop-artifacts` (`actions: write`, no environment) deletes the run's artifacts, but only when
    `attach` and `dmg` both succeeded. The hosted jobs are the only ones not on the self-hosted
-   runner. That GitHub-hosted runners work again (they were blocked by account billing on 2026-11-09)
-   is **not verified**: the first run proves it. If `dmg` does not run, run `scripts/package-macos-dmg.sh <tag>`
+   runner. They run on `macos-15`: GitHub retired `macos-14` on 2026-11-02, which refused every earlier
+   run of these two jobs. A throwaway run on 2026-12-01 (run 46643844858) built the CLI and the v0.9.0
+   `.dmg` on `macos-15` without uploading it; the upload itself first runs in the next publish. If `dmg` does not run, run `scripts/package-macos-dmg.sh <tag>`
    on a Mac at the tag (clean tree, `gh` logged in) once `attach` has finished.
 4. A stable tag goes to `stable` and `beta`, a release candidate to `beta` only (so no stable user can
    see an rc). Each channel keeps its newest 10 versions (by version precedence); `push` trims the rest
@@ -218,7 +219,7 @@ downloaded binary or a third-party action to a key job; give it its own job and 
 ### The runner probe (before the first real publish)
 
 The jobs run on the self-hosted Linux runner (`[self-hosted, linux, x64]`), except `tools-macos` and `dmg`
-(GitHub-hosted `macos-14`; neither holds a secret). Whether each job gets a fresh
+(GitHub-hosted `macos-15`; neither holds a secret). Whether each job gets a fresh
 container, so that a process or file one job leaves cannot be read by a later job holding a secret, has
 **not been checked**. Before setting `PUBLISH_READY`, run a throwaway two-job workflow on a pushed
 branch: job 1 writes a marker file in `$HOME`, in `/tmp` and in the workspace and leaves a background
