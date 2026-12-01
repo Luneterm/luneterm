@@ -78,13 +78,14 @@ pub fn theme(glass: bool, look: LookTheme, opacity: WindowOpacity) -> Theme {
     t
 }
 
-/// The alpha of a painted cell background (`ViewState.bg_alpha`) at 0% Window opacity: 0x80, 0.50,
-/// the strength the user chose in the real window. Glyphs, the cursor and the selection are not
-/// scaled by it.
+/// The floor of the painted cell backgrounds' alpha (`ViewState.bg_alpha`) at 0% Window opacity:
+/// 0x80, 0.50, the strength the user chose in the real window. `lune-termview` keeps dark colours
+/// at the floor and lets bright ones go solid; filled powerline shapes and block elements on the
+/// glass follow their colour the same way. Text, the cursor and the selection are not scaled by it.
 pub const GLASSY_BG_ALPHA: u8 = 0x80;
 
-/// The alpha of the painted cell backgrounds of a frame. Solid (255) when the setting is off, or
-/// the window has no glass (Linux, Glass style Off, a refused material). Otherwise
+/// The floor alpha of the painted cell backgrounds of a frame. Solid (255) when the setting is off,
+/// or the window has no glass (Linux, Glass style Off, a refused material). Otherwise
 /// [`GLASSY_BG_ALPHA`] raised by Window opacity as the glass layers are (`theme`): a' = a + (255 - a) p,
 /// so 100% is solid.
 pub fn cell_bg_alpha(on: bool, glass: bool, opacity: WindowOpacity) -> u8 {

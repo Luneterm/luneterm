@@ -363,8 +363,12 @@ pub struct ViewState<'a> {
     /// The selection tint stops at the end of each row's text (the last cell with text), instead
     /// of covering every selected column. Display only.
     pub hug_text: bool,
-    /// Opacity of painted cell backgrounds, 255 = solid. Scales the alpha of every background run
-    /// (palette, RGB, inverse); text, cursor and selection are not affected. Display only.
+    /// The floor opacity of painted cell backgrounds on the window glass; 255 = everything solid.
+    /// Below 255 each background run (palette, RGB, inverse) takes an opacity from the OKLab
+    /// distance of its colour to the theme background: colours close to it (and darker ones) stay
+    /// at the floor, bright ones go solid, with a smooth step between. Filled powerline shapes and
+    /// block elements on the glass (an unpainted or floor cell) follow their own colour the same
+    /// way. Text, cursor and selection are not affected. Display only.
     pub bg_alpha: u8,
 }
 

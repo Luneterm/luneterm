@@ -3,7 +3,8 @@
 //! `cargo run --release -p lune-termview --example frame_time`
 //!
 //! An offscreen 3840x2160 target at scale 2 holds a dense grid (random printable ASCII, palette
-//! and RGB colours, 20% bold, 10% underlined) drawn from a fixed-seed xorshift. After 20 warm-up
+//! and RGB colours, 20% bold, 10% underlined) drawn from a fixed-seed xorshift, with the
+//! backgrounds on the glass (floor 0x80, so every painted run computes its alpha). After 20 warm-up
 //! frames, 200 frames are timed for each case: (a) every row dirty, (b) one dirty row,
 //! (c) only the cursor blink toggling; all three with ligatures off, then on. Prints the median
 //! and p95 of `update` (CPU) and of `prepare` + `render` + submit + `device.poll(wait)`. Without an
@@ -165,7 +166,8 @@ fn main() {
         selection: &[],
         hover_link: 0,
         hug_text: false,
-        bg_alpha: 255,
+        // the app's glass floor: the worst case for the per-run alpha
+        bg_alpha: 0x80,
     };
 
     // One frame: update (timed), then prepare + render + submit + poll (timed).
