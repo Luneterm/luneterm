@@ -78,9 +78,10 @@ pub fn theme(glass: bool, look: LookTheme, opacity: WindowOpacity) -> Theme {
     t
 }
 
-/// The alpha of a painted cell background (`ViewState.bg_alpha`) at 0% Window opacity: 0xA6, 0.65,
-/// the user's iTerm2 transparency (0.3475). Glyphs, the cursor and the selection stay opaque.
-pub const GLASSY_BG_ALPHA: u8 = 0xA6;
+/// The alpha of a painted cell background (`ViewState.bg_alpha`) at 0% Window opacity: 0x80, 0.50,
+/// the strength the user chose in the real window. Glyphs, the cursor and the selection are not
+/// scaled by it.
+pub const GLASSY_BG_ALPHA: u8 = 0x80;
 
 /// The alpha of the painted cell backgrounds of a frame. Solid (255) when the setting is off, or
 /// the window has no glass (Linux, Glass style Off, a refused material). Otherwise
@@ -1544,7 +1545,7 @@ mod theme_tests {
     }
 
     /// The cell alpha: solid when off or without glass at every opacity; with both, the five
-    /// values 166, 188, 211, 233, 255 for 0, 25, 50, 75, 100 %.
+    /// values 128, 160, 192, 223, 255 for 0, 25, 50, 75, 100 %.
     #[test]
     fn cell_bg_alpha_is_solid_unless_glassy_and_glass() {
         for w in WindowOpacity::ALL.iter().copied() {
@@ -1560,7 +1561,7 @@ mod theme_tests {
             .iter()
             .map(|&w| cell_bg_alpha(true, true, w))
             .collect();
-        assert_eq!(on, vec![166, 188, 211, 233, 255]);
+        assert_eq!(on, vec![128, 160, 192, 223, 255]);
     }
 
     /// The three layers of a theme, by name.

@@ -79,7 +79,7 @@ the grid (in the app, `session::apply_update` from the engine thread's Updates; 
   the overlay are not scaled. It is part of the builder's `BuildKey`, so a change rebuilds every row.
   The app computes it each frame with `render::cell_bg_alpha` (`Content.cell_bg_alpha`) and hands the
   same value to the active grid and the fading ones: 255 when the `glassy_backgrounds` setting is off
-  or the window has no glass, else `GLASSY_BG_ALPHA` (`0xA6`) raised by Window opacity
+  or the window has no glass, else `GLASSY_BG_ALPHA` (`0x80`) raised by Window opacity
   (`docs/glass-styling.md`).
 - **Text:** one-line cosmic-text shaping per cluster (`Shaping::Advanced`, with fallback),
   cached by (text, bold, italic). Clusters with U+FE0F try `TermFonts.emoji_family` first; a

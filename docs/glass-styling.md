@@ -55,8 +55,8 @@ opaque (`opaque-toast@2x.png`, `opaque-inbox@2x.png` hold alpha 255 everywhere i
    shows through. Palettes therefore never carry a background. Painted backgrounds (palette, RGB,
    inverse) follow a setting Lunegit does not have, "Glassy backgrounds" (Settings > Terminal >
    Appearance, key `glassy_backgrounds`, on by default, applied on the next frame): when it is on and
-   the window has glass, they are drawn at alpha `0xA6` (0.65, `render::GLASSY_BG_ALPHA`), raised by
-   Window opacity like the layers: 166, 188, 211, 233, 255 at 0, 25, 50, 75, 100 %. They are solid
+   the window has glass, they are drawn at alpha `0x80` (0.50, `render::GLASSY_BG_ALPHA`), raised by
+   Window opacity like the layers: 128, 160, 192, 223, 255 at 0, 25, 50, 75, 100 %. They are solid
    when it is off and without glass (Linux, Glass style Off, a refused material). Text and glyphs stay
    opaque, the procedural box, block and powerline glyphs included.
 
