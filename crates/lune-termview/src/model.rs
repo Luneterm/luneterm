@@ -363,6 +363,9 @@ pub struct ViewState<'a> {
     /// The selection tint stops at the end of each row's text (the last cell with text), instead
     /// of covering every selected column. Display only.
     pub hug_text: bool,
+    /// Opacity of painted cell backgrounds, 255 = solid. Scales the alpha of every background run
+    /// (palette, RGB, inverse); text, cursor and selection are not affected. Display only.
+    pub bg_alpha: u8,
 }
 
 #[cfg(test)]

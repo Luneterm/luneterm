@@ -960,6 +960,7 @@ impl Renderer {
             selection: content.selection,
             hover_link: content.hover_link,
             hug_text: content.selection_hugs_text,
+            bg_alpha: 255,
         };
         self.term.set_opacity(content.grid_alpha);
         self.term.update(
@@ -989,6 +990,7 @@ impl Renderer {
                 selection: &[],
                 hover_link: 0,
                 hug_text: false,
+                bg_alpha: 255,
             };
             fv.view.update(
                 &mut self.text.fonts,

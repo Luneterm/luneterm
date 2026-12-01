@@ -165,6 +165,7 @@ fn main() {
         selection: &[],
         hover_link: 0,
         hug_text: false,
+        bg_alpha: 255,
     };
 
     // One frame: update (timed), then prepare + render + submit + poll (timed).

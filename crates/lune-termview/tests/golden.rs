@@ -304,6 +304,8 @@ struct Scene {
     selection_radius: f32,
     /// The selection stops at the end of each row's text.
     hug_text: bool,
+    /// Opacity of painted cell backgrounds, 255 = solid.
+    bg_alpha: u8,
     hover_link: u32,
 }
 
@@ -320,6 +322,7 @@ impl Scene {
             selection: Vec::new(),
             selection_radius: TermTheme::lunegit_one_dark().selection_radius,
             hug_text: false,
+            bg_alpha: 255,
             hover_link: 0,
         }
     }
@@ -358,6 +361,7 @@ fn render_with(
         selection: &scene.selection,
         hover_link: scene.hover_link,
         hug_text: scene.hug_text,
+        bg_alpha: scene.bg_alpha,
     };
     tv.update(
         &mut cx.fs,
@@ -1273,6 +1277,14 @@ fn colours() {
         near(painted, [0x1F, 0x1E, 0x1E, 0xFF], 1),
         "#1F1E1E paints: {painted:?}"
     );
+}
+
+/// [`colours_scene`] with translucent backgrounds (0xA6) over the stand-in.
+#[test]
+fn colours_glassy() {
+    let mut scene = colours_scene();
+    scene.bg_alpha = 0xA6;
+    golden_scene("colours_glassy", 2.0, &mut scene);
 }
 
 #[test]

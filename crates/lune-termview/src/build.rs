@@ -4,14 +4,15 @@
 //!
 //! Dirty tracking. [`Builder::update`] rebuilds only [`Grid::dirty_rows`] (plus rows holding
 //! BLINK cells when the blink phase flips) and queues them for upload; it rebuilds and queues
-//! every row when the grid size, scale, origin, metrics, theme, fonts or the atlas epoch changed.
+//! every row when the grid size, scale, origin, metrics, theme, fonts, background alpha or the
+//! atlas epoch changed.
 //! The atlas protocol (see [`crate::atlas`]): a `Full` page is reset at most once per update and
 //! the whole grid is rebuilt, because the reset killed every UV of that page; a glyph that still
 //! does not fit afterwards is dropped for this frame and the grid is rebuilt again next update.
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem};
-use lune_ui::color::Rgba;
+use lune_ui::color::{Rgba, with_alpha_byte};
 use lune_ui::text::{GlyphRasterizer, TextRendering};
 
 use crate::atlas::{AtlasCore, AtlasKey, CustomKey, Entry, Full, Page, SwashRaster};
@@ -121,6 +122,11 @@ pub fn premul(c: Rgba) -> [f32; 4] {
     ]
 }
 
+/// Alpha `a` scaled by `k` / 255, rounded to the nearest step; `a` itself at `k` = 255.
+fn scale_alpha(a: u8, k: u8) -> u8 {
+    ((u16::from(a) * u16::from(k) + 127) / 255) as u8
+}
+
 fn rect(x: i32, y: i32, w: i32, h: i32, color: [f32; 4]) -> RectInst {
     RectInst {
         rect: [x as f32, y as f32, w.max(0) as f32, h.max(0) as f32],
@@ -149,6 +155,8 @@ struct BuildKey {
     /// The text setting rows were built with ([`TextRendering::effective`]): another one gives
     /// other glyph images, so every row is rebuilt.
     text: TextRendering,
+    /// [`ViewState::bg_alpha`] the rows' background rects were built with.
+    bg_alpha: u8,
 }
 
 /// What the row builder needs besides the mutable caches.
@@ -159,6 +167,7 @@ struct RowCtx<'a> {
     m: CellMetrics,
     layout: GridLayout,
     blink_on: bool,
+    bg_alpha: u8,
     cols: usize,
 }
 
@@ -345,6 +354,7 @@ impl Builder {
             fonts_rev: self.fonts_rev,
             epoch: core.epoch(),
             text: text.effective(),
+            bg_alpha: view.bg_alpha,
         };
         let all = self.last.as_ref() != Some(&key);
         let mut todo: Vec<usize> = if all {
@@ -386,6 +396,7 @@ impl Builder {
                     m,
                     layout,
                     blink_on: view.blink_on,
+                    bg_alpha: key.bg_alpha,
                     cols,
                 };
                 let mut done = true;
@@ -590,6 +601,7 @@ fn build_row(
         if let Some((c0, c1, color)) = run.take() {
             let [x, y, _, h] = ctx.layout.cell_rect_px(r, c0, c1 - c0);
             let w = clamp_i32((c1 - c0) as i64 * i64::from(m.cell_w));
+            let color = with_alpha_byte(color, scale_alpha(color[3], ctx.bg_alpha));
             out.bgs.push(rect(x, y, w, h, premul(color)));
         }
     };
@@ -1052,6 +1064,7 @@ mod tests {
             selection,
             hover_link: 0,
             hug_text: false,
+            bg_alpha: 255,
         }
     }
 
@@ -1655,6 +1668,153 @@ mod tests {
     }
 
     #[test]
+    fn scale_alpha_rounds_to_the_nearest_step_and_255_changes_nothing() {
+        for v in 0..=255u8 {
+            assert_eq!(scale_alpha(v, 255), v);
+            assert_eq!(scale_alpha(255, v), v);
+            assert_eq!(scale_alpha(v, 0), 0);
+        }
+        // 128 * 166 / 255 = 83.3, 200 * 166 / 255 = 130.2, 5 * 166 / 255 = 3.3
+        assert_eq!(scale_alpha(128, 166), 83);
+        assert_eq!(scale_alpha(200, 166), 130);
+        assert_eq!(scale_alpha(5, 166), 3);
+        // 2 * 166 / 255 = 1.3, 3 * 166 / 255 = 1.95
+        assert_eq!(scale_alpha(2, 166), 1);
+        assert_eq!(scale_alpha(3, 166), 2);
+    }
+
+    #[test]
+    fn background_alpha_changes_only_the_background_rects() {
+        let mut r = rig(10, 2);
+        let mut at = |row: usize, col: usize, text: &str, edit: fn(&mut Cell)| {
+            let mut c = Cell::default();
+            c.set_text(text);
+            edit(&mut c);
+            assert!(r.grid.set(row, col, c));
+        };
+        // row 0: palette, a default cell, RGB, inverse of the default and of a palette colour,
+        // then a procedural glyph and a colour glyph on backgrounds
+        at(0, 0, "a", |c| c.bg = Color::Palette(4));
+        at(0, 1, "b", |_| {});
+        at(0, 2, "c", |c| c.bg = Color::Rgb(0x26, 0x26, 0x26));
+        at(0, 3, "d", |c| c.attrs = Attrs::INVERSE);
+        at(0, 4, "e", |c| {
+            c.fg = Color::Palette(2);
+            c.attrs = Attrs::INVERSE;
+        });
+        at(0, 5, "\u{2580}", |c| c.bg = Color::Palette(1));
+        at(0, 6, "\u{1F3A8}", |c| {
+            c.width = 2;
+            c.bg = Color::Palette(5);
+        });
+        at(0, 7, "", |c| {
+            c.width = 0;
+            c.bg = Color::Palette(5);
+        });
+        // row 1: one run holding an underlined and a linked cell
+        at(1, 0, "u", |c| {
+            c.bg = Color::Palette(3);
+            c.underline = UnderlineStyle::Single;
+        });
+        at(1, 1, "l", |c| {
+            c.bg = Color::Palette(3);
+            c.link = 7;
+        });
+
+        let t = TermTheme::lunegit_one_dark();
+        // per row: (first column, cells, source colour) of every background run
+        let runs: [Vec<(usize, usize, Rgba)>; 2] = [
+            vec![
+                (0, 1, t.palette[4]),
+                (2, 1, [0x26, 0x26, 0x26, 0xFF]),
+                (3, 1, t.foreground),
+                (4, 1, t.palette[2]),
+                (5, 1, t.palette[1]),
+                (6, 2, t.palette[5]),
+            ],
+            vec![(0, 2, t.palette[3])],
+        ];
+        let layout = GridLayout::new((0.0, 0.0), r.b.metrics(&mut r.fs, 2.0));
+        let rects = |row: usize, alpha: Option<u8>| -> Vec<RectInst> {
+            runs[row]
+                .iter()
+                .map(|&(col, n, c)| {
+                    let [x, y, w, h] = layout.cell_rect_px(row, col, n);
+                    let c = alpha.map_or(c, |a| [c[0], c[1], c[2], a]);
+                    rect(x, y, w, h, premul(c))
+                })
+                .collect()
+        };
+
+        let sel = [lin((0, 0), (1, 3))];
+        let mut v = view(&sel);
+        v.cursor.visible = true;
+        v.hover_link = 7;
+        r.update_with(&v, 2.0);
+        let solid = r.b.rows().to_vec();
+        let overlay = r.b.overlay().clone();
+        // every list holds something, so the comparisons below are not vacuous
+        assert!(solid.iter().all(|row| !row.mask.is_empty()));
+        assert!(!solid[0].color.is_empty() && !solid[1].decos.is_empty());
+        assert!(!overlay.cursor.is_empty() && !overlay.selection.is_empty());
+        assert!(!overlay.link.is_empty());
+        // 255: byte for byte the source colours, unscaled
+        for (row, inst) in solid.iter().enumerate() {
+            assert_eq!(
+                bytemuck::cast_slice::<RectInst, u8>(&inst.bgs),
+                bytemuck::cast_slice::<RectInst, u8>(&rects(row, None)),
+                "row {row}"
+            );
+        }
+
+        v.bg_alpha = 166;
+        r.update_with(&v, 2.0);
+        assert_eq!(r.b.rows().len(), 2);
+        for (row, (now, was)) in r.b.rows().iter().zip(&solid).enumerate() {
+            assert_eq!(now.bgs, rects(row, Some(166)), "row {row}");
+            assert_eq!(now.mask, was.mask, "row {row}");
+            assert_eq!(now.color, was.color, "row {row}");
+            assert_eq!(now.decos, was.decos, "row {row}");
+        }
+        assert_eq!(r.b.overlay(), &overlay);
+
+        v.bg_alpha = 255;
+        r.update_with(&v, 2.0);
+        assert_eq!(r.b.rows(), solid);
+    }
+
+    #[test]
+    fn a_background_alpha_change_rebuilds_every_row() {
+        let mut r = rig(4, 3);
+        set_bg(&mut r, 1, 1, bg(1, 2, 3));
+        let mut v = view(&[]);
+        r.update_with(&v, 2.0);
+        assert_eq!(r.b.row_counts(), (3, 3, true), "first update: every row");
+        r.b.take_queued();
+
+        v.bg_alpha = 166;
+        r.update_with(&v, 2.0);
+        assert_eq!(r.b.row_counts(), (6, 3, true), "255 to 166: every row");
+        assert_eq!(r.b.take_queued(), vec![0, 1, 2]);
+        r.update_with(&v, 2.0);
+        assert_eq!(r.b.row_counts(), (6, 0, false), "the same value: nothing");
+        assert!(r.b.take_queued().is_empty());
+        set_bg(&mut r, 2, 0, bg(4, 5, 6));
+        r.update_with(&v, 2.0);
+        assert_eq!(
+            r.b.row_counts(),
+            (7, 1, false),
+            "the same value: dirty rows"
+        );
+        assert_eq!(r.b.rows()[2].bgs[0].color, premul([4, 5, 6, 166]));
+
+        v.bg_alpha = 255;
+        r.update_with(&v, 2.0);
+        assert_eq!(r.b.row_counts(), (10, 3, true), "back to solid: every row");
+        assert_eq!(r.b.rows()[1].bgs[0].color, premul([1, 2, 3, 255]));
+    }
+
+    #[test]
     fn the_counters_count_rows_built_and_rasterizer_calls() {
         let mut r = rig(4, 3);
         put(&mut r, 0, 0, 'W');
@@ -2016,6 +2176,7 @@ mod lig_tests {
                 m,
                 layout: GridLayout::new((0.0, 0.0), m),
                 blink_on: true,
+                bg_alpha: 255,
                 cols: row.len(),
             };
             ligature_subs(&ctx, &mut self.b.shaper, &mut self.fs, row)
@@ -2065,6 +2226,7 @@ mod lig_tests {
                 selection: &[],
                 hover_link: 0,
                 hug_text: false,
+                bg_alpha: 255,
             };
             self.b.update(
                 &mut self.core,
@@ -2384,6 +2546,7 @@ mod lig_tests {
             selection: &[],
             hover_link: 0,
             hug_text: false,
+            bg_alpha: 255,
         };
         b.update(
             &mut core,

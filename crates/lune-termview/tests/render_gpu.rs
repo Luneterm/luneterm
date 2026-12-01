@@ -55,6 +55,7 @@ fn view() -> ViewState<'static> {
         selection: &[],
         hover_link: 0,
         hug_text: false,
+        bg_alpha: 255,
     }
 }
 
