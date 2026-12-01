@@ -52,7 +52,13 @@ opaque (`opaque-toast@2x.png`, `opaque-inbox@2x.png` hold alpha 255 everywhere i
 6. **Tab chrome outline:** 1 px loop, card radius 8, seam radius 8, flare radius 6; colour
    `#1AFFFFFF`, `#30FFFFFF` when the panel has focus.
 7. **Terminal body** (padding 10): cells whose background is `#1E1E1E` are not painted, so the glass
-   shows through. Palettes therefore never carry a background.
+   shows through. Palettes therefore never carry a background. Painted backgrounds (palette, RGB,
+   inverse) follow a setting Lunegit does not have, "Glassy backgrounds" (Settings > Terminal >
+   Appearance, key `glassy_backgrounds`, on by default, applied on the next frame): when it is on and
+   the window has glass, they are drawn at alpha `0xA6` (0.65, `render::GLASSY_BG_ALPHA`), raised by
+   Window opacity like the layers: 166, 188, 211, 233, 255 at 0, 25, 50, 75, 100 %. They are solid
+   when it is off and without glass (Linux, Glass style Off, a refused material). Text and glyphs stay
+   opaque, the procedural box, block and powerline glyphs included.
 
 Header strip 32 px. Tabs: radius `8,8,0,0`, width 108–270, spacing 5.
 
@@ -105,10 +111,12 @@ file key `window_opacity`, saved as `"0"`, `"25"`, `"50"`, `"75"` or `"100"`, ap
 the share p of what the layer still let through is given up. The lever is the black tint (the layer's
 effective tint opacity t = `tint_opacity` * `black_max_opacity` becomes t + (1 - t) * p, with
 `tint_opacity` = 1), not `material_opacity`, which adds grey and would lighten the glass. The floating
-surfaces' fill (`menu_glass`) follows: its alpha a becomes a + (255 - a) * p, rounded. Only alphas move,
-never a colour. The rule is the same under both themes; at 100 % every layer and the floating fill are
-solid. p = 0 (the default) is the approved look, unchanged to the byte. Where the window is already
-opaque (Linux, Glass style Off) the setting has no effect.
+surfaces' fill (`menu_glass`) follows: its alpha a becomes a + (255 - a) * p, rounded. The one thing
+it moves that is not a layer or that fill is the painted cell backgrounds under "Glassy backgrounds"
+(Layer stack, item 7): their alpha, by the same rule as the fill's. Only alphas move, never a colour.
+The rule is the same under both themes; at 100 % every layer, the floating fill and the cell
+backgrounds are solid. p = 0 (the default) leaves the layers at the approved look, unchanged to the
+byte. Where the window is already opaque (Linux, Glass style Off) the setting has no effect.
 
 ## Open items
 
