@@ -67,7 +67,7 @@ NSVisualEffectView state `active` permanently; keep the solid fallback only if t
 | Token | Value |
 |---|---|
 | Foreground primary | `#CCFFFFFF` |
-| Selection overlay | `#33767D85` |
+| Selection overlay | `#33767D85`; rounded 4 px (logical), merged shape; Lunegit's is square |
 | Accent | `#767D85` |
 | Cursor | `#80CCCCCC` block when focused; 1 px hollow outline when not |
 | Scroll thumb | accent at 0.55, rounded |

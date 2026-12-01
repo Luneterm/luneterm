@@ -60,7 +60,8 @@ the grid (in the app, `session::apply_update` from the engine thread's Updates; 
   underline style and colour, link id) with per-row dirty flags. A wide character is a width-2
   leading cell followed by a width-0 spacer (xterm.js convention). Cluster segmentation and widths
   are the producer's job; the renderer never computes Unicode widths. Per-frame `ViewState`
-  carries cursor, selection ranges, focus, blink phase and the hovered link id.
+  carries cursor, selection ranges and whether they hug the text, focus, blink phase and the hovered
+  link id.
 - **API** (`TermView`): `new(device, format, TermFonts, TermTheme)`, `metrics(fs, scale)` (integer
   device-pixel cell size, so columns never drift), `update(fs, &mut Grid, &ViewState, origin,
   scale)` (rebuilds dirty rows on the CPU), and `impl CustomDraw` (`prepare` uploads, `render`
@@ -70,7 +71,8 @@ the grid (in the app, `session::apply_update` from the engine thread's Updates; 
   shapes and before its text, so a popup's backdrop blur sees the grid.
 - **Passes** (`Pass`, back to front): cell backgrounds (default and theme-background cells are
   skipped so glass shows through), glyphs (mask, then colour), decorations (five underline styles,
-  strikethrough, overline), cursor, selection, link hover. Glass, scrollbar and chrome are drawn by
+  strikethrough, overline), cursor, selection, link hover (the last three share one overlay
+  pipeline; only the selection has rounded corners). Glass, scrollbar and chrome are drawn by
   the app around the grid.
 - **Text:** one-line cosmic-text shaping per cluster (`Shaping::Advanced`, with fallback),
   cached by (text, bold, italic). Clusters with U+FE0F try `TermFonts.emoji_family` first; a
@@ -301,6 +303,24 @@ XTVERSION name `ExtensionError::InvalidXtversion` (nothing is registered then).
   only when it changed) and `selection_text` (at most 32 MiB, else `CopyResult::TooLarge` and a
   toast). A marker on the anchor line follows trim (`Terminal::dispose_marker` frees it); a
   vertical resize, a buffer switch and typing clear the selection.
+  **Drawing** (`lune-termview`, `build.rs`): a selection is one merged shape, one instance per
+  selected row. Adjacent rows join when their columns overlap: where a side steps, the row that
+  sticks out gets a rounded (convex) corner and the row inside it a concave fillet beside its own
+  cells. Rows that do not overlap, or meet only at a corner point, round on their own. The radius is
+  `TermTheme.selection_radius`, 4 logical px (times the scale; 0 = square), clamped per corner to
+  half the cell height and half the step (half the row width on an edge no row joins). A corner cut
+  off by the top or bottom of the viewport is square (`SelectionRange.continues_above` /
+  `continues_below`, set by `view_range`). An Alt column selection is one box (unless it hugs the
+  text, below). No two instances of one selection cover the same pixel, so the translucent colour
+  never doubles.
+  **Selection hugs the text** (Terminal > Appearance, `selection_hugs_text`, default off; read each
+  frame into `ViewState.hug_text`): no row is tinted past its last non-empty cell (a wide
+  character includes its spacer), which is where copying trims that line: a written space counts, a
+  blank cell with only a background, underline or inverse does not. A row whose selection starts at
+  or past that end (a blank row, for one) is not tinted, and such a row in the middle splits the
+  shape into separate pieces; a selection wholly over trailing blanks shows nothing. Alt column rows
+  hug too, so their right side can step. Copying is the same either way: the setting changes only
+  what is drawn.
 - Links (M10 step 4): `crates/luneterm/src/links/`. `scan.rs` ports Lunegit's link scanner (OSC 8
   runs by the engine's link id plus bare `http(s)://` text) and runs on demand over the row under
   the pointer; `open.rs` is the only code that opens anything: a closed URL grammar (`check_url`)
@@ -925,7 +945,7 @@ global state (M10: a `Tab` owns a session and everything that used to be per-ses
 | `persist` | `settings.json`, `workspace.json` (tab groups included) and `profiles.json`: bounded JSON reader and writer, atomic 0600 writes, versioned, `.bak` on a file it cannot read, `SaveGuard` (ledger 12) |
 | `cwd` | The host's check of a directory a shell reported (`syntax`, `validated`) |
 | `outline`, `menus`, `palettes`, `settings_page` | The running-outline gate and command tracker; the app and terminal menus as data; the ten palettes (saved by name); the settings page model and its one draw function |
-| `title`, `settings`, `fonts`, `dump`, `demo` | Title sanitizer; the settings model (Lunegit's `TerminalSettings` defaults; every field has a `SettingId` and an `Effect`); the six bundled faces plus the detected system fonts; `LUNETERM_DUMP_FRAMES`; the dump mode's placeholder grid |
+| `title`, `settings`, `fonts`, `dump`, `demo` | Title sanitizer; the settings model (Lunegit's `TerminalSettings` defaults plus Luneterm-only fields such as `selection_hugs_text`, default off; every field has a `SettingId` and an `Effect`); the six bundled faces plus the detected system fonts; `LUNETERM_DUMP_FRAMES`; the dump mode's placeholder grid |
 
 **Threads (D1).** Each session runs three: `luneterm-reader` blocks on the PTY and fills the inbox;
 `luneterm-engine` owns the `Terminal` and the `Box<dyn Pty>`; `luneterm-writer` owns one `PtyWriter`
@@ -1209,7 +1229,8 @@ user acts on the tabs (a program tab's exit does not count).
   (`profiles.json` and `profiles/` do not count). A rejected settings file is not saved over.
 
 **Selection and links** are described with the host duties above (engine-thread selection
-model; the closed URL grammar and the argv or `ShellExecuteW` open).
+model, the drawn shape and Selection hugs the text; the closed URL grammar and the argv or
+`ShellExecuteW` open).
 
 **Efficiency mode (copy-select-efficiency, D4 to D12).** The setting "Efficiency mode in the
 background" (General > Background, `efficiency_mode`, default on) throttles Luneterm itself while its
