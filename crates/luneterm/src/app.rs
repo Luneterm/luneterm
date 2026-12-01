@@ -2262,25 +2262,15 @@ impl App {
         }
     }
 
-    /// A new palette: every tab's colours at once. A colour a child set itself stays (the
-    /// session keeps it); the tab's own mirror follows in the session's next Update.
+    /// A new palette: every tab's at once ([`Tab::set_palette`]). A colour a child set itself
+    /// stays (the session keeps it); a running tab's colours follow in its next Update.
     fn apply_palette(&mut self) {
         let theme = palettes::theme_of(&self.settings.palette);
-        let host = HostPalette::from_theme(&theme);
-        let active = self.tabs.active();
-        for (id, tab) in self.tabs.iter_mut() {
-            match &tab.session {
-                Some(session) => session.send(Command::SetTheme(Box::new(host.clone()))),
-                None => {
-                    tab.theme = theme.clone();
-                    tab.grid.mark_all_dirty();
-                    if Some(id) == active
-                        && let Some(stack) = &mut self.stack
-                    {
-                        stack.renderer.set_term_theme(theme.clone());
-                    }
-                }
-            }
+        for (_, tab) in self.tabs.iter_mut() {
+            tab.set_palette(&theme);
+        }
+        if let (Some(stack), Some(tab)) = (&mut self.stack, self.tabs.active_item()) {
+            stack.renderer.set_term_theme(tab.theme.clone());
         }
     }
 

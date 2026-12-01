@@ -24,8 +24,8 @@ use crate::links::{self, Hover, LinkSpan, MAX_URI_TABLE, UriTable};
 use crate::outline::CommandState;
 use crate::profiles::ProfileId;
 use crate::session::{
-    Command, CopyResult, ForegroundState, Geometry, SelectionView, Session, Update, UpdateModes,
-    apply_update,
+    Command, CopyResult, ForegroundState, Geometry, HostPalette, SelectionView, Session, Update,
+    UpdateModes, apply_update,
 };
 use crate::shell::ScrollView;
 use crate::spawn::SpawnFailure;
@@ -795,6 +795,21 @@ impl Tab {
         true
     }
 
+    /// Takes the palette the user chose. A tab with no session takes `theme` whole. A running one
+    /// tells its session the colours, which keeps those the child set itself and returns the rest in
+    /// an Update; the session carries colours only, so the palette's dim opacity is set here.
+    pub fn set_palette(&mut self, theme: &TermTheme) {
+        match &self.session {
+            Some(session) => {
+                let host = HostPalette::from_theme(theme);
+                session.send(Command::SetTheme(Box::new(host)));
+                self.theme.dim_opacity = theme.dim_opacity;
+            }
+            None => self.theme = theme.clone(),
+        }
+        self.grid.mark_all_dirty();
+    }
+
     /// Applies one Update to the mirror and tells what the app must act on.
     pub fn apply(&mut self, update: Update) -> Effects {
         let mut fx = Effects::default();
@@ -1035,11 +1050,66 @@ impl CwdCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palettes::theme_of;
+    use crate::session::fake_pty::Script;
+    use crate::session::fake_session;
 
     fn set(names: &[&'static str]) -> (TabSet<&'static str>, Vec<TabId>) {
         let mut s = TabSet::new();
         let ids = names.iter().map(|n| s.push(*n)).collect();
         (s, ids)
+    }
+
+    /// Applies the session's Updates until the tab's theme is `want`.
+    fn follow(tab: &mut Tab, want: &TermTheme) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tab.theme != *want {
+            if let Some(update) = tab.session.as_ref().and_then(Session::take_update) {
+                tab.apply(update);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the tab's theme stays at dim {}, foreground {:?}, colour 1 {:?}",
+                tab.theme.dim_opacity,
+                tab.theme.foreground,
+                tab.theme.palette[1]
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_palette_change_gives_a_running_tab_what_a_new_one_gets() {
+        let one_dark = theme_of("One Dark");
+        let luneterm = theme_of("Luneterm One");
+        let (session, _probe, child) = fake_session(true);
+        let mut tab = Tab::empty(one_dark.clone());
+        tab.session = Some(session);
+        let say = |bytes: &[u8]| {
+            child
+                .send(Script::Data(bytes.to_vec()))
+                .expect("the child writes");
+        };
+
+        // Both ways: the dim opacity at once, the colours with the session's Update.
+        for (theme, dim) in [(&luneterm, 0.6), (&one_dark, 0.5)] {
+            tab.set_palette(theme);
+            assert_eq!(tab.theme.dim_opacity, dim);
+            follow(&mut tab, theme);
+        }
+
+        // A colour the child set stays through a switch, which still brings its dim opacity.
+        say(b"\x1b]4;1;rgb:01/02/03\x07");
+        let mut want = one_dark.clone();
+        want.palette[1] = [1, 2, 3, 0xFF];
+        follow(&mut tab, &want);
+        tab.set_palette(&luneterm);
+        let mut want = luneterm.clone();
+        want.palette[1] = [1, 2, 3, 0xFF];
+        follow(&mut tab, &want);
+        // The child's reset returns to the chosen palette.
+        say(b"\x1b]104\x07");
+        follow(&mut tab, &luneterm);
     }
 
     #[test]
