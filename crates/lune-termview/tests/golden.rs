@@ -302,6 +302,8 @@ struct Scene {
     selection: Vec<SelectionRange>,
     /// The theme's selection corner radius, logical px.
     selection_radius: f32,
+    /// The selection stops at the end of each row's text.
+    hug_text: bool,
     hover_link: u32,
 }
 
@@ -317,6 +319,7 @@ impl Scene {
             blink_on: true,
             selection: Vec::new(),
             selection_radius: TermTheme::lunegit_one_dark().selection_radius,
+            hug_text: false,
             hover_link: 0,
         }
     }
@@ -354,7 +357,7 @@ fn render_with(
         blink_on: scene.blink_on,
         selection: &scene.selection,
         hover_link: scene.hover_link,
-        hug_text: false,
+        hug_text: scene.hug_text,
     };
     tv.update(
         &mut cx.fs,
@@ -778,6 +781,16 @@ const PROSE: [&str; 3] = [
     "on and on until the line ends.",
 ];
 
+fn selected(start: (usize, usize), end: (usize, usize), kind: SelectionKind) -> SelectionRange {
+    SelectionRange {
+        start,
+        end,
+        kind,
+        continues_above: false,
+        continues_below: false,
+    }
+}
+
 fn selection_scene() -> Scene {
     let mut sc = Scene::new(30, 10);
     let g = &mut sc.grid;
@@ -794,22 +807,75 @@ fn selection_scene() -> Scene {
     put(g, 9, 0, "ab", s());
     blanks(g, 9, 2, 8, s().bg(pal(1)));
     put(g, 9, 10, "cd", s());
-    let sel = |a, b, kind| SelectionRange {
-        start: a,
-        end: b,
-        kind,
-        continues_above: false,
-        continues_below: false,
-    };
     // square corners: this golden pins which cells a selection covers and in what colour
     sc.selection_radius = 0.0;
     sc.selection = vec![
-        sel((0, 8), (2, 10), SelectionKind::Linear),
-        sel((6, 12), (4, 5), SelectionKind::Block),
-        sel((8, 1), (8, 6), SelectionKind::Linear),
-        sel((9, 3), (9, 8), SelectionKind::Linear),
+        selected((0, 8), (2, 10), SelectionKind::Linear),
+        selected((6, 12), (4, 5), SelectionKind::Block),
+        selected((8, 1), (8, 6), SelectionKind::Linear),
+        selected((9, 3), (9, 8), SelectionKind::Linear),
     ];
     sc
+}
+
+/// [`selection_scene`] with the theme's rounded corners.
+fn selection_rounded_scene() -> Scene {
+    let mut sc = selection_scene();
+    sc.selection_radius = TermTheme::lunegit_one_dark().selection_radius;
+    sc
+}
+
+/// A selection that hugs its text. Rows 0-6, one linear selection: a row with no text splits it;
+/// then a wide character ends a line, two written spaces end a line, and a line is followed by
+/// painted blanks. Rows 8-12, a column selection over ragged lines, one of them ending left of
+/// the column. Row 14, a selection over trailing blanks only.
+fn selection_hug_scene() -> Scene {
+    let mut sc = Scene::new(30, 15);
+    let g = &mut sc.grid;
+    put(g, 0, 0, "$ cargo test", s());
+    put(g, 1, 0, "   Compiling demo v0.1.0", s());
+    let c = put(g, 3, 0, "running 3 tests ", s());
+    cluster(g, 3, c, "\u{1F3A8}", 2, s());
+    put(g, 4, 0, "status: ok  ", s());
+    let c = put(g, 5, 0, "branch main", s());
+    blanks(g, 5, c, 8, s().bg(pal(1)));
+    put(g, 6, 0, "done.", s());
+    put(g, 8, 0, "alpha beta gamma delta", s());
+    put(g, 9, 0, "one two", s());
+    put(g, 10, 0, "three four five", s());
+    put(g, 11, 0, "x", s());
+    put(g, 12, 0, "six seven eight nine", s());
+    put(g, 14, 0, "ls", s());
+    sc.hug_text = true;
+    sc.selection = vec![
+        selected((0, 2), (6, 20), SelectionKind::Linear),
+        selected((8, 4), (12, 17), SelectionKind::Block),
+        selected((14, 10), (14, 20), SelectionKind::Linear),
+    ];
+    sc
+}
+
+/// Selections that go on above and below a five-row grid: a linear one with a step at its first
+/// and last row boundary, and (a second panel, as the two would overlap) a column one.
+fn selection_cut_panels() -> Vec<Scene> {
+    [
+        selected((0, 8), (4, 12), SelectionKind::Linear),
+        selected((0, 6), (4, 20), SelectionKind::Block),
+    ]
+    .into_iter()
+    .map(|range| {
+        let mut sc = Scene::new(30, 5);
+        for row in 0..5 {
+            put(&mut sc.grid, row, 0, PROSE[row % PROSE.len()], s());
+        }
+        sc.selection = vec![SelectionRange {
+            continues_above: true,
+            continues_below: true,
+            ..range
+        }];
+        sc
+    })
+    .collect()
 }
 
 fn emoji_scene() -> Scene {
@@ -1224,6 +1290,33 @@ fn cursors() {
 #[test]
 fn selection() {
     golden_scene("selection", 2.0, &mut selection_scene());
+}
+
+#[test]
+fn selection_rounded() {
+    golden_scene("selection_rounded", 2.0, &mut selection_rounded_scene());
+}
+
+#[test]
+fn selection_rounded_1x() {
+    golden_scene("selection_rounded", 1.0, &mut selection_rounded_scene());
+}
+
+#[test]
+fn selection_hug() {
+    golden_scene("selection_hug", 2.0, &mut selection_hug_scene());
+}
+
+#[test]
+fn selection_cut() {
+    let Some(mut cx) = ctx(test_fonts) else {
+        return;
+    };
+    let frames: Vec<Frame> = selection_cut_panels()
+        .iter_mut()
+        .map(|p| render(&mut cx, p, 2.0, STAND_IN))
+        .collect();
+    golden("selection_cut@2x", &tile(&frames, 2));
 }
 
 #[test]
