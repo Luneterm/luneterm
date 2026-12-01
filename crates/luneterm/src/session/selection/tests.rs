@@ -792,3 +792,35 @@ fn a_selection_maps_to_the_viewport_rows() {
     );
     assert_eq!(at(sv((4, 12), (4, 15), true)), None, "zero width");
 }
+
+/// The flags `view_range` sets for a selection of buffer lines against lines 10..30.
+fn cut_flags(v: SelectionView) -> Option<(bool, bool)> {
+    view_range(&v, 10, 20, 80).map(|r| (r.continues_above, r.continues_below))
+}
+
+#[test]
+fn view_range_flags_a_linear_selection_that_leaves_the_viewport() {
+    // inside, and touching the first and last visible lines exactly
+    assert_eq!(cut_flags(sv((3, 12), (8, 14), false)), Some((false, false)));
+    assert_eq!(
+        cut_flags(sv((0, 10), (80, 29), false)),
+        Some((false, false))
+    );
+    // above only, below only, both
+    assert_eq!(cut_flags(sv((5, 9), (4, 12), false)), Some((true, false)));
+    assert_eq!(cut_flags(sv((5, 25), (4, 30), false)), Some((false, true)));
+    assert_eq!(cut_flags(sv((5, 2), (4, 40), false)), Some((true, true)));
+    // an end at column 0 of the first line below the view ends on the last visible line
+    assert_eq!(cut_flags(sv((5, 25), (0, 30), false)), Some((false, false)));
+}
+
+#[test]
+fn view_range_flags_a_block_selection_that_leaves_the_viewport() {
+    assert_eq!(cut_flags(sv((3, 12), (8, 14), true)), Some((false, false)));
+    assert_eq!(cut_flags(sv((3, 10), (8, 29), true)), Some((false, false)));
+    assert_eq!(cut_flags(sv((3, 9), (8, 14), true)), Some((true, false)));
+    assert_eq!(cut_flags(sv((3, 25), (8, 30), true)), Some((false, true)));
+    assert_eq!(cut_flags(sv((3, 2), (8, 40), true)), Some((true, true)));
+    // either corner order
+    assert_eq!(cut_flags(sv((8, 40), (3, 2), true)), Some((true, true)));
+}

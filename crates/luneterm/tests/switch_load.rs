@@ -268,6 +268,7 @@ fn draw(
         maximized: false,
         grid: grid.expect("active tab"),
         selection: &[],
+        selection_hugs_text: false,
         hover_link: 0,
         link_hand: false,
         link_tip: None,

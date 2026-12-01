@@ -2215,6 +2215,8 @@ impl App {
             Effect::Outline | Effect::ConfirmClose => {}
             // Read on each mouse-up that ends a selection (step 2).
             Effect::CopyOnSelect => {}
+            // Read each frame: `Content::selection_hugs_text` (step 3).
+            Effect::SelectionShape => {}
             // Nothing to do live: `pump` reads the field (step 5).
             Effect::OscNotifications => {}
             // Read per request (`control`).
@@ -4412,6 +4414,7 @@ impl App {
             maximized: win.window.is_maximized(),
             grid: &mut tab.grid,
             selection: &ranges,
+            selection_hugs_text: self.settings.selection_hugs_text,
             hover_link: if overlay { 0 } else { tab.hover_id },
             link_hand,
             link_tip: tip.as_ref().map(|(rect, url, key)| LinkTip {

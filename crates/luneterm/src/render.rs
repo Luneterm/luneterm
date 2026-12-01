@@ -120,6 +120,8 @@ pub struct Content<'a> {
     pub grid: &'a mut Grid,
     /// The selected cells, in viewport rows.
     pub selection: &'a [SelectionRange],
+    /// The Selection hugs the text setting: each selected row is tinted only up to its text.
+    pub selection_hugs_text: bool,
     /// The link id under the pointer (0: none), underlined. Only a link that would open is one.
     pub hover_link: u32,
     /// The link modifier is held over a hovered link: the pointer becomes a hand (the click opens).
@@ -957,6 +959,7 @@ impl Renderer {
             blink_on: content.blink_on,
             selection: content.selection,
             hover_link: content.hover_link,
+            hug_text: content.selection_hugs_text,
         };
         self.term.set_opacity(content.grid_alpha);
         self.term.update(
@@ -985,6 +988,7 @@ impl Renderer {
                 blink_on: content.blink_on,
                 selection: &[],
                 hover_link: 0,
+                hug_text: false,
             };
             fv.view.update(
                 &mut self.text.fonts,
@@ -1902,6 +1906,7 @@ mod text_tests {
                 maximized: false,
                 grid: &mut active,
                 selection: &[],
+                selection_hugs_text: false,
                 hover_link: 0,
                 link_hand: false,
                 link_tip: None,
@@ -2105,6 +2110,7 @@ mod switch_harness {
             maximized: false,
             grid,
             selection: &[],
+            selection_hugs_text: false,
             hover_link: 0,
             link_hand: false,
             link_tip: None,

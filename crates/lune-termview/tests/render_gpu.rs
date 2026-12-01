@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use cosmic_text::{FontSystem, fontdb};
 use lune_termview::{
-    Attrs, Cell, Color, Cursor, Grid, TermFonts, TermTheme, TermView, UnderlineStyle, ViewState,
+    Attrs, Cell, Color, Cursor, Grid, SelectionKind, SelectionRange, TermFonts, TermTheme,
+    TermView, UnderlineStyle, ViewState,
 };
 use lune_ui::custom::{CustomDraw, CustomFrame};
 use lune_ui::text::TextRendering;
@@ -53,6 +54,7 @@ fn view() -> ViewState<'static> {
         blink_on: true,
         selection: &[],
         hover_link: 0,
+        hug_text: false,
     }
 }
 
@@ -521,4 +523,266 @@ fn no_stale_glyph_across_text_settings() {
     assert_ne!(seen[0], seen[1], "SMOOTH and OFF draw the same pixels");
     assert_eq!(seen[0], seen[2], "SMOOTH is not repeatable");
     assert_eq!(seen[1], seen[3], "OFF is not repeatable");
+}
+
+/// What the shape rules make of one corner of a row's share of a selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Corner {
+    /// A quarter circle cut out of the core.
+    Convex,
+    /// A concave fillet added beside the core, where the row above or below reaches further.
+    Fillet,
+    Square,
+}
+
+/// One row's share of a selection, written out by hand: the columns `lo..hi` of `row`, and its
+/// corners top-left, top-right, bottom-right, bottom-left.
+struct Part {
+    range: usize,
+    row: u32,
+    lo: u32,
+    hi: u32,
+    corners: [Corner; 4],
+}
+
+/// The ranges of the shape test (20 columns, 17 rows, no two ranges on one row or on adjacent
+/// rows) and every part they are expected to draw.
+fn shape_scene() -> (Vec<SelectionRange>, Vec<Part>) {
+    use Corner::{Convex as V, Fillet as F, Square as S};
+    use SelectionKind::{Block, Linear};
+    let range = |start, end, kind| SelectionRange {
+        start,
+        end,
+        kind,
+        continues_above: false,
+        continues_below: false,
+    };
+    let ranges = vec![
+        // a one-cell step on the left, a six-cell step on the right
+        range((0, 1), (2, 13), Linear),
+        // a six-cell step on the left, a one-cell step on the right
+        range((4, 6), (6, 18), Linear),
+        // one-cell steps on both sides of one row boundary
+        range((8, 1), (9, 18), Linear),
+        range((11, 4), (13, 11), Block),
+        // two rows that do not touch
+        range((15, 14), (16, 5), Linear),
+    ];
+    let part = |range, row, lo, hi, corners| Part {
+        range,
+        row,
+        lo,
+        hi,
+        corners,
+    };
+    let parts = vec![
+        part(0, 0, 1, 20, [V, V, S, F]),
+        part(0, 1, 0, 20, [V, S, V, S]),
+        part(0, 2, 0, 14, [S, F, V, V]),
+        part(1, 4, 6, 20, [V, V, S, F]),
+        part(1, 5, 0, 20, [V, S, V, S]),
+        part(1, 6, 0, 19, [S, F, V, V]),
+        part(2, 8, 1, 20, [V, V, V, F]),
+        part(2, 9, 0, 19, [V, F, V, V]),
+        part(3, 11, 4, 12, [V, V, S, S]),
+        part(3, 12, 4, 12, [S, S, S, S]),
+        part(3, 13, 4, 12, [S, S, V, V]),
+        part(4, 15, 14, 20, [V, V, V, V]),
+        part(4, 16, 0, 6, [V, V, V, V]),
+    ];
+    (ranges, parts)
+}
+
+/// The selection is one coat of its colour everywhere: nowhere darker or lighter than that where
+/// two rows meet, rounded only at its corners, filled at its steps. The theme's alpha is raised to
+/// a half so that two coats would be unmistakable. Radius 0 runs first: the shape is then the
+/// plain cell rects, a known answer that checks the test's own arithmetic and sampling.
+#[test]
+fn selection_shape_is_one_coat_without_gaps() {
+    let Some((_gpu, device, queue, _)) = common::device() else {
+        return;
+    };
+    let (mut fs, fonts) = test_fonts();
+    let (ranges, parts) = shape_scene();
+    let default_radius = TermTheme::lunegit_one_dark().selection_radius;
+    assert!(default_radius > 0.0, "the default theme rounds");
+    for theme_radius in [0.0, default_radius] {
+        for scale in [1.0f32, 2.0] {
+            let mut theme = TermTheme::lunegit_one_dark();
+            theme.selection[3] = 0x80;
+            theme.selection_radius = theme_radius;
+            // one coat over the clear colour: premultiplied source over an opaque target
+            let a = f64::from(theme.selection[3]) / 255.0;
+            let mut coat = [255u8; 4];
+            for k in 0..3 {
+                let v = f64::from(theme.selection[k]) * a + f64::from(CLEAR[k]) * (1.0 - a);
+                coat[k] = v.round() as u8;
+            }
+            assert!(
+                (0..3).all(|k| coat[k].abs_diff(CLEAR[k]) > 20),
+                "one coat {coat:?} stands out from the clear colour"
+            );
+
+            let mut tv = TermView::new(&device, FORMAT, fonts.clone(), theme);
+            let mut grid = Grid::new(20, 17);
+            let v = ViewState {
+                selection: &ranges,
+                ..view()
+            };
+            // a margin around the grid, so that anything spilling out of it shows
+            let origin = (4.0, 4.0);
+            tv.update(&mut fs, &mut grid, &v, origin, scale, TextRendering::OFF);
+            let m = tv.metrics(&mut fs, scale);
+            let (cw, ch) = (m.cell_w, m.cell_h);
+            let margin = (4.0 * scale) as u32;
+            let (w, h) = (20 * cw + 2 * margin, 17 * ch + 2 * margin);
+            let img = draw(&device, &queue, &mut tv, (w, h), scale);
+
+            let r = (theme_radius * scale) as u32;
+            // every step here is a cell or more, so no corner's radius is clamped
+            assert!(2 * r <= cw && 2 * r <= ch, "radius {r} cell {cw}x{ch}");
+            // x0, y0, x1, y1 of a part's core
+            let core = |p: &Part| {
+                [
+                    margin + p.lo * cw,
+                    margin + p.row * ch,
+                    margin + p.hi * cw,
+                    margin + (p.row + 1) * ch,
+                ]
+            };
+            let in_core = |p: &Part, x: u32, y: u32| {
+                let [x0, y0, x1, y1] = core(p);
+                (x0..x1).contains(&x) && (y0..y1).contains(&y)
+            };
+            // the r x r square beside the core in which a fillet lies
+            let in_fillet = |p: &Part, x: u32, y: u32| {
+                let [x0, y0, x1, y1] = core(p);
+                p.corners.iter().enumerate().any(|(i, &c)| {
+                    let (left, top) = (i == 0 || i == 3, i < 2);
+                    let xs = if left { x0 - r..x0 } else { x1..x1 + r };
+                    let ys = if top { y0..y0 + r } else { y1 - r..y1 };
+                    c == Corner::Fillet && xs.contains(&x) && ys.contains(&y)
+                })
+            };
+            // farther than r + 1 px (pixel centre) from each convex corner of the part
+            let clear_of_arcs = |p: &Part, x: u32, y: u32| {
+                let [x0, y0, x1, y1] = core(p);
+                let at = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                r == 0
+                    || p.corners.iter().zip(at).all(|(&c, (cx, cy))| {
+                        let dx = x as f32 + 0.5 - cx as f32;
+                        let dy = y as f32 + 0.5 - cy as f32;
+                        c != Corner::Convex || dx.hypot(dy) > r as f32 + 1.0
+                    })
+            };
+            let case = format!("scale {scale} radius {theme_radius}");
+
+            let (mut full, mut max) = (0usize, [0u8; 3]);
+            for y in 0..h {
+                for x in 0..w {
+                    let p = px(&img, w, x, y);
+                    let at = || format!("{case}: pixel ({x},{y}) is {p:?}, one coat {coat:?}");
+                    // never beyond one coat (and never past the clear colour either)
+                    for k in 0..3 {
+                        let (lo, hi) = (CLEAR[k].min(coat[k]), CLEAR[k].max(coat[k]));
+                        assert!((lo - 1..=hi + 1).contains(&p[k]), "{}", at());
+                        max[k] = max[k].max(p[k]);
+                    }
+                    assert_eq!(p[3], 255, "{}", at());
+                    let mut cores = parts.iter().filter(|q| in_core(q, x, y));
+                    match cores.next() {
+                        Some(q) => {
+                            assert!(cores.next().is_none(), "the expected parts overlap");
+                            if r == 0 {
+                                assert_eq!(p, coat, "{}", at());
+                                full += 1;
+                            } else if clear_of_arcs(q, x, y) {
+                                assert!(close(p, coat), "no full coat: {}", at());
+                                full += 1;
+                            }
+                        }
+                        None => {
+                            if !parts.iter().any(|q| in_fillet(q, x, y)) {
+                                assert_eq!(p, CLEAR, "tint outside the shape: {}", at());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (mut convex, mut fillets) = (0usize, 0usize);
+            for q in &parts {
+                let [x0, y0, x1, y1] = core(q);
+                for (i, &c) in q.corners.iter().enumerate() {
+                    let (left, top) = (i == 0 || i == 3, i < 2);
+                    let y = if top { y0 } else { y1 - 1 };
+                    if r == 0 {
+                        continue;
+                    }
+                    match c {
+                        Corner::Convex => {
+                            let x = if left { x0 } else { x1 - 1 };
+                            let p = px(&img, w, x, y);
+                            assert!(
+                                p[0] + 20 < coat[0],
+                                "{case}: convex corner ({x},{y}) of row {} is {p:?}",
+                                q.row
+                            );
+                            convex += 1;
+                        }
+                        Corner::Fillet => {
+                            // tinted where the fillet meets the core's corner...
+                            let x = if left { x0 - 1 } else { x1 };
+                            let p = px(&img, w, x, y);
+                            assert!(
+                                close(p, coat),
+                                "{case}: fillet ({x},{y}) of row {} is {p:?}",
+                                q.row
+                            );
+                            // ...and empty at the far corner of its square: an arc, not a box
+                            let x = if left { x0 - r } else { x1 + r - 1 };
+                            let y = if top { y0 + r - 1 } else { y1 - r };
+                            let p = px(&img, w, x, y);
+                            assert_eq!(p, CLEAR, "{case}: fillet far corner ({x},{y})");
+                            fillets += 1;
+                        }
+                        Corner::Square => {}
+                    }
+                }
+            }
+
+            // both pixel rows at every boundary between joined rows were among the full-coat ones
+            let mut seams = 0usize;
+            for pair in parts.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
+                if a.range != b.range || a.row + 1 != b.row || lo >= hi {
+                    continue;
+                }
+                let y = core(b)[1];
+                let checked = (margin + lo * cw..margin + hi * cw)
+                    .filter(|&x| clear_of_arcs(a, x, y - 1) && clear_of_arcs(b, x, y))
+                    .inspect(|&x| {
+                        for y in [y - 1, y] {
+                            let p = px(&img, w, x, y);
+                            assert!(close(p, coat), "{case}: seam at ({x},{y}): {p:?}");
+                        }
+                    })
+                    .count();
+                assert!(
+                    checked > 0,
+                    "{case}: boundary above row {} unchecked",
+                    b.row
+                );
+                seams += 1;
+            }
+            assert_eq!(seams, 7, "{case}: joined row boundaries");
+            let want = if r == 0 { (0, 0) } else { (30, 6) };
+            assert_eq!((convex, fillets), want, "{case}: corners checked");
+            println!(
+                "{case}: one coat {coat:?}, brightest pixel {max:?}, {full} core pixels at one \
+                 coat, {seams} row boundaries, {convex} convex corners, {fillets} fillets"
+            );
+        }
+    }
 }

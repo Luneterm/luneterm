@@ -1,5 +1,6 @@
-// Terminal grid: rects (cell backgrounds, cursor, selection, link hover), glyphs from the two
-// atlas pages, and decorations. Positions are physical pixels; colours are premultiplied.
+// Terminal grid: rects (cell backgrounds), overlay rects with rounded corners (cursor,
+// selection, link hover), glyphs from the two atlas pages, and decorations. Positions are physical
+// pixels; colours are premultiplied.
 // One unit quad per instance (triangle strip, 4 vertices).
 
 struct Globals {
@@ -47,6 +48,70 @@ fn vs_rect(@builtin(vertex_index) vi: u32, r: RectIn) -> RectOut {
 @fragment
 fn fs_rect(in: RectOut) -> @location(0) vec4<f32> {
     return in.color * g.opacity;
+}
+
+// -- Overlay rects ---------------------------------------------------------------------------
+// A core rectangle with one signed radius per corner. radius > 0 cuts a convex quarter circle
+// out of the core's corner; radius < 0 adds a concave fillet of -radius px outside the core,
+// beside it on that side, within the core's rows; 0 is square. Only the arcs are anti-aliased:
+// straight edges stay on whole pixels, so instances that abut leave no seam. With all radii 0
+// every core pixel has coverage exactly 1 and nothing outside the core is drawn.
+
+struct OverlayIn {
+    @location(0) rect: vec4<f32>,  // x, y, w, h of the core
+    @location(1) color: vec4<f32>,
+    @location(2) radii: vec4<f32>, // top-left, top-right, bottom-right, bottom-left
+};
+
+struct OverlayOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) radii: vec4<f32>,
+};
+
+@vertex
+fn vs_overlay(@builtin(vertex_index) vi: u32, s: OverlayIn) -> OverlayOut {
+    // the quad covers the core and the fillets on each side
+    let fl = max(0.0, max(-s.radii.x, -s.radii.w));
+    let fr = max(0.0, max(-s.radii.y, -s.radii.z));
+    let origin = vec2<f32>(s.rect.x - fl, s.rect.y);
+    let size = vec2<f32>(s.rect.z + fl + fr, s.rect.w);
+    var o: OverlayOut;
+    o.pos = to_ndc(origin + corner(vi) * size);
+    o.rect = s.rect;
+    o.color = s.color;
+    o.radii = s.radii;
+    return o;
+}
+
+@fragment
+fn fs_overlay(in: OverlayOut) -> @location(0) vec4<f32> {
+    let p = in.pos.xy; // pixel centre
+    let left = p.x < in.rect.x + in.rect.z * 0.5;
+    let top = p.y < in.rect.y + in.rect.w * 0.5;
+    let top_r = select(in.radii.y, in.radii.x, left);
+    let bottom_r = select(in.radii.z, in.radii.w, left);
+    let r = select(bottom_r, top_r, top);
+    // distance into the shape from the nearest side (u < 0: outside the core) and from the
+    // nearest of the top and bottom edges (never negative: the quad stays in the core's rows)
+    let u = select(in.rect.x + in.rect.z - p.x, p.x - in.rect.x, left);
+    let v = select(in.rect.y + in.rect.w - p.y, p.y - in.rect.y, top);
+    var cov = 1.0;
+    if u >= 0.0 {
+        if r > 0.0 && u < r && v < r {
+            cov = clamp(r - length(vec2<f32>(r - u, r - v)) + 0.5, 0.0, 1.0);
+        }
+    } else {
+        // a fillet: the square beside the core minus the circle centred at (-f, f)
+        let f = -r;
+        if f <= 0.0 || -u > f || v > f {
+            cov = 0.0;
+        } else {
+            cov = clamp(length(vec2<f32>(u + f, v - f)) - f + 0.5, 0.0, 1.0);
+        }
+    }
+    return in.color * cov * g.opacity;
 }
 
 // -- Glyphs --------------------------------------------------------------------------------

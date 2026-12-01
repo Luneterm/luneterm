@@ -12,6 +12,9 @@ pub struct TermTheme {
     pub background: Rgba,
     pub cursor: Rgba,
     pub selection: Rgba,
+    /// Corner radius of the selection shape in logical px (times the frame scale when drawn);
+    /// 0 draws square corners.
+    pub selection_radius: f32,
     pub link_hover: Rgba,
     pub palette: [Rgba; 256],
     /// Bold text in palette colours 0-7 uses 8-15 (xterm.js `drawBoldTextInBrightColors`).
@@ -41,6 +44,7 @@ impl TermTheme {
             background,
             cursor: [0xCC, 0xCC, 0xCC, 0x80],
             selection: [0x76, 0x7D, 0x85, 0x33],
+            selection_radius: 4.0,
             link_hover: [0x76, 0x7D, 0x85, 0xFF],
             palette,
             bold_is_bright: true,

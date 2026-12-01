@@ -164,6 +164,7 @@ fn main() {
         blink_on,
         selection: &[],
         hover_link: 0,
+        hug_text: false,
     };
 
     // One frame: update (timed), then prepare + render + submit + poll (timed).

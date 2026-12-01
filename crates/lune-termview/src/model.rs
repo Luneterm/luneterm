@@ -307,6 +307,11 @@ pub struct SelectionRange {
     pub start: (usize, usize),
     pub end: (usize, usize),
     pub kind: SelectionKind,
+    /// The selection goes on above the grid: the top corners of a span on row 0 are square.
+    pub continues_above: bool,
+    /// The selection goes on below the grid: the bottom corners of a span on the last row are
+    /// square.
+    pub continues_below: bool,
 }
 
 impl SelectionRange {
@@ -355,6 +360,9 @@ pub struct ViewState<'a> {
     pub selection: &'a [SelectionRange],
     /// Link id under the pointer; 0 = none.
     pub hover_link: u32,
+    /// The selection tint stops at the end of each row's text (the last cell with text), instead
+    /// of covering every selected column. Display only.
+    pub hug_text: bool,
 }
 
 #[cfg(test)]
@@ -438,6 +446,8 @@ mod tests {
             start: s,
             end: e,
             kind: SelectionKind::Linear,
+            continues_above: false,
+            continues_below: false,
         }
     }
 
@@ -461,6 +471,8 @@ mod tests {
             start: (4, 7),
             end: (2, 3),
             kind: SelectionKind::Block,
+            continues_above: false,
+            continues_below: false,
         };
         assert_eq!(sel.cols_in_row(3, 20), Some(3..8));
         assert_eq!(sel.cols_in_row(2, 20), Some(3..8));

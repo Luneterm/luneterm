@@ -30,7 +30,7 @@ pub struct SettingsDoc {
 }
 
 /// The names this build writes, in the order it writes them.
-const KEYS: [&str; 30] = [
+const KEYS: [&str; 31] = [
     "theme",
     "glass",
     "menu_blur",
@@ -40,6 +40,7 @@ const KEYS: [&str; 30] = [
     "font_size",
     "font_smoothing",
     "ligatures",
+    "selection_hugs_text",
     "palette",
     "animate_outline",
     "outline",
@@ -136,6 +137,7 @@ pub fn parse_settings(bytes: &[u8]) -> Result<SettingsDoc, Reject> {
     number(members, "font_size", &mut s.font_size);
     flag(members, "font_smoothing", &mut s.font_smoothing);
     flag(members, "ligatures", &mut s.ligatures);
+    flag(members, "selection_hugs_text", &mut s.selection_hugs_text);
     text(members, "palette", &mut s.palette);
     flag(members, "animate_outline", &mut s.animate_outline);
     named(members, "outline", &mut s.outline, OutlineAnim::from_name);
@@ -188,6 +190,10 @@ pub fn render_settings(doc: &SettingsDoc) -> Result<String, WriteError> {
         ("font_size".into(), int(s.font_size)),
         ("font_smoothing".into(), Json::Bool(s.font_smoothing)),
         ("ligatures".into(), Json::Bool(s.ligatures)),
+        (
+            "selection_hugs_text".into(),
+            Json::Bool(s.selection_hugs_text),
+        ),
         ("palette".into(), Json::Str(s.palette)),
         ("animate_outline".into(), Json::Bool(s.animate_outline)),
         ("outline".into(), Json::Str(s.outline.name().into())),
@@ -234,6 +240,7 @@ mod tests {
             font_size: 17,
             font_smoothing: false,
             ligatures: true,
+            selection_hugs_text: true,
             palette: "Nord".into(),
             animate_outline: false,
             outline: OutlineAnim::Comet,
@@ -500,6 +507,27 @@ mod tests {
         };
         let text = render_settings(&doc).expect("writes");
         assert!(text.contains("\"ligatures\":true"), "{text}");
+    }
+
+    /// A file with no `selection_hugs_text` key: the selection does not hug the text. A value of
+    /// the wrong type is off too; `true` reads on; the key is written.
+    #[test]
+    fn selection_hugs_text_default_off_and_read_on() {
+        let read = |json: &str| parse_settings(json.as_bytes()).expect("parses").settings;
+        assert!(!read(r#"{"version":1,"palette":"Nord"}"#).selection_hugs_text);
+        let wrong = read(r#"{"version":1,"selection_hugs_text":"on","palette":"Nord"}"#);
+        assert!(!wrong.selection_hugs_text, "a string is no bool");
+        assert_eq!(wrong.palette, "Nord");
+        assert!(read(r#"{"version":1,"selection_hugs_text":true}"#).selection_hugs_text);
+        let doc = SettingsDoc {
+            settings: Settings {
+                selection_hugs_text: true,
+                ..Settings::default()
+            },
+            unknown: Vec::new(),
+        };
+        let text = render_settings(&doc).expect("writes");
+        assert!(text.contains("\"selection_hugs_text\":true"), "{text}");
     }
 
     /// A file with neither `copy_on_select` nor `efficiency_mode`: both are on. A value of the

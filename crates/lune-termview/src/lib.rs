@@ -15,7 +15,7 @@ pub mod text;
 pub mod theme;
 
 pub use atlas::{Atlas, AtlasCore, AtlasKey, CustomKey, Entry, Full, Page, Raster, SwashRaster};
-pub use build::{Builder, DecoInst, GlyphInst, Overlay, RectInst, RowInstances};
+pub use build::{Builder, DecoInst, GlyphInst, Overlay, OverlayInst, RectInst, RowInstances};
 pub use contain::{Containment, Placement};
 pub use layout::{CellMetrics, GridLayout};
 pub use model::{

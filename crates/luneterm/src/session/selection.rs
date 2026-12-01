@@ -689,8 +689,8 @@ pub fn drag_scroll_amount(offset: f32, height: f32) -> i32 {
 }
 
 /// A selection mapped to the viewport rows starting at buffer line `top`: the corners for the
-/// termview (`end` inclusive), clipped to the `rows` x `cols` viewport; `None` when none of it is
-/// in view.
+/// termview (`end` inclusive), clipped to the `rows` x `cols` viewport, with flags saying the
+/// selection goes on above or below it; `None` when none of it is in view.
 pub fn view_range(
     view: &SelectionView,
     top: usize,
@@ -719,6 +719,8 @@ pub fn view_range(
             start: (r0, c0.min(cols - 1)),
             end: (r1, (c1 - 1).min(cols - 1)),
             kind: SelectionKind::Block,
+            continues_above: y0 < top,
+            continues_below: y1 >= bottom,
         });
     }
     // The end as an inclusive cell: column 0 of a line means the line before it, to its end.
@@ -744,6 +746,8 @@ pub fn view_range(
         start,
         end,
         kind: SelectionKind::Linear,
+        continues_above: sy < top,
+        continues_below: end_y >= bottom,
     })
 }
 
