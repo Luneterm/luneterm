@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/luneterm"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.90"
 publish = false
@@ -16,13 +16,13 @@ lune-pty = { path = "crates/lune-pty" }
 lune-ui = { git = "https://github.com/lune-rs/luneui", rev = "638703cb8d6dd0ffc6ef9c3069c32a21b725d63e" }
 lune-termview = { path = "crates/lune-termview" }
 # The update client (auto-update plan step 2; CLAUDE.md decision 2 note in step 7). One pinned rev, held by scripts/check-deps.sh.
-lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
+lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
 # Test-only (crates/luneterm update tests): the writers that build a signed fixture feed at test time, from the same repo and rev.
-lunepack-testkit = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
-lunepack-core = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
-lunepack-crypto = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
-lunepack-codec-lzma = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
-lunepack-fs = { git = "https://github.com/lune-rs/lunepack", rev = "be29be066341c52a1af95f9f6d7d30cabe2cba35" }
+lunepack-testkit = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
+lunepack-core = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
+lunepack-crypto = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
+lunepack-codec-lzma = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
+lunepack-fs = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
