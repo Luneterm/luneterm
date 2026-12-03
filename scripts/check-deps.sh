@@ -24,7 +24,7 @@ set -euo pipefail
 # repo, a branch or tag, or another rev of either repo fails.
 ALLOWED_GIT=(
   "https://github.com/lune-rs/luneui 638703cb8d6dd0ffc6ef9c3069c32a21b725d63e"
-  "https://github.com/lune-rs/lunepack 394cc1a3ca68a87e228bf0048f6bd58037151a44"
+  "https://github.com/lune-rs/lunepack 9019a99f4011cf8d5489519b241181648e4e273d"
 )
 
 mode="check"

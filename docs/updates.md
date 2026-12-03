@@ -11,7 +11,7 @@ recovery, the rules for agents) and `docs/CLI.md` "Publishing" the commands. Thi
 them: it gives Luneterm's values and the few things that are Luneterm's own. lunepack is pre-release;
 Luneterm pins one revision (`Cargo.toml`, `scripts/check-deps.sh`), and the docs at that revision are
 the reference for every `lunepack` command below:
-<https://github.com/lune-rs/lunepack/tree/394cc1a3ca68a87e228bf0048f6bd58037151a44/docs>
+<https://github.com/lune-rs/lunepack/tree/9019a99f4011cf8d5489519b241181648e4e273d/docs>
 (`PUBLISHING.md`, `CLI.md`, `FORMAT.md`, `KEY-CEREMONY.md`).
 
 ## What users get
