@@ -432,7 +432,7 @@ if [ -r \"$_luneterm_src\" ]; then
 		else typeset +x ZDOTDIR; ZDOTDIR=$_luneterm_zd; fi
 	else unset ZDOTDIR; fi
 	unset _luneterm_home _luneterm_zd _luneterm_zx
-	if [[ ${{HISTFILE-}} == \"$_luneterm_real\"/* ]]; then HISTFILE=$HOME${{HISTFILE#\"$_luneterm_real\"}}; fi
+	if [[ ${{HISTFILE-}} == \"$_luneterm_real\"/* && $HISTFILE != \"$HOME\"/* ]]; then HISTFILE=$HOME${{HISTFILE#\"$_luneterm_real\"}}; fi
 fi
 unset _luneterm_src _luneterm_real
 "
@@ -462,7 +462,7 @@ if [ -n \"$_luneterm_src\" ]; then
 	. \"$_luneterm_src\"
 	HOME=$_luneterm_home
 	unset _luneterm_home
-	case ${{HISTFILE-}} in \"$_luneterm_real\"/*) HISTFILE=$HOME${{HISTFILE#\"$_luneterm_real\"}} ;; esac
+	case ${{HISTFILE-}} in \"$HOME\"/*) ;; \"$_luneterm_real\"/*) HISTFILE=$HOME${{HISTFILE#\"$_luneterm_real\"}} ;; esac
 fi
 unset _luneterm_src _luneterm_real
 "
@@ -481,7 +481,7 @@ if [ -r \"$_luneterm_real/.bashrc\" ]; then
 	. \"$_luneterm_real/.bashrc\"
 	HOME=$_luneterm_home
 	unset _luneterm_home
-	case ${{HISTFILE-}} in \"$_luneterm_real\"/*) HISTFILE=$HOME${{HISTFILE#\"$_luneterm_real\"}} ;; esac
+	case ${{HISTFILE-}} in \"$HOME\"/*) ;; \"$_luneterm_real\"/*) HISTFILE=$HOME${{HISTFILE#\"$_luneterm_real\"}} ;; esac
 fi
 unset _luneterm_real
 "

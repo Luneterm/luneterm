@@ -1800,7 +1800,9 @@ The shell row is not shown on Windows, where no block is written for Git Bash.
 
 - A shared shell or PowerShell file runs with `HOME` (PowerShell: also `$HOME`, on Windows also
   `USERPROFILE`) at the **real** home, then the profile's values come back; the zsh, sh and bash
-  blocks move a `HISTFILE` that points into the real home back into the profile. A variable the real
+  blocks move a `HISTFILE` that points into the real home back into the profile (one already inside
+  the profile home is left alone, which matters when the profile home sits inside the real home, as
+  the default does). A variable the real
   file computes from `$HOME` and exports (say `KUBECONFIG=$HOME/.kube/config`) keeps pointing at the
   real home in that profile, whatever the cloud toggle says.
 - A `~` inside a shared real `.gitconfig` (`excludesfile`, `includeIf "gitdir:..."`,

@@ -737,7 +737,7 @@ if [ -r "$_luneterm_src" ]; then
 		else typeset +x ZDOTDIR; ZDOTDIR=$_luneterm_zd; fi
 	else unset ZDOTDIR; fi
 	unset _luneterm_home _luneterm_zd _luneterm_zx
-	if [[ ${HISTFILE-} == "$_luneterm_real"/* ]]; then HISTFILE=$HOME${HISTFILE#"$_luneterm_real"}; fi
+	if [[ ${HISTFILE-} == "$_luneterm_real"/* && $HISTFILE != "$HOME"/* ]]; then HISTFILE=$HOME${HISTFILE#"$_luneterm_real"}; fi
 fi
 unset _luneterm_src _luneterm_real
 "####;
@@ -758,7 +758,7 @@ if [ -n "$_luneterm_src" ]; then
 	. "$_luneterm_src"
 	HOME=$_luneterm_home
 	unset _luneterm_home
-	case ${HISTFILE-} in "$_luneterm_real"/*) HISTFILE=$HOME${HISTFILE#"$_luneterm_real"} ;; esac
+	case ${HISTFILE-} in "$HOME"/*) ;; "$_luneterm_real"/*) HISTFILE=$HOME${HISTFILE#"$_luneterm_real"} ;; esac
 fi
 unset _luneterm_src _luneterm_real
 "####;
@@ -770,7 +770,7 @@ if [ -r "$_luneterm_real/.bashrc" ]; then
 	. "$_luneterm_real/.bashrc"
 	HOME=$_luneterm_home
 	unset _luneterm_home
-	case ${HISTFILE-} in "$_luneterm_real"/*) HISTFILE=$HOME${HISTFILE#"$_luneterm_real"} ;; esac
+	case ${HISTFILE-} in "$HOME"/*) ;; "$_luneterm_real"/*) HISTFILE=$HOME${HISTFILE#"$_luneterm_real"} ;; esac
 fi
 unset _luneterm_real
 "####;
@@ -1117,6 +1117,134 @@ fn the_profile_block_loads_the_real_profile_in_sh_and_the_first_bash_file_in_bas
     let out = run(&bash, &["-l", "-c", probe], &h.profile, &[]);
     assert_semantics(&out, &h, "bash -l");
     assert!(!out.contains("wrong:profile"), "{out}");
+}
+
+/// Like `homes()`, but the profile home sits inside the real home, as the default
+/// `~/.luneterm/profiles/<id>/home` does.
+fn nested_homes(tag: &str, real_file: &str, shared: &str) -> Homes {
+    let mut h = homes(tag, real_file, shared);
+    h.profile = h
+        .real
+        .join(".luneterm")
+        .join("profiles")
+        .join("p")
+        .join("home");
+    fs::create_dir_all(&h.profile).expect("nested profile");
+    h
+}
+
+/// What a shell's `/etc/zshrc` does on macOS: a `HISTFILE` already in the profile home, set
+/// before the block runs (variant b), against the shared file setting it under the real home
+/// (variant a). Both end at `<profile>/.the_history`, never doubled.
+fn nested_shared_files(profile_in_real: &Path) -> [String; 2] {
+    let a = SHARED.to_owned();
+    let b = format!(
+        "echo \"shared:$HOME\"\nHISTFILE=\"{}/.the_history\"\nexport FROM_SHARED=yes\n",
+        profile_in_real.display()
+    );
+    [a, b]
+}
+
+/// Runs one block text in a profile home nested inside the real home, for both HISTFILE variants.
+fn nested_histfile_case(
+    shell: &Path,
+    args: &[&str],
+    label: &str,
+    real_file: &str,
+    file: File,
+    os: Os,
+    extra_real: Option<(&str, &str)>,
+) {
+    for (i, tag) in ["a", "b"].into_iter().enumerate() {
+        let h = nested_homes(&format!("nested-{label}-{tag}"), real_file, "");
+        let shared = &nested_shared_files(&h.profile)[i];
+        fs::write(h.real.join(real_file), shared).expect("shared file");
+        if let Some((name, body)) = extra_real {
+            fs::write(h.real.join(name), body).expect("decoy");
+        }
+        let d = dirs_of(&h.real, &h.config);
+        let rc = match file {
+            File::Zshrc => ".zshrc",
+            File::Bashrc => ".bashrc",
+            _ => ".profile",
+        };
+        fs::write(h.profile.join(rc), block_text(file, &d, os).expect("text")).expect("rc");
+        let probe = if label.starts_with("zsh") {
+            "echo \"after:$HOME\"; echo \"hist:$HISTFILE\"; echo \"from:$FROM_SHARED\"; echo \"leak:${(k)parameters[(I)_luneterm*]}\""
+        } else {
+            "echo \"after:$HOME\"; echo \"hist:$HISTFILE\"; echo \"from:$FROM_SHARED\"; echo \"leak:$(set | grep -c '^_luneterm' | sed 's/^0$//')\""
+        };
+        let mut a = args.to_vec();
+        a.push(probe);
+        let out = run(shell, &a, &h.profile, &[]);
+        assert_semantics(&out, &h, &format!("{label} nested variant {tag}"));
+    }
+}
+
+#[test]
+fn a_profile_home_inside_the_real_home_keeps_its_history_file_in_zsh() {
+    let Some(zsh) = find(&["zsh"]) else {
+        println!("not run: zsh");
+        return;
+    };
+    nested_histfile_case(
+        &zsh,
+        &["-i", "-c"],
+        "zsh",
+        ".zshrc",
+        File::Zshrc,
+        Os::Macos,
+        None,
+    );
+}
+
+#[test]
+fn a_profile_home_inside_the_real_home_keeps_its_history_file_in_bash() {
+    let Some(bash) = find(&["bash"]) else {
+        println!("not run: bash");
+        return;
+    };
+    nested_histfile_case(
+        &bash,
+        &["-i", "-c"],
+        "bash",
+        ".bashrc",
+        File::Bashrc,
+        Os::Linux,
+        None,
+    );
+}
+
+#[test]
+fn a_profile_home_inside_the_real_home_keeps_its_history_file_in_the_profile_block() {
+    for names in [&["dash"][..], &["sh"][..]] {
+        let Some(sh) = find(names) else {
+            println!("not run: {}", names[0]);
+            continue;
+        };
+        nested_histfile_case(
+            &sh,
+            &["-l", "-c"],
+            &format!("profile-{}", names[0]),
+            ".profile",
+            File::Profile,
+            Os::Linux,
+            None,
+        );
+    }
+    let Some(bash) = find(&["bash"]) else {
+        println!("not run: bash");
+        return;
+    };
+    nested_histfile_case(
+        &bash,
+        &["-l", "-c"],
+        "profile-bash",
+        ".bash_profile",
+        File::Profile,
+        Os::Linux,
+        Some((".profile", "echo \"wrong:profile\"\n")),
+    );
 }
 
 #[test]
