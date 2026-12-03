@@ -19,12 +19,17 @@
 //!    real login keychain);
 //!  - the one link Luneterm makes is `login.keychain-db -> profile.keychain-db`; it counts as
 //!    ours only when it is a symlink whose `read_link` is exactly that. `login.keychain-db` in any
-//!    other form (a real file, another link), or `profile.keychain-db` without our link, means
-//!    nothing is touched: a user's keychain is never replaced or deleted;
+//!    other form (a real file, another link) means nothing is touched: a user's keychain is never
+//!    replaced or deleted;
+//!  - the link is made last, after the keychain and its settings, so it marks a finished keychain.
+//!    `profile.keychain-db` (Luneterm's own name) without the link is a first open that stopped
+//!    half way: the next open unlocks it, applies the settings and makes the link. Our link with
+//!    no keychain behind it is removed and the keychain made again. Every point a run can stop at
+//!    leaves a state the next open finishes;
 //!  - the real user's keychain search list and default keychain are never touched (no
 //!    `list-keychains -s`, no `default-keychain -s`): the tool sees only the profile's `HOME`;
 //!  - the tool is run by its absolute path, no shell, arguments separate, stdio null;
-//!  - a keychain that already exists keeps the lock settings the user gave it;
+//!  - a finished keychain (our link there) keeps the lock settings the user gave it;
 //!  - errors carry a kind only, never a path or the tool's output; nothing here panics.
 
 use std::fmt;
@@ -43,6 +48,9 @@ const EXIT_DUPLICATE: i32 = 48;
 pub enum Action {
     /// The keychain did not exist: made, with no auto-lock, and linked as the login keychain.
     Created,
+    /// The keychain was there without our link (a first open that stopped half way, or another
+    /// tab of the profile making it now): unlocked, given no auto-lock, and linked.
+    Completed,
     /// The keychain existed: unlocked with the empty password.
     Unlocked,
 }
@@ -54,7 +62,7 @@ pub enum KeychainError {
     Link,
     /// A file where a directory must be, or the reverse.
     NotExpected,
-    /// `login.keychain-db` or `profile.keychain-db` is there in a form that is not ours.
+    /// `login.keychain-db` is there in a form that is not ours.
     Occupied,
     /// A file-system call failed.
     Io(io::ErrorKind),
@@ -147,8 +155,9 @@ fn is_our_link(meta: &fs::Metadata, path: &Path) -> bool {
     meta.file_type().is_symlink() && fs::read_link(path).is_ok_and(|t| t == Path::new(PROFILE_FILE))
 }
 
-/// Makes the profile's link and keychain when they are missing, unlocks it when it exists
-/// with our link. `home` is the absolute profile home (as [`super::home::prepare`] returns it).
+/// Makes the profile's keychain and link when they are missing, finishes them when a run stopped
+/// half way, unlocks the keychain when both are there. `home` is the absolute profile home (as
+/// [`super::home::prepare`] returns it).
 pub fn ensure(home: &Path) -> Result<Action, KeychainError> {
     let library = home.join("Library");
     let keychains = library.join("Keychains");
@@ -173,34 +182,71 @@ pub fn ensure(home: &Path) -> Result<Action, KeychainError> {
         Some(_) => return Err(KeychainError::NotExpected),
         None => false,
     };
-    // The keychain without our link: someone's own file, not touched.
-    if exists && !ours {
-        return Err(KeychainError::Occupied);
-    }
-    // The link first, then the keychain: whatever stops this half way (the app quitting, a failed
-    // step) leaves our link, which the next open completes; the other order would leave a keychain
-    // without a link, which is indistinguishable from a user's own file.
-    if !ours {
-        ensure_dir(&library)?;
-        ensure_dir(&keychains)?;
-        make_link(&link)?;
-    }
-    if !exists {
-        match run(home, &["create-keychain", "-p", ""], &[&file])? {
-            0 => {
-                // No timeout and no lock on sleep: the flags are the absence of `-t` and `-l`.
-                return match run(home, &["set-keychain-settings"], &[&file])? {
-                    0 => Ok(Action::Created),
-                    code => Err(KeychainError::Tool(Some(code))),
-                };
+    match (ours, exists) {
+        // Finished: the link is made last, so the settings were applied; they stay the user's.
+        (true, true) => unlock(home, &file).map(|()| Action::Unlocked),
+        // A keychain without the link: a first open stopped after `create-keychain` (default
+        // settings, which lock after 5 minutes) or after `set-keychain-settings`.
+        (false, true) => complete(home, &file, &link),
+        // Our link with nothing behind it: removed, so the link again marks a finished keychain
+        // whatever stops the remaking below.
+        (true, false) => {
+            match fs::remove_file(&link) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(KeychainError::Io(e.kind())),
             }
-            // Made by another tab of the profile meanwhile: unlock it below.
-            EXIT_DUPLICATE => {}
-            code => return Err(KeychainError::Tool(Some(code))),
+            create(home, &library, &keychains, &file, &link)
         }
+        (false, false) => create(home, &library, &keychains, &file, &link),
     }
-    match run(home, &["unlock-keychain", "-p", ""], &[&file])? {
-        0 => Ok(Action::Unlocked),
+}
+
+/// `create-keychain`, `set-keychain-settings`, then the link (last: it marks the keychain finished).
+fn create(
+    home: &Path,
+    library: &Path,
+    keychains: &Path,
+    file: &Path,
+    link: &Path,
+) -> Result<Action, KeychainError> {
+    ensure_dir(library)?;
+    ensure_dir(keychains)?;
+    match run(home, &["create-keychain", "-p", ""], &[file])? {
+        0 => {
+            settings(home, file)?;
+            make_link(link)?;
+            Ok(Action::Created)
+        }
+        // Made by another tab of the profile meanwhile: finish it as a half-made one (the
+        // settings are the same ones that tab applies).
+        EXIT_DUPLICATE => complete(home, file, link),
+        code => Err(KeychainError::Tool(Some(code))),
+    }
+}
+
+/// Finishes a keychain that has no link yet: unlock (it may have locked since it was made, and a
+/// locked keychain is never handed to the tool to change), the settings, the link.
+fn complete(home: &Path, file: &Path, link: &Path) -> Result<Action, KeychainError> {
+    unlock(home, file)?;
+    settings(home, file)?;
+    make_link(link)?;
+    Ok(Action::Completed)
+}
+
+/// `unlock-keychain` with the empty password; a non-zero exit (a password of the user's) is an
+/// error, never retried.
+fn unlock(home: &Path, file: &Path) -> Result<(), KeychainError> {
+    match run(home, &["unlock-keychain", "-p", ""], &[file])? {
+        0 => Ok(()),
+        code => Err(KeychainError::Tool(Some(code))),
+    }
+}
+
+/// No timeout and no lock on sleep: the flags are the absence of `-t` and `-l`.
+fn settings(home: &Path, file: &Path) -> Result<(), KeychainError> {
+    match run(home, &["set-keychain-settings"], &[file])? {
+        0 => Ok(()),
         code => Err(KeychainError::Tool(Some(code))),
     }
 }
@@ -222,7 +268,7 @@ fn make_link(link: &Path) -> Result<(), KeychainError> {
 /// made (`home::prepare` succeeded; this does not make it again).
 pub fn ensure_for_profile(config_dir: &Path, id: &super::ProfileId) {
     if let Ok(config) = std::path::absolute(config_dir) {
-        ensure_in_background(super::profile_dir(&config, id).join("home"));
+        ensure_in_background(super::home_dir(&config, id));
     }
 }
 

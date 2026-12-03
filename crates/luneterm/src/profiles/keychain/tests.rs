@@ -166,18 +166,39 @@ fn a_login_link_elsewhere_is_left_untouched() {
 }
 
 #[test]
-fn a_keychain_without_our_link_is_left_untouched() {
+fn a_profile_file_that_does_not_open_is_left_untouched() {
+    // `profile.keychain-db` without our link is taken for a half-made one; one the empty password
+    // does not open is reported, not changed, and gets no link.
     let s = Scratch::new("nolink");
     let home = s.dir("home");
     s.dir("home/Library/Keychains");
     let file = keychain_path(&home);
-    fs::write(&file, b"a user's keychain").expect("file");
-    assert_eq!(ensure(&home), Err(KeychainError::Occupied));
-    assert_eq!(fs::read(&file).expect("read"), b"a user's keychain");
+    fs::write(&file, b"not a keychain").expect("file");
+    assert!(matches!(ensure(&home), Err(KeychainError::Tool(Some(_)))));
+    assert_eq!(fs::read(&file).expect("read"), b"not a keychain");
     assert!(
         fs::symlink_metadata(link_path(&home)).is_err(),
         "no link made"
     );
+}
+
+/// `show-keychain-info` of the profile's keychain, as the profile.
+fn info(home: &Path) -> String {
+    let file = keychain_path(home);
+    security_out(
+        Some(home),
+        &["show-keychain-info", file.to_str().expect("utf8")],
+    )
+}
+
+fn assert_finished(home: &Path) {
+    assert_eq!(
+        fs::read_link(link_path(home)).expect("our link"),
+        Path::new(PROFILE_FILE)
+    );
+    let info = info(home);
+    assert!(info.contains("no-timeout"), "{info:?}");
+    assert!(!info.contains("lock-on-sleep"), "{info:?}");
 }
 
 #[test]
@@ -188,6 +209,7 @@ fn a_dangling_link_of_ours_is_healed() {
     symlink(PROFILE_FILE, link_path(&home)).expect("link");
     assert_eq!(ensure(&home), Ok(Action::Created));
     assert!(keychain_path(&home).is_file());
+    assert_finished(&home);
     assert_eq!(ensure(&home), Ok(Action::Unlocked));
 }
 
@@ -262,20 +284,61 @@ fn a_keychain_with_a_password_fails_to_unlock_and_is_reported() {
 }
 
 #[test]
-fn a_keychain_made_but_not_configured_is_unlocked_next_time() {
-    // A run that stopped after `create-keychain`, before `set-keychain-settings`: our link and the
-    // file are there.
-    let s = Scratch::new("halfmade");
+fn a_run_stopped_after_create_is_completed_next_time() {
+    // Stopped after `create-keychain`: the file with the default settings (a 5-minute lock), no
+    // link; and locked since, as after the 5 minutes.
+    let s = Scratch::new("aftercreate");
     let home = s.dir("home");
     s.dir("home/Library/Keychains");
-    symlink(PROFILE_FILE, link_path(&home)).expect("link");
     let file = keychain_path(&home);
     let file = file.to_str().expect("utf8");
     assert_eq!(
         security_code(&home, &["create-keychain", "-p", "", file]),
         Some(0)
     );
+    let before = info(&home);
+    assert!(before.contains("timeout=300s"), "the defaults: {before:?}");
+    assert_eq!(security_code(&home, &["lock-keychain", file]), Some(0));
+    assert_eq!(ensure(&home), Ok(Action::Completed));
+    assert_finished(&home);
     assert_eq!(ensure(&home), Ok(Action::Unlocked));
+}
+
+#[test]
+fn a_run_stopped_after_the_settings_is_linked_next_time() {
+    let s = Scratch::new("aftersettings");
+    let home = s.dir("home");
+    s.dir("home/Library/Keychains");
+    let file = keychain_path(&home);
+    let file = file.to_str().expect("utf8");
+    assert_eq!(
+        security_code(&home, &["create-keychain", "-p", "", file]),
+        Some(0)
+    );
+    assert_eq!(
+        security_code(&home, &["set-keychain-settings", file]),
+        Some(0)
+    );
+    assert_eq!(ensure(&home), Ok(Action::Completed));
+    assert_finished(&home);
+    assert_eq!(ensure(&home), Ok(Action::Unlocked));
+}
+
+#[test]
+fn a_finished_keychain_keeps_the_users_settings() {
+    let s = Scratch::new("usersettings");
+    let home = s.dir("home");
+    assert_eq!(ensure(&home), Ok(Action::Created));
+    let file = keychain_path(&home);
+    let file = file.to_str().expect("utf8");
+    assert_eq!(
+        security_code(&home, &["set-keychain-settings", "-l", "-t", "600", file]),
+        Some(0)
+    );
+    assert_eq!(ensure(&home), Ok(Action::Unlocked));
+    let info = info(&home);
+    assert!(info.contains("timeout=600s"), "{info:?}");
+    assert!(info.contains("lock-on-sleep"), "{info:?}");
 }
 
 #[test]
@@ -294,7 +357,10 @@ fn tabs_of_one_fresh_profile_opening_together_all_succeed() {
             .collect();
         for r in &results {
             assert!(
-                matches!(r, Ok(Action::Created | Action::Unlocked)),
+                matches!(
+                    r,
+                    Ok(Action::Created | Action::Completed | Action::Unlocked)
+                ),
                 "{results:?}"
             );
         }
@@ -306,6 +372,9 @@ fn tabs_of_one_fresh_profile_opening_together_all_succeed() {
             1,
             "{results:?}"
         );
+        // A tab that found the keychain made but not yet linked finished it (Completed); exactly
+        // one made it (Created).
+        assert_finished(&home);
         assert_eq!(ensure(&home), Ok(Action::Unlocked));
     }
 }
