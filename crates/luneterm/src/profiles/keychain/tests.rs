@@ -260,3 +260,52 @@ fn a_keychain_with_a_password_fails_to_unlock_and_is_reported() {
     assert_eq!(security_code(&home, &["lock-keychain", file]), Some(0));
     assert!(matches!(ensure(&home), Err(KeychainError::Tool(Some(_)))));
 }
+
+#[test]
+fn a_keychain_made_but_not_configured_is_unlocked_next_time() {
+    // A run that stopped after `create-keychain`, before `set-keychain-settings`: our link and the
+    // file are there.
+    let s = Scratch::new("halfmade");
+    let home = s.dir("home");
+    s.dir("home/Library/Keychains");
+    symlink(PROFILE_FILE, link_path(&home)).expect("link");
+    let file = keychain_path(&home);
+    let file = file.to_str().expect("utf8");
+    assert_eq!(
+        security_code(&home, &["create-keychain", "-p", "", file]),
+        Some(0)
+    );
+    assert_eq!(ensure(&home), Ok(Action::Unlocked));
+}
+
+#[test]
+fn tabs_of_one_fresh_profile_opening_together_all_succeed() {
+    for round in 0..4 {
+        let s = Scratch::new(&format!("race{round}"));
+        let home = s.dir("home");
+        let results: Vec<_> = (0..4)
+            .map(|_| {
+                let home = home.clone();
+                std::thread::spawn(move || ensure(&home))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().expect("no panic"))
+            .collect();
+        for r in &results {
+            assert!(
+                matches!(r, Ok(Action::Created | Action::Unlocked)),
+                "{results:?}"
+            );
+        }
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == Ok(Action::Created))
+                .count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(ensure(&home), Ok(Action::Unlocked));
+    }
+}

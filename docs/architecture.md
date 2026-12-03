@@ -1862,10 +1862,12 @@ follows `HOME` and none is needed.
 
 macOS looks for a user's keychains under `$HOME`, so a profile home has none of its own, and a
 program that saves a login there (Claude Code's OAuth token, `gh`, git's credential helper) fails.
-The first time a profile tab opens, Luneterm makes `<home>/Library/Keychains/profile.keychain-db`
-(empty password, no auto-lock) and the relative link `login.keychain-db -> profile.keychain-db`, which
-makes it the default keychain of that `HOME`; on each later open it unlocks the keychain, in a
-background thread (`profiles::keychain`, never blocks the tab). Every `/usr/bin/security` call runs
+The first time a profile tab opens, Luneterm makes the relative link `login.keychain-db ->
+profile.keychain-db`, which makes the keychain the default one of that `HOME`, then
+`<home>/Library/Keychains/profile.keychain-db` (empty password, no auto-lock); the link comes first
+so a run that stops half way is completed by the next open. On each later open it unlocks the
+keychain. All of it runs in a background thread (`profiles::keychain`, never blocks the tab),
+started by the app after a profile tab's spawn went through, not by `prepare_profile`. Every `/usr/bin/security` call runs
 with `HOME` set to the profile home, so the real keychain search list and default keychain are never
 touched. The file is not named `login.keychain-db` because macOS will not unlock a keychain file of
 that name with its password (`security unlock-keychain` exits 51, measured on macOS 27.2); through the
@@ -1873,11 +1875,12 @@ link it unlocks.
 
 An existing `login.keychain-db` (a manual fix) in any form other than our link, a
 `profile.keychain-db` without our link, or a link where `Library` or `Library/Keychains` must be a
-directory is left alone and reported once on stderr: nothing is deleted or replaced. Protection is the
+directory is left alone and reported on stderr (one line each time a profile tab opens): nothing is
+deleted or replaced. Protection is the
 file permissions of the 0700 home only, like the other credential files there; a copy of the folder
 opens the keychain. To use a password of your own, run `security set-keychain-password
-profile.keychain-db` with the profile's `HOME`; the automatic unlock then fails quietly and macOS asks
-for the password after each restart. Programs that key their item by user name (Claude Code without
+profile.keychain-db` with the profile's `HOME`; the automatic unlock then fails (one stderr line on each
+tab open, not retried) and macOS asks for the password after each restart. Programs that key their item by user name (Claude Code without
 `CLAUDE_CONFIG_DIR`) keep separate logins per profile because the keychains are separate. Delete
 Profile erases the keychain with the home.
 

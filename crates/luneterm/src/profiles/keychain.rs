@@ -8,8 +8,8 @@
 //! because `security unlock-keychain` fails on a file of that name (exit 51, measured on macOS
 //! 27.2); through the link, the empty password unlocks it. Luneterm handles no secret: the only
 //! password it ever passes is the empty string. The user may set a password of their own
-//! (`security set-keychain-password profile.keychain-db`); the unlock then fails, is reported once
-//! and never retried.
+//! (`security set-keychain-password profile.keychain-db`); the unlock then fails, is reported on stderr
+//! each time a profile tab opens, and is not retried within that open.
 //!
 //! **Boundary: this runs `/usr/bin/security` with `HOME` set to the profile's home and touches
 //! nothing outside it.** Rules, all fail-closed:
@@ -147,7 +147,7 @@ fn is_our_link(meta: &fs::Metadata, path: &Path) -> bool {
     meta.file_type().is_symlink() && fs::read_link(path).is_ok_and(|t| t == Path::new(PROFILE_FILE))
 }
 
-/// Makes the profile's keychain and its link when both are missing, unlocks it when it exists
+/// Makes the profile's link and keychain when they are missing, unlocks it when it exists
 /// with our link. `home` is the absolute profile home (as [`super::home::prepare`] returns it).
 pub fn ensure(home: &Path) -> Result<Action, KeychainError> {
     let library = home.join("Library");
@@ -177,28 +177,27 @@ pub fn ensure(home: &Path) -> Result<Action, KeychainError> {
     if exists && !ours {
         return Err(KeychainError::Occupied);
     }
-    if !exists {
+    // The link first, then the keychain: whatever stops this half way (the app quitting, a failed
+    // step) leaves our link, which the next open completes; the other order would leave a keychain
+    // without a link, which is indistinguishable from a user's own file.
+    if !ours {
         ensure_dir(&library)?;
         ensure_dir(&keychains)?;
+        make_link(&link)?;
+    }
+    if !exists {
         match run(home, &["create-keychain", "-p", ""], &[&file])? {
             0 => {
                 // No timeout and no lock on sleep: the flags are the absence of `-t` and `-l`.
-                match run(home, &["set-keychain-settings"], &[&file])? {
-                    0 => {}
-                    code => return Err(KeychainError::Tool(Some(code))),
-                }
-                if !ours {
-                    make_link(&link)?;
-                }
-                return Ok(Action::Created);
+                return match run(home, &["set-keychain-settings"], &[&file])? {
+                    0 => Ok(Action::Created),
+                    code => Err(KeychainError::Tool(Some(code))),
+                };
             }
-            // Made by another thread meanwhile: link and unlock below.
+            // Made by another tab of the profile meanwhile: unlock it below.
             EXIT_DUPLICATE => {}
             code => return Err(KeychainError::Tool(Some(code))),
         }
-    }
-    if !ours {
-        make_link(&link)?;
     }
     match run(home, &["unlock-keychain", "-p", ""], &[&file])? {
         0 => Ok(Action::Unlocked),
@@ -216,6 +215,14 @@ fn make_link(link: &Path) -> Result<(), KeychainError> {
             _ => Err(KeychainError::Occupied),
         },
         Err(e) => Err(KeychainError::Io(e.kind())),
+    }
+}
+
+/// [`ensure_in_background`] for the profile `id` under `config_dir`, whose home a spawn has just
+/// made (`home::prepare` succeeded; this does not make it again).
+pub fn ensure_for_profile(config_dir: &Path, id: &super::ProfileId) {
+    if let Ok(config) = std::path::absolute(config_dir) {
+        ensure_in_background(super::profile_dir(&config, id).join("home"));
     }
 }
 
