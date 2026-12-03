@@ -3001,6 +3001,18 @@ impl App {
         if let (Some(id), Some(outcomes)) = (&profile, outcomes) {
             self.profile_outcomes.insert(id.clone(), outcomes);
         }
+        // A keychain of the profile's own (macOS), made off the UI thread once the spawn has made
+        // the home (a spawn that went through did); a failure never blocks the tab. Here, not in
+        // `prepare_profile`, so the spawn tests never run `security`.
+        #[cfg(target_os = "macos")]
+        if let (Some(id), Some(config), None, true) = (
+            &profile,
+            self.config_dir.as_deref(),
+            &program,
+            launched.is_ok(),
+        ) {
+            profiles::keychain::ensure_for_profile(config, id);
+        }
         match launched {
             Err(ProgramFailure::Refused(refused)) => return Some(Err(refused)),
             Err(ProgramFailure::Spawn(failure)) => {

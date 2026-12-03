@@ -14,6 +14,8 @@ pub mod blocks;
 pub mod create;
 pub mod delete;
 pub mod home;
+#[cfg(target_os = "macos")]
+pub mod keychain;
 
 use std::fmt;
 use std::io;

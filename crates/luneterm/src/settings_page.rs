@@ -3720,8 +3720,8 @@ mod tests {
                 (
                     "profile.page.intro",
                     "Each profile is its own home folder (~): its own dotfiles, shell history \
-                     and git identity. Logins kept in files there are separate too; the system \
-                     keychain and ssh are shared by every profile.",
+                     and git identity. Logins kept there are separate too, and on macOS so is \
+                     the keychain; ssh is shared by every profile.",
                 ),
                 (
                     "profile.page.ssh",

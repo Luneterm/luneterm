@@ -1858,9 +1858,37 @@ then runs the integration script when that setting is on. Every path enters it a
 PowerShell with arguments, `cmd` and other shells get no loader; on macOS and Linux `$PROFILE`
 follows `HOME` and none is needed.
 
+### Keychain (macOS)
+
+macOS looks for a user's keychains under `$HOME`, so a profile home has none of its own, and a
+program that saves a login there (Claude Code's OAuth token, `gh`, git's credential helper) fails.
+The first time a profile tab opens, Luneterm makes `<home>/Library/Keychains/profile.keychain-db`
+(empty password, no auto-lock), then the relative link `login.keychain-db -> profile.keychain-db`,
+which makes the keychain the default one of that `HOME`. The link comes last and marks a finished
+keychain: a `profile.keychain-db` without it is a first open that stopped half way, which the next
+open unlocks, gives the no-auto-lock settings and links; our link with no keychain behind it is
+removed and the keychain made again. On each later open it only unlocks the keychain; its settings
+are not touched again. All of it runs in a background thread (`profiles::keychain`, never blocks the tab),
+started by the app after a profile tab's spawn went through, not by `prepare_profile`. Every `/usr/bin/security` call runs
+with `HOME` set to the profile home, so the real keychain search list and default keychain are never
+touched. The file is not named `login.keychain-db` because macOS will not unlock a keychain file of
+that name with its password (`security unlock-keychain` exits 51, measured on macOS 27.2); through the
+link it unlocks.
+
+An existing `login.keychain-db` (a manual fix) in any form other than our link, a
+`profile.keychain-db` the empty password does not open, or a link where `Library` or
+`Library/Keychains` must be a directory is left alone and reported on stderr (one line each time a profile tab opens): nothing is
+deleted or replaced. Protection is the
+file permissions of the 0700 home only, like the other credential files there; a copy of the folder
+opens the keychain. To use a password of your own, run `security set-keychain-password
+profile.keychain-db` with the profile's `HOME`; the automatic unlock then fails (one stderr line on each
+tab open, not retried) and macOS asks for the password after each restart. Programs that key their item by user name (Claude Code without
+`CLAUDE_CONFIG_DIR`) keep separate logins per profile because the keychains are separate. Delete
+Profile erases the keychain with the home.
+
 ### Shared whatever the toggles say
 
-- the system keychain (credential store);
+- the system credential store on Windows and Linux;
 - ssh: it takes the account's home from the OS, not from `HOME`, so every tab uses the real `~/.ssh`
   and the same agent;
 - on Windows `%APPDATA%` and `%LOCALAPPDATA%`, and with them the logins and settings tools keep
