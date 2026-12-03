@@ -461,6 +461,9 @@ pub fn prepare_profile(
 ) -> Result<(ProfileSpawn, Option<Outcomes>), SpawnFailure> {
     let config_dir = std::path::absolute(config_dir).map_err(|e| profile_failure(e.kind()))?;
     let home = home::prepare(&config_dir, &start.profile.id).map_err(home_failure)?;
+    // A keychain of the profile's own (macOS), made off the UI thread; a failure never blocks the tab.
+    #[cfg(target_os = "macos")]
+    crate::profiles::keychain::ensure_in_background(home.clone());
     let outcomes = start
         .reconcile
         .then(|| home::reconcile(&home, start.profile.share, start.real, os));
