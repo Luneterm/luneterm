@@ -41,8 +41,10 @@ profile loads your shell startup files (Windows: your PowerShell profile) from y
 you choose otherwise; git and cloud sharing stay off until you turn them on.
 
 A profile is **not a security boundary**. Every tab runs as your user and can read your real home,
-and the system keychain, ssh (`~/.ssh`), most of the environment Luneterm was started with (access
-tokens included) and, on Windows, `%APPDATA%` are shared by every profile. A variable that a shared startup file builds from `$HOME`
+and ssh (`~/.ssh`), most of the environment Luneterm was started with (access
+tokens included), the system credential store (Windows and Linux) and, on Windows, `%APPDATA%` are
+shared by every profile. On macOS each profile has its own keychain (empty password, unlocked when a
+profile tab opens), so programs can keep their own logins there. A variable that a shared startup file builds from `$HOME`
 and exports still points into your real home.
 
 A tool installed under your home may not be found in a profile tab. For Rust, add this line to your
