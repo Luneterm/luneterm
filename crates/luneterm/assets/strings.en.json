@@ -61,6 +61,8 @@
     "settings.terminal.appearance.ligatures.desc": "Join character sequences such as -> and != into one symbol, where the font has one (RznMono does).",
     "settings.terminal.appearance.selectionHugsText.title": "Selection hugs the text",
     "settings.terminal.appearance.selectionHugsText.desc": "Each selected row stops where its text ends, instead of reaching the right edge. What gets copied is the same either way.",
+    "settings.terminal.appearance.autoHideScrollbar.title": "Auto-hide scroll bar",
+    "settings.terminal.appearance.autoHideScrollbar.desc": "The scroll bar shows only while you are scrolled up into history. Off shows it whenever there is scrollback.",
     "settings.terminal.appearance.colorTheme.title": "Color theme",
     "settings.terminal.appearance.colorTheme.desc": "ANSI color palette for terminal text. Background stays fixed.",
     "settings.terminal.appearance.glassyBackgrounds.title": "Glassy backgrounds",
