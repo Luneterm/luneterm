@@ -372,6 +372,17 @@ pub fn scroll_thumb(body: Rect, cell_h: f32, scroll: ScrollView) -> Option<Rect>
     scroll_geometry(body, cell_h, scroll).map(|g| g.thumb)
 }
 
+/// The scroll state the thumb is shown for. With `auto_hide` on, the thumb is hidden while the
+/// view is at the bottom (`viewport_top >= base_y`), unless a thumb drag is in progress; with it
+/// off, `scroll` is returned unchanged. A hidden thumb is neither drawn nor hit-tested.
+pub fn shown_scroll(
+    scroll: Option<ScrollView>,
+    auto_hide: bool,
+    dragging: bool,
+) -> Option<ScrollView> {
+    scroll.filter(|s| !auto_hide || dragging || s.viewport_top < s.base_y)
+}
+
 /// How far outside the 6 px thumb a press still grabs it (the track is 9 px wide).
 const THUMB_GRAB: f32 = 3.0;
 
@@ -2041,6 +2052,49 @@ mod tests {
         let t = scroll_thumb(body, 17.0, top).expect("thumb");
         assert!((t.y - body.y).abs() < 1.0, "{t:?}");
         assert!(t.h >= scrollbar::MIN_LENGTH);
+    }
+
+    #[test]
+    fn auto_hide_shows_the_thumb_only_while_scrolled_up_or_dragged() {
+        let up = ScrollView {
+            viewport_top: 100,
+            base_y: 465,
+            total_lines: 500,
+        };
+        let bottom = ScrollView {
+            viewport_top: 465,
+            ..up
+        };
+        for (auto_hide, dragging) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(shown_scroll(None, auto_hide, dragging), None);
+        }
+        // Off: today's rule, the input unchanged.
+        assert_eq!(shown_scroll(Some(up), false, false), Some(up));
+        assert_eq!(shown_scroll(Some(bottom), false, false), Some(bottom));
+        // On, not dragging: only while scrolled up.
+        assert_eq!(shown_scroll(Some(up), true, false), Some(up));
+        assert_eq!(shown_scroll(Some(bottom), true, false), None);
+        // On, dragging: the input unchanged, even at the bottom.
+        assert_eq!(shown_scroll(Some(up), true, true), Some(up));
+        assert_eq!(shown_scroll(Some(bottom), true, true), Some(bottom));
+        // No scrollback: the thumb path gives no rect either way.
+        let body = Rect::new(20.0, 44.0, 1000.0, 595.0);
+        let none = ScrollView {
+            viewport_top: 0,
+            base_y: 0,
+            total_lines: 35,
+        };
+        let shown = shown_scroll(Some(none), true, false);
+        assert_eq!(shown, None);
+        assert_eq!(shown_scroll(Some(none), false, false), Some(none));
+        assert_eq!(scroll_thumb(body, 17.0, none), None);
+        // A hidden thumb is not grabbed: the hit test sees no scroll at the bottom.
+        let t = scroll_thumb(body, 17.0, bottom).expect("thumb");
+        let pos = (t.x + 1.0, t.y + t.h / 2.0);
+        assert!(thumb_hit(body, 17.0, bottom, pos));
+        assert!(
+            !shown_scroll(Some(bottom), true, false).is_some_and(|s| thumb_hit(body, 17.0, s, pos))
+        );
     }
 
     #[test]

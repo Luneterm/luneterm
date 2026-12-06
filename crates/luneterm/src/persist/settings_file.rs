@@ -30,7 +30,7 @@ pub struct SettingsDoc {
 }
 
 /// The names this build writes, in the order it writes them.
-const KEYS: [&str; 32] = [
+const KEYS: [&str; 33] = [
     "theme",
     "glass",
     "menu_blur",
@@ -43,6 +43,7 @@ const KEYS: [&str; 32] = [
     "selection_hugs_text",
     "palette",
     "glassy_backgrounds",
+    "auto_hide_scrollbar",
     "animate_outline",
     "outline",
     "outline_full_screen",
@@ -141,6 +142,7 @@ pub fn parse_settings(bytes: &[u8]) -> Result<SettingsDoc, Reject> {
     flag(members, "selection_hugs_text", &mut s.selection_hugs_text);
     text(members, "palette", &mut s.palette);
     flag(members, "glassy_backgrounds", &mut s.glassy_backgrounds);
+    flag(members, "auto_hide_scrollbar", &mut s.auto_hide_scrollbar);
     flag(members, "animate_outline", &mut s.animate_outline);
     named(members, "outline", &mut s.outline, OutlineAnim::from_name);
     flag(members, "outline_full_screen", &mut s.outline_full_screen);
@@ -201,6 +203,10 @@ pub fn render_settings(doc: &SettingsDoc) -> Result<String, WriteError> {
             "glassy_backgrounds".into(),
             Json::Bool(s.glassy_backgrounds),
         ),
+        (
+            "auto_hide_scrollbar".into(),
+            Json::Bool(s.auto_hide_scrollbar),
+        ),
         ("animate_outline".into(), Json::Bool(s.animate_outline)),
         ("outline".into(), Json::Str(s.outline.name().into())),
         (
@@ -249,6 +255,7 @@ mod tests {
             selection_hugs_text: true,
             palette: "Nord".into(),
             glassy_backgrounds: false,
+            auto_hide_scrollbar: false,
             animate_outline: false,
             outline: OutlineAnim::Comet,
             outline_full_screen: true,
@@ -566,6 +573,30 @@ mod tests {
         };
         let text = render_settings(&doc).expect("writes");
         assert!(text.contains("\"glassy_backgrounds\":true"), "{text}");
+    }
+
+    /// A file with no `auto_hide_scrollbar` key: the scroll bar auto-hides. A value of the wrong
+    /// type keeps the default (on); `false` reads off; the key is written.
+    #[test]
+    fn auto_hide_scrollbar_default_on_and_read_off() {
+        let read = |json: &str| parse_settings(json.as_bytes()).expect("parses").settings;
+        assert!(read(r#"{"version":1,"palette":"Nord"}"#).auto_hide_scrollbar);
+        let wrong = read(r#"{"version":1,"auto_hide_scrollbar":"off","palette":"Nord"}"#);
+        assert!(
+            wrong.auto_hide_scrollbar,
+            "a string is no bool: the default stays on"
+        );
+        assert_eq!(wrong.palette, "Nord");
+        assert!(!read(r#"{"version":1,"auto_hide_scrollbar":false}"#).auto_hide_scrollbar);
+        let doc = SettingsDoc {
+            settings: Settings {
+                auto_hide_scrollbar: true,
+                ..Settings::default()
+            },
+            unknown: Vec::new(),
+        };
+        let text = render_settings(&doc).expect("writes");
+        assert!(text.contains("\"auto_hide_scrollbar\":true"), "{text}");
     }
 
     /// A file with neither `copy_on_select` nor `efficiency_mode`: both are on. A value of the

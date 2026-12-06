@@ -198,6 +198,10 @@ pub struct Settings {
     /// drawn solid, as before. Linux and the Glass style Off draw them solid whatever this says.
     /// A Luneterm-only setting: Lunegit has none.
     pub glassy_backgrounds: bool,
+    /// The terminal's scroll bar thumb shows only while the view is scrolled up into history (or
+    /// while it is being dragged), not at the bottom (file key `auto_hide_scrollbar`). Off: it
+    /// shows whenever there is scrollback. A Luneterm-only setting: Lunegit has none.
+    pub auto_hide_scrollbar: bool,
     pub animate_outline: bool,
     pub outline: OutlineAnim,
     pub outline_full_screen: bool,
@@ -264,6 +268,7 @@ impl Default for Settings {
             selection_hugs_text: false,
             palette: DEFAULT_PALETTE.to_owned(),
             glassy_backgrounds: true,
+            auto_hide_scrollbar: true,
             animate_outline: true,
             outline: OutlineAnim::Sweep,
             outline_full_screen: false,
@@ -404,6 +409,7 @@ impl Settings {
             selection_hugs_text,
             palette,
             glassy_backgrounds,
+            auto_hide_scrollbar,
             animate_outline,
             outline,
             outline_full_screen,
@@ -450,6 +456,10 @@ impl Settings {
             (
                 SettingId::GlassyBackgrounds,
                 *glassy_backgrounds != other.glassy_backgrounds,
+            ),
+            (
+                SettingId::AutoHideScrollbar,
+                *auto_hide_scrollbar != other.auto_hide_scrollbar,
             ),
             (
                 SettingId::AnimateOutline,
@@ -524,6 +534,7 @@ pub enum SettingId {
     SelectionHugsText,
     Palette,
     GlassyBackgrounds,
+    AutoHideScrollbar,
     AnimateOutline,
     Outline,
     OutlineFullScreen,
@@ -545,7 +556,7 @@ pub enum SettingId {
 
 impl SettingId {
     /// Every setting, in the order of the [`Settings`] fields.
-    pub const ALL: [SettingId; 29] = [
+    pub const ALL: [SettingId; 30] = [
         SettingId::Theme,
         SettingId::Glass,
         SettingId::MenuBlur,
@@ -558,6 +569,7 @@ impl SettingId {
         SettingId::SelectionHugsText,
         SettingId::Palette,
         SettingId::GlassyBackgrounds,
+        SettingId::AutoHideScrollbar,
         SettingId::AnimateOutline,
         SettingId::Outline,
         SettingId::OutlineFullScreen,
@@ -588,7 +600,7 @@ impl SettingId {
             SettingId::SelectionHugsText => Effect::SelectionShape,
             SettingId::FontSmoothing => Effect::TextRendering,
             SettingId::Palette => Effect::Palette,
-            SettingId::GlassyBackgrounds => Effect::CellBackgrounds,
+            SettingId::GlassyBackgrounds | SettingId::AutoHideScrollbar => Effect::CellBackgrounds,
             SettingId::AnimateOutline | SettingId::Outline | SettingId::OutlineFullScreen => {
                 Effect::Outline
             }
@@ -643,7 +655,8 @@ pub enum Effect {
     CopyOnSelect,
     /// Read each frame: the selection shape (`Content::selection_hugs_text`).
     SelectionShape,
-    /// Read each frame: the opacity of painted cell backgrounds (`Content::cell_bg_alpha`).
+    /// Read each frame: the opacity of painted cell backgrounds (`Content::cell_bg_alpha`) and
+    /// whether the scroll bar thumb shows (`shell::shown_scroll`).
     CellBackgrounds,
     /// Nothing to do live: `pump` reads the field each time it handles a notification.
     OscNotifications,
@@ -891,6 +904,7 @@ mod tests {
             (S::SelectionHugsText, E::SelectionShape),
             (S::Palette, E::Palette),
             (S::GlassyBackgrounds, E::CellBackgrounds),
+            (S::AutoHideScrollbar, E::CellBackgrounds),
             (S::AnimateOutline, E::Outline),
             (S::Outline, E::Outline),
             (S::OutlineFullScreen, E::Outline),
@@ -920,7 +934,7 @@ mod tests {
     #[test]
     fn changing_one_field_changes_exactly_its_id() {
         let d = Settings::default();
-        let cases: [(SettingId, Settings); 29] = [
+        let cases: [(SettingId, Settings); 30] = [
             (
                 SettingId::Theme,
                 Settings {
@@ -1002,6 +1016,13 @@ mod tests {
                 SettingId::GlassyBackgrounds,
                 Settings {
                     glassy_backgrounds: false,
+                    ..d.clone()
+                },
+            ),
+            (
+                SettingId::AutoHideScrollbar,
+                Settings {
+                    auto_hide_scrollbar: false,
                     ..d.clone()
                 },
             ),
@@ -1204,6 +1225,24 @@ mod tests {
         );
         assert_eq!(effects(&off, &on), vec![Effect::CellBackgrounds]);
         assert_eq!(effects(&on, &off), vec![Effect::CellBackgrounds]);
+    }
+
+    #[test]
+    fn auto_hide_scrollbar_default_on_and_apply_each_frame() {
+        let on = Settings::default();
+        let off = Settings {
+            auto_hide_scrollbar: false,
+            ..on.clone()
+        };
+        assert!(on.auto_hide_scrollbar);
+        // Read each frame by the app (`shell::shown_scroll`): no rebuild, no restart.
+        assert_eq!(
+            SettingId::AutoHideScrollbar.effect(),
+            Effect::CellBackgrounds
+        );
+        assert_eq!(effects(&off, &on), vec![Effect::CellBackgrounds]);
+        assert_eq!(effects(&on, &off), vec![Effect::CellBackgrounds]);
+        assert_eq!(off.clone().clamped(), off);
     }
 
     #[test]

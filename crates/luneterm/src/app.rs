@@ -2217,7 +2217,7 @@ impl App {
             Effect::CopyOnSelect => {}
             // Read each frame: `Content::selection_hugs_text` (step 3).
             Effect::SelectionShape => {}
-            // Read each frame: `Content::cell_bg_alpha` (step 2).
+            // Read each frame: `Content::cell_bg_alpha` and `shell::shown_scroll` (step 2).
             Effect::CellBackgrounds => {}
             // Nothing to do live: `pump` reads the field (step 5).
             Effect::OscNotifications => {}
@@ -4434,7 +4434,11 @@ impl App {
             toasts: Some(&mut self.toasts),
             cursor,
             blink_on: self.blink.on(),
-            scroll: tab.scroll,
+            scroll: shell::shown_scroll(
+                tab.scroll,
+                self.settings.auto_hide_scrollbar,
+                self.thumb_drag.is_some(),
+            ),
             chrome: HOST,
             ime: tab.session.is_some(),
             preedit: self.preedit.as_deref(),
@@ -4972,8 +4976,11 @@ impl App {
         };
         if button == MouseButton::Left {
             if state.is_pressed() {
-                if let Some(scroll) = self.scroll_view()
-                    && !self.over_toast(pos)
+                if let Some(scroll) = shell::shown_scroll(
+                    self.scroll_view(),
+                    self.settings.auto_hide_scrollbar,
+                    self.thumb_drag.is_some(),
+                ) && !self.over_toast(pos)
                     && shell::thumb_hit(placed.layout.body, placed.cell_h_logical(), scroll, pos)
                 {
                     self.thumb_drag = Some(ThumbDrag::start(pos.1));

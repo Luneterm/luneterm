@@ -956,7 +956,7 @@ global state (M10: a `Tab` owns a session and everything that used to be per-ses
 | `persist` | `settings.json`, `workspace.json` (tab groups included) and `profiles.json`: bounded JSON reader and writer, atomic 0600 writes, versioned, `.bak` on a file it cannot read, `SaveGuard` (ledger 12) |
 | `cwd` | The host's check of a directory a shell reported (`syntax`, `validated`) |
 | `outline`, `menus`, `palettes`, `settings_page` | The running-outline gate and command tracker; the app and terminal menus as data; the eleven palettes (saved by name; default Luneterm One); the settings page model and its one draw function |
-| `title`, `settings`, `fonts`, `dump`, `demo` | Title sanitizer; the settings model (Lunegit's `TerminalSettings` defaults plus Luneterm-only fields such as `selection_hugs_text`, default off, and `glassy_backgrounds`, default on; every field has a `SettingId` and an `Effect`); the six bundled faces plus the detected system fonts; `LUNETERM_DUMP_FRAMES`; the dump mode's placeholder grid |
+| `title`, `settings`, `fonts`, `dump`, `demo` | Title sanitizer; the settings model (Lunegit's `TerminalSettings` defaults plus Luneterm-only fields such as `selection_hugs_text`, default off, `glassy_backgrounds`, default on, and `auto_hide_scrollbar`, default on; every field has a `SettingId` and an `Effect`); the six bundled faces plus the detected system fonts; `LUNETERM_DUMP_FRAMES`; the dump mode's placeholder grid |
 
 **Threads (D1).** Each session runs three: `luneterm-reader` blocks on the PTY and fills the inbox;
 `luneterm-engine` owns the `Terminal` and the `Box<dyn Pty>`; `luneterm-writer` owns one `PtyWriter`
@@ -1081,8 +1081,13 @@ and modifier changes always reach the Translator.
   notch, pixel deltas divided by cell height with the remainder kept. Alternate screen (or
   scrollback 0) without tracking: one arrow per event by DECCKM, as xterm.js does (Lunegit does
   nothing there, which leaves `less` and `man` unscrollable; deviation, reversible).
-  The scrollbar thumb is drawn at accent alpha 0.55 whenever scrollback exists and is dragged with
-  `ThumbDrag`.
+  The scrollbar thumb is drawn at accent alpha 0.55 and is dragged with `ThumbDrag`. With **Auto-hide
+  scroll bar** on (Terminal > Appearance, `auto_hide_scrollbar`, default on, a Luneterm-only row; read
+  each frame) it shows only while scrollback exists and the view is scrolled up (`viewport_top <
+  base_y`) or a thumb drag is in progress; at the bottom it is neither drawn nor hit-tested, so a press
+  there reaches the terminal (selection, mouse reporting), and a drag that ends at the bottom hides it
+  on the first frame after release. One function decides both (`shell::shown_scroll`). Off: drawn
+  whenever scrollback exists, as before.
 
 **Clipboard (D8, ledger 19).** OSC 52 is gated twice: the engine gate (`osc_clipboard`, default on
 as Lunegit) and the app gate (`ui.clipboard_write` runs only while the setting is on); the last
