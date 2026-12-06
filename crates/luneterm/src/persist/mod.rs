@@ -469,13 +469,10 @@ impl Persist {
             profiles_blocked: false,
             workspace_armed: true,
         };
-        // Whether the directory holds a settings file, and whether it may be rewritten at start.
-        let mut settings_file = false;
         let mut rejected = false;
         let mut settings = match store.load(SETTINGS_FILE, parse_settings) {
             Loaded::Missing => Settings::default(),
             Loaded::Ok(doc) => {
-                settings_file = true;
                 persist.settings_unknown = doc.unknown;
                 doc.settings
             }
@@ -484,7 +481,6 @@ impl Persist {
                 save_blocked,
                 ..
             } => {
-                settings_file = true;
                 rejected = true;
                 persist.settings_blocked = save_blocked;
                 notices.push(rejected_notice("The settings file", backup.is_some()));
@@ -508,11 +504,9 @@ impl Persist {
                 Profiles::default()
             }
         };
-        let mut workspace_file = false;
         let workspace = match store.load(WORKSPACE_FILE, parse_workspace) {
             Loaded::Missing => None,
             Loaded::Ok(ws) => {
-                workspace_file = true;
                 persist.workspace_unknown.clone_from(&ws.unknown);
                 // A tab in a profile that is not listed (deleted, or the profiles file was
                 // rejected) is not restored: never reopened in the real home (D7).
@@ -532,22 +526,17 @@ impl Persist {
                 save_blocked,
                 ..
             } => {
-                workspace_file = true;
                 persist.workspace_blocked = save_blocked;
                 persist.workspace_armed = false;
                 notices.push(rejected_notice("The saved tabs", backup.is_some()));
                 None
             }
         };
-        // D23: a settings file, a workspace file or the shell-integration scripts are what an
-        // earlier version left behind (a run with no settings change and no directory report
-        // leaves only the scripts), so a choice nobody saved yet keeps the top bar; with none of
-        // them this is a new install, which starts with the side pane. This runs before the
-        // first shell of this run, which is what writes the scripts.
+        // D23 (changed 2026-12-06): a choice nobody saved yet is the top bar, new install or
+        // upgrade alike; the first start saves it, so a later start finds it in the file.
         let save_view = settings.side_pane.is_none() && !rejected;
         if settings.side_pane.is_none() {
-            let scripts = store.path(crate::shell_integration::DIR_NAME).is_dir();
-            settings.side_pane = Some(!settings_file && !workspace_file && !scripts);
+            settings.side_pane = Some(false);
         }
         persist.persister = match Persister::start(store) {
             Ok(p) => Some(p),

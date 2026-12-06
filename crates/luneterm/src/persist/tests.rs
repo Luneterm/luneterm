@@ -818,23 +818,23 @@ fn save_and_restart(s: &Scratch, persist: &Persist, start: &Startup) -> Startup 
     Persist::load(s.store()).1
 }
 
-/// D23: a directory with neither file is a new install: the side pane, saved once, and still the
-/// side pane once the workspace file the app writes is there too.
+/// D23 (2026-12-06): a directory with neither file is a new install: the top bar, saved once, and
+/// still the top bar once the workspace file the app writes is there too.
 #[test]
-fn a_new_install_starts_with_the_side_pane_and_keeps_it() {
+fn a_new_install_starts_with_the_top_bar_and_keeps_it() {
     let s = Scratch::new("view-new");
     let (persist, start) = Persist::load(s.store());
-    assert_eq!(start.settings.side_pane, Some(true));
+    assert_eq!(start.settings.side_pane, Some(false));
     fs::write(
         s.0.join(WORKSPACE_FILE),
         br#"{"version":1,"tabs":[{"cwd":"/a"}]}"#,
     )
     .expect("write");
     let again = save_and_restart(&s, &persist, &start);
-    assert_eq!(again.settings.side_pane, Some(true));
+    assert_eq!(again.settings.side_pane, Some(false));
     assert!(!again.save_view, "decided once");
     let text = fs::read_to_string(s.0.join(SETTINGS_FILE)).expect("file");
-    assert!(text.contains(r#""side_pane":true"#), "{text}");
+    assert!(text.contains(r#""side_pane":false"#), "{text}");
 }
 
 /// D23: what an earlier version left (a settings file without the key, or only a workspace file)
@@ -876,7 +876,7 @@ fn an_upgraded_install_keeps_the_top_bar_whichever_file_it_left() {
 
 /// D23: an earlier version's run that changed no setting and reported no directory left only the
 /// shell-integration scripts, which keeps the top bar. A new install decides before this run's
-/// first shell writes them, saves the decision and keeps the side pane.
+/// first shell writes them, saves the decision and keeps the top bar.
 #[test]
 fn the_scripts_alone_mark_an_upgrade_and_a_new_install_decides_before_writing_them() {
     let upgraded = Scratch::new("view-upgrade-scripts");
@@ -888,11 +888,11 @@ fn the_scripts_alone_mark_an_upgrade_and_a_new_install_decides_before_writing_th
 
     let new = Scratch::new("view-new-scripts");
     let (persist, start) = Persist::load(new.store());
-    assert_eq!(start.settings.side_pane, Some(true));
+    assert_eq!(start.settings.side_pane, Some(false));
     // This run's first shell.
     crate::shell_integration::install(&new.0).expect("scripts");
     let again = save_and_restart(&new, &persist, &start);
-    assert_eq!(again.settings.side_pane, Some(true));
+    assert_eq!(again.settings.side_pane, Some(false));
 }
 
 /// A saved choice is the choice, whatever else is in the directory; nothing is written for it.
@@ -921,7 +921,7 @@ fn a_saved_view_choice_is_kept() {
 fn a_start_with_no_files_writes_nothing_and_changes_nothing() {
     let s = Scratch::new("startup-none");
     let (persist, start) = Persist::load(s.store());
-    assert_eq!(start.settings, view_decided(true));
+    assert_eq!(start.settings, view_decided(false));
     assert!(start.workspace.is_none() && start.notices.is_empty());
     assert!(persist.flush(Duration::from_secs(5)));
     assert!(names(&s.0).is_empty(), "{:?}", names(&s.0));
@@ -1158,7 +1158,7 @@ fn a_directory_with_only_profiles_is_still_a_new_install() {
     fs::create_dir_all(s.0.join("profiles").join("p7k2m").join("home")).expect("dirs");
     let (_, start) = Persist::load(s.store());
     assert_eq!(start.profiles.list.len(), 1);
-    assert_eq!(start.settings.side_pane, Some(true));
+    assert_eq!(start.settings.side_pane, Some(false));
     assert!(start.save_view);
 }
 

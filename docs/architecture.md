@@ -1234,10 +1234,7 @@ user acts on the tabs (a program tab's exit does not count).
   like any tab and comes back with origin `user`.
 - *Settings keys* with no counterpart in Lunegit: `tab_control` (bool, default on), `side_pane`
   (bool) and `side_pane_width` (read clamped to 200..=420, a non-number is 248); the last two have no
-  Settings page row. With no `side_pane` key the first start decides once and saves it: a new install
-  gets the side pane; a config directory that already holds `settings.json`, `workspace.json` or a
-  `shell-integration/` directory is an upgrade and keeps the top bar until the user opens the pane
-  (`profiles.json` and `profiles/` do not count). A rejected settings file is not saved over.
+  Settings page row. With no `side_pane` key the first start saves the top bar (new install and upgrade alike; until 0.9.3 a new install got the pane); the user opens the pane with the toggle. A rejected settings file is not saved over.
 
 **Selection and links** are described with the host duties above (engine-thread selection
 model, the drawn shape and Selection hugs the text; the closed URL grammar and the argv or
