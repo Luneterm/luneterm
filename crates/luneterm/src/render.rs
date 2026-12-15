@@ -130,7 +130,7 @@ pub struct Content<'a> {
     pub tabs: &'a [StripTab<'a>],
     pub active_tab: Option<u64>,
     /// `Some` while a profile exists: the New Tab button of the view (the strip's `+`, or the
-    /// pane's footer) has the arrow that opens the New Tab picker; whether that picker is open.
+    /// pane's caption) has the arrow that opens the New Tab picker; whether that picker is open.
     pub new_tab_arrow: Option<bool>,
     /// The side pane's tab list; drawn only in the pane view.
     pub pane_list: Option<PaneList<'a>>,
@@ -288,7 +288,7 @@ pub struct MenusOut {
 }
 
 /// Where the picker's shortcut opens the picker from: the arrow of the view's New Tab button when
-/// it has one, else the button itself (the strip's `+`, or with `pane` the footer's New Tab).
+/// it has one, else the button itself (the strip's `+`, or with `pane` the caption's New Tab).
 fn new_tab_button(nodes: &[Node], strings: &StringTable, pane: bool) -> Option<Rect> {
     let button = |key: &'static str| {
         let name = strings.tr(key);
@@ -803,7 +803,7 @@ impl Renderer {
     pub(crate) fn place_for(&mut self, size: (f32, f32), scale: f32, chrome: Chrome) -> Placed {
         let metrics = self.term.metrics(&mut self.text.fonts, scale);
         let view = self.view(size.0, chrome);
-        let layout = Layout::for_view(Rect::new(0.0, 0.0, size.0, size.1), false, view);
+        let layout = Layout::for_view(Rect::new(0.0, 0.0, size.0, size.1), false, false, view);
         let placement = shell::place_grid(layout.body, metrics);
         Placed {
             layout,
@@ -905,7 +905,7 @@ impl Renderer {
         let inbox_out = (page_out.is_none())
             .then(|| {
                 let list = content.inbox.as_ref()?.list.as_ref()?;
-                Some(shell::draw_inbox(&mut ui, &layout, list))
+                Some(shell::draw_inbox(&mut ui, &shell_out.layout, list))
             })
             .flatten();
         if content.link_hand {

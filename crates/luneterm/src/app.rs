@@ -905,8 +905,8 @@ enum NewTabSource {
     GroupHeader,
     /// The group editor's confirm for a new group.
     GroupEditor,
-    /// The side pane's footer button.
-    PaneFooter,
+    /// The side pane's caption button.
+    PaneCaption,
     /// The restart after an update.
     UpdateRestart,
     /// Duplicate Tab.
@@ -921,7 +921,7 @@ impl NewTabSource {
         NewTabSource::Strip,
         NewTabSource::GroupHeader,
         NewTabSource::GroupEditor,
-        NewTabSource::PaneFooter,
+        NewTabSource::PaneCaption,
         NewTabSource::UpdateRestart,
         NewTabSource::Duplicate,
     ];
@@ -1063,7 +1063,7 @@ fn profile_for_new_tab(
         | NewTabSource::Strip
         | NewTabSource::GroupHeader
         | NewTabSource::GroupEditor
-        | NewTabSource::PaneFooter
+        | NewTabSource::PaneCaption
         | NewTabSource::UpdateRestart => profiles.new_tab_profile(),
     }
 }
@@ -1207,7 +1207,7 @@ fn group_menu<T>(tabs: &TabSet<T>, g: GroupId, at: (f32, f32)) -> Option<OpenMen
     })
 }
 
-/// The New Tab picker at `place`: `pane` is the side pane's variant (opened from the footer or
+/// The New Tab picker at `place`: `pane` is the side pane's variant (opened from the caption or
 /// from a card's `+`), `group` the card whose `+` asked, in whose group a pick opens the tab;
 /// `at_end`: see [`OpenMenu::at_end`]. `None` when that group is gone.
 fn picker_menu<T>(
@@ -1267,7 +1267,7 @@ fn menu_pick(open: &OpenMenu, action: MenuAction) -> MenuPick {
 /// Whether a pick of `action` from the app menu or a picker leaves the settings page first, as a
 /// press on a tab row does (D31): every row but the ones that open a page or the New Profile
 /// dialog, or only show or hide the pane. Only the pane view opens a menu over the page, so this
-/// is a row picked from the pane's footer while the page covers the card.
+/// is a row picked from the pane's caption while the page covers the card.
 fn menu_action_leaves_page(action: MenuAction) -> bool {
     !matches!(
         action,
@@ -1281,7 +1281,7 @@ fn menu_action_leaves_page(action: MenuAction) -> bool {
 }
 
 /// Where a pick of a profile in a picker opens its tab: at the end in no group for the pane
-/// footer's picker (`at_end`, as the footer's own button), else after `active` (the strip's `+`,
+/// caption's picker (`at_end`, as the caption's own button), else after `active` (the strip's `+`,
 /// the shortcut's picker, the app menu).
 fn picker_pick_place(at_end: bool, active: Option<TabId>) -> NewTabPlace {
     if at_end {
@@ -1291,7 +1291,7 @@ fn picker_pick_place(at_end: bool, active: Option<TabId>) -> NewTabPlace {
     }
 }
 
-/// The arrow beside the New Tab button of the view (`pane_view`: the side pane's footer, else the
+/// The arrow beside the New Tab button of the view (`pane_view`: the side pane's caption, else the
 /// strip's `+`): `None` while no profile exists, else whether the picker open now hangs from it
 /// (a card's picker hangs from the card).
 fn new_tab_arrow(menu: Option<&OpenMenu>, profiles: &Profiles, pane_view: bool) -> Option<bool> {
@@ -1377,7 +1377,7 @@ struct OpenMenu {
     /// Where a tab menu's submenu of groups stands while it is open beside it. It is about this
     /// menu's tab and `groups`, and there is none without this menu.
     sub: Option<MenuPlace>,
-    /// A picker opened from the side pane's footer: a pick opens the tab where the footer's own
+    /// A picker opened from the side pane's caption: a pick opens the tab where the caption's own
     /// button does (the end, in no group), not after the active tab ([`picker_pick_place`]).
     at_end: bool,
 }
@@ -2814,7 +2814,7 @@ impl App {
         self.new_tab_in_position_at(position, false);
     }
 
-    /// [`Self::new_tab_in_position`], at the end in no group when `at_end` (the pane footer's
+    /// [`Self::new_tab_in_position`], at the end in no group when `at_end` (the pane caption's
     /// picker), else after the active tab.
     fn new_tab_in_position_at(&mut self, position: usize, at_end: bool) {
         if let Some(profile) = profile_at_position(&self.profiles, position) {
@@ -3460,7 +3460,7 @@ impl App {
             PaneEvent::NewTabIn(g) => self.run_group_op(GroupOp::NewTab(g)),
             PaneEvent::NewTab => {
                 self.close_page();
-                let profile = profile_for_new_tab(NewTabSource::PaneFooter, &self.profiles, None);
+                let profile = profile_for_new_tab(NewTabSource::PaneCaption, &self.profiles, None);
                 self.new_tab_request_at(NewTabPlace::From(None), profile);
             }
             PaneEvent::GroupMenu { id, at } => {
@@ -3468,9 +3468,9 @@ impl App {
                     self.menu = Some(menu);
                 }
             }
-            // The footer's picker places a pick as the footer's button does.
+            // The caption's picker places a pick as the caption's button does.
             PaneEvent::ProfileMenu(at) => {
-                self.open_picker(true, split_button::menu_place(at, true), None, true);
+                self.open_picker(true, split_button::menu_place(at, false), None, true);
             }
             PaneEvent::GroupProfileMenu { id, at } => {
                 self.open_picker(true, MenuPlace::At(at), Some(id), false);
@@ -3558,7 +3558,7 @@ impl App {
             // At the New Tab button of the view, as the last frame drew it.
             AppCommand::ProfileMenu => {
                 if let Some((pane, at)) = self.new_tab_button {
-                    self.open_picker(pane, split_button::menu_place(at, pane), None, false);
+                    self.open_picker(pane, split_button::menu_place(at, false), None, false);
                 }
             }
             AppCommand::CloseTab => {
@@ -4654,9 +4654,10 @@ impl App {
             self.open_picker(false, split_button::menu_place(at, false), None, false);
         }
         if let Some(rect) = overflow {
-            // From the strip's `⋯` it hangs below; from the pane's footer it opens upward (D28).
+            // From the strip's `⋯` it hangs below, its right edge on the button's; from the pane's
+            // caption it hangs below too, left edges aligned (D28).
             let (side, align) = if self.placed.is_some_and(|p| p.layout.pane.is_some()) {
-                (Side::Top, PlaceAlign::Start)
+                (Side::Bottom, PlaceAlign::Start)
             } else {
                 (Side::Bottom, PlaceAlign::End)
             };
@@ -7119,10 +7120,10 @@ mod tests {
         assert!(s.group(a).is_some_and(|g| g.collapsed));
     }
 
-    /// A pick in the pane footer's picker lands where the footer's own button puts a tab (the end,
+    /// A pick in the pane caption's picker lands where the caption's own button puts a tab (the end,
     /// in no group); the strip's and the shortcut's pickers keep "after the active tab".
     #[test]
-    fn the_footer_pickers_pick_goes_where_the_footer_button_puts_a_tab() {
+    fn the_caption_pickers_pick_goes_where_the_caption_button_puts_a_tab() {
         for at_end in [true, false] {
             let (mut s, ids) = tab_set(".aa.");
             s.activate(ids[1]);
@@ -7142,13 +7143,13 @@ mod tests {
         let place = MenuPlace::At((0.0, 0.0));
         let menu = picker_menu(&s, &profiles, true, place, None, false).expect("menu");
         assert!(!menu.at_end);
-        let footer = picker_menu(&s, &profiles, true, place, None, true).expect("menu");
-        assert!(footer.at_end);
+        let caption = picker_menu(&s, &profiles, true, place, None, true).expect("menu");
+        assert!(caption.at_end);
     }
 
-    /// F13: a pick in the pane footer's picker (the arrow and the right-click) runs as an app
+    /// F13: a pick in the pane caption's picker (the arrow and the right-click) runs as an app
     /// menu row, through `run_menu_action`, which leaves the settings page and saves a name
-    /// still being typed before the tab opens; the place of the footer's button goes with it. A
+    /// still being typed before the tab opens; the place of the caption's button goes with it. A
     /// card's picker runs the group's entry, whose own arm leaves the page.
     #[test]
     fn every_pick_of_a_tab_from_a_picker_runs_where_the_settings_page_is_left() {
@@ -7156,19 +7157,19 @@ mod tests {
         let a = group(&s, "a");
         let (profiles, ..) = two_for_the_picker();
         let place = MenuPlace::At((0.0, 0.0));
-        let footer = picker_menu(&s, &profiles, true, place, None, true).expect("footer");
+        let caption = picker_menu(&s, &profiles, true, place, None, true).expect("caption");
         let strip = picker_menu(&s, &profiles, false, place, None, false).expect("strip");
         let card = picker_menu(&s, &profiles, true, place, Some(a), false).expect("card");
         for n in 1..=3 {
             let action = MenuAction::NewTabIn(n);
             assert!(menu_action_leaves_page(action), "{action:?}");
             assert_eq!(
-                menu_pick(&footer, action),
+                menu_pick(&caption, action),
                 MenuPick::App {
                     action,
                     at_end: true
                 },
-                "the footer's picker"
+                "the caption's picker"
             );
             assert_eq!(
                 menu_pick(&strip, action),
@@ -7197,7 +7198,7 @@ mod tests {
         ] {
             assert!(!menu_action_leaves_page(keeps), "{keeps:?}");
             assert_eq!(
-                menu_pick(&footer, keeps),
+                menu_pick(&caption, keeps),
                 MenuPick::App {
                     action: keeps,
                     at_end: true
@@ -7518,7 +7519,7 @@ mod tests {
         let picker =
             |pane, group| picker_menu(&s, &profiles, pane, place, group, false).expect("menu");
         assert_eq!(new_tab_arrow(None, &Profiles::default(), false), None);
-        // The footer's right-click opens a picker with no profile: still no arrow.
+        // The caption's right-click opens a picker with no profile: still no arrow.
         let bare = picker_menu(&s, &Profiles::default(), true, place, None, true).expect("menu");
         assert_eq!(new_tab_arrow(Some(&bare), &Profiles::default(), true), None);
         assert_eq!(new_tab_arrow(None, &profiles, false), Some(false));

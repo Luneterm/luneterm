@@ -183,10 +183,10 @@ pub struct Layout {
     /// The tab strip, at the card's top (its right end stays free, see [`STRIP_RESERVE`]); empty
     /// in the pane view.
     pub strip: Rect,
-    /// The `⋯` button: in the strip's reserved right end, or at the pane's footer.
+    /// The `⋯` button: in the strip's reserved right end, or in the pane's caption.
     pub overflow: Rect,
     /// The inbox button; drawn only while the inbox has entries. It is left of `⋯`
-    /// ([`INBOX_GAP`] between them), in the pane view in the footer; in the bar view the strip is
+    /// ([`INBOX_GAP`] between them), in the pane view in the caption; in the bar view the strip is
     /// narrower by its width plus the gap.
     pub inbox: Rect,
     pub body: Rect,
@@ -201,21 +201,23 @@ impl Layout {
         Layout::with_inbox(window, false)
     }
 
-    /// The layout of `window` in `view`; `inbox_shown` is whether the inbox button is drawn.
-    pub fn for_view(window: Rect, inbox_shown: bool, view: View) -> Layout {
+    /// The layout of `window` in `view`; `inbox_shown` is whether the inbox button is drawn and
+    /// `new_tab_arrow` whether the pane's New Tab button has its picker arrow (a profile exists):
+    /// the arrow moves the pane's `⋯` and bell left. The bar view ignores `new_tab_arrow`.
+    pub fn for_view(window: Rect, inbox_shown: bool, new_tab_arrow: bool, view: View) -> Layout {
         match view {
             View::Bar => Layout::with_inbox(window, inbox_shown),
             View::Pane {
                 width,
                 drawn_caption,
-            } => Layout::with_pane(window, width, drawn_caption),
+            } => Layout::with_pane(window, width, drawn_caption, new_tab_arrow),
         }
     }
 
     /// The pane view's layout (D26', D27'): the pane at the left over the window's whole height;
     /// from its right edge the title band, the card under it, no strip.
-    fn with_pane(window: Rect, width: f32, drawn_caption: bool) -> Layout {
-        let pane = PaneRects::new(window, width);
+    fn with_pane(window: Rect, width: f32, drawn_caption: bool, new_tab_arrow: bool) -> Layout {
+        let pane = PaneRects::new(window, width, new_tab_arrow);
         let left = pane.rect.right();
         let card = Rect::new(
             left,
@@ -443,7 +445,7 @@ pub struct StripTab<'a> {
     pub profile: Option<BandProfile<'a>>,
 }
 
-/// The arrow beside a New Tab button (the strip's `+`, the pane footer's New Tab) that opens the
+/// The arrow beside a New Tab button (the strip's `+`, the pane caption's New Tab) that opens the
 /// New Tab picker. There is one only while a profile exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewTabArrow<'a> {
@@ -750,7 +752,7 @@ pub struct ShellView<'a> {
     /// The accessible name of the `⋯` button.
     pub overflow_name: &'a str,
     /// The inbox button: `Some` while the inbox has entries. The bar view draws it left of `⋯`
-    /// and only while no page is open; the pane view always draws it, in the footer.
+    /// and only while no page is open; the pane view always draws it, in the caption.
     pub inbox_button: Option<InboxButton<'a>>,
     /// The wash over the card that makes the tab header: the look's own (`render::header_tint`).
     pub header_tint: [u8; 4],
@@ -839,6 +841,8 @@ pub struct ShellOut {
     pub pane_edge: Option<PaneEdge>,
     /// What the user asked of the pane's list this frame; a tab's menu is `tab_context`.
     pub pane_events: Vec<PaneEvent>,
+    /// The layout this frame was drawn with: the places of its buttons, which popovers anchor to.
+    pub layout: Layout,
 }
 
 /// A tab's request for its context menu: the app opens the menu (the strip owns none).
@@ -1084,20 +1088,22 @@ mod card_cue {
 ///
 /// The glass layers go on the fixed base layer (panel over the window, card on top); the
 /// terminal's custom slot sits in the body, below the thumb. In the bar view the strip heads the
-/// card and its outline wraps it; in the pane view the pane stands left of the card and its footer
-/// holds the New Tab, inbox and `⋯` buttons. The dialogs come last, on the modal layer.
+/// card and its outline wraps it; in the pane view the pane stands left of the card and its caption
+/// row holds the TABS label and the inbox, `⋯` and New Tab buttons. The dialogs come last, on the
+/// modal layer.
 pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
     let theme = *ui.theme();
     let win = ui.painter().window;
-    // The bar hides its strip buttons under a page; the pane's footer stays (D31).
+    // The bar hides its strip buttons under a page; the pane's caption buttons stay (D31).
     let inbox_shown = view.inbox_button.is_some() && (!view.page_open || view.view != View::Bar);
-    let layout = Layout::for_view(win, inbox_shown, view.view);
+    let layout = Layout::for_view(win, inbox_shown, view.new_tab_arrow.is_some(), view.view);
     let show_pane_button = layout.pane.is_none() && view.show_pane_button;
     let cue = pane_cue(&layout, view.page_open, view.busy, ui.tier());
     if cue.is_some() {
         ui.request_busy_frame(layout.card);
     }
     let now = ui.time();
+    let pane_label = ui.tr("pane.tabs");
     {
         let p = ui.painter();
         p.on(LayerId::Base);
@@ -1107,7 +1113,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         p.acrylic(layout.card, CARD_RADIUS, card, panel, true);
 
         if let Some(pane) = &layout.pane {
-            pane::paint(p, pane, &theme);
+            pane::paint(p, pane, &theme, pane_label);
         }
         // The title, centred in the band and kept clear of the window buttons: on the window in
         // the bar view, on the card in the pane view.
@@ -1234,17 +1240,17 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         pane_edge = out.edge;
         (overflow, inbox_clicked) =
             header_buttons(ui, &layout, view.overflow_name, view.inbox_button);
+        // The caption's New Tab button comes before the list, so Tab visits it first (D7).
+        let caption = pane::new_tab_button(ui, pane, view.new_tab_arrow);
         if let Some(list) = &view.pane_list {
             let out = pane::list(ui, pane, list, view.new_tab_arrow.is_some());
             pane_events = out.events;
             tab_context = out.tab_context;
         }
-        let footer =
-            pane::new_tab_button(ui, pane, view.inbox_button.is_some(), view.new_tab_arrow);
-        if footer.clicked {
+        if caption.clicked {
             pane_events.push(PaneEvent::NewTab);
         }
-        if let Some(rect) = footer.menu {
+        if let Some(rect) = caption.menu {
             pane_events.push(PaneEvent::ProfileMenu(rect));
         }
     } else if !view.page_open {
@@ -1382,6 +1388,7 @@ pub fn draw(ui: &mut Ui<'_>, view: ShellView<'_>) -> ShellOut {
         pane_toggle,
         pane_edge,
         pane_events,
+        layout,
     }
 }
 
@@ -1469,8 +1476,8 @@ pub struct InboxOut {
     pub clear_all: bool,
 }
 
-/// The popover of the inbox: below the button, right edges aligned, in the bar view; above it,
-/// left edges aligned, from the pane's footer (D28). [`INBOX_GAP`] between, [`INBOX_WIDTH`] wide,
+/// The popover of the inbox: below the button, right edges aligned, in the bar view; below it too,
+/// left edges aligned, from the pane's caption (D28). [`INBOX_GAP`] between, [`INBOX_WIDTH`] wide,
 /// as tall as its content up to the smaller of [`INBOX_MAX_HEIGHT`] and the body's height, then it
 /// scrolls. `layout` is the frame's. Text is drawn as plain text by the toolkit's rows: never
 /// markup, never a link.
@@ -1481,7 +1488,7 @@ pub fn draw_inbox(ui: &mut Ui<'_>, layout: &Layout, list: &InboxList<'_>) -> Inb
     let mut options = PopoverOptions::new(layout.inbox, size);
     options.anchor_id = Some(ui.id("inbox-button"));
     (options.side, options.align) = match layout.pane {
-        Some(_) => (Side::Top, PlaceAlign::Start),
+        Some(_) => (Side::Bottom, PlaceAlign::Start),
         None => (Side::Bottom, PlaceAlign::End),
     };
     options.gap = INBOX_GAP;
@@ -1930,7 +1937,7 @@ mod tests {
         let win = Rect::new(0.0, 0.0, 1040.0, 660.0);
         for chrome in [MACOS_CHROME, LINUX_CHROME, WINDOWS_CHROME] {
             let view = pane::resolve(true, 248, win.w, chrome);
-            let l = Layout::for_view(win, true, view);
+            let l = Layout::for_view(win, true, false, view);
             assert_eq!(l.card, Rect::new(248.0, 34.0, 782.0, 616.0));
             assert_eq!(l.body, Rect::new(258.0, 44.0, 762.0, 596.0));
             assert_eq!(l.band, Rect::new(248.0, 0.0, 792.0, 34.0));
@@ -1939,7 +1946,26 @@ mod tests {
             assert_eq!(pane.rect, Rect::new(0.0, 0.0, 248.0, 660.0));
             assert_eq!((l.overflow, l.inbox), (pane.menu, pane.bell));
             // The inbox button changes no rect of the pane view.
-            assert_eq!(l, Layout::for_view(win, false, view));
+            assert_eq!(l, Layout::for_view(win, false, false, view));
+            // The picker arrow moves `⋯` and the bell 16 px left, whatever else is shown, and
+            // nothing else; the caption is the pane's, under the title band.
+            let arrow = Layout::for_view(win, true, true, view);
+            assert_eq!(arrow, Layout::for_view(win, false, true, view));
+            let with = arrow.pane.expect("the pane");
+            assert_eq!((arrow.overflow, arrow.inbox), (with.menu, with.bell));
+            assert_eq!(
+                with.menu.x,
+                pane.menu.x - lune_ui::widgets::split_button::ARROW_WIDTH
+            );
+            assert_eq!(
+                with.bell.x,
+                pane.bell.x - lune_ui::widgets::split_button::ARROW_WIDTH
+            );
+            assert_eq!(
+                (arrow.card, arrow.body, arrow.band),
+                (l.card, l.body, l.band)
+            );
+            assert_eq!(pane.caption, Rect::new(0.0, 34.0, 248.0, 28.0));
         }
     }
 
@@ -1949,7 +1975,12 @@ mod tests {
     fn the_pane_views_title_is_centred_on_the_card() {
         let title = |window_w: f32, width: u32, chrome: Chrome| {
             let win = Rect::new(0.0, 0.0, window_w, 660.0);
-            let l = Layout::for_view(win, false, pane::resolve(true, width, window_w, chrome));
+            let l = Layout::for_view(
+                win,
+                false,
+                false,
+                pane::resolve(true, width, window_w, chrome),
+            );
             let title = l.title.expect("the pane view's title");
             assert_eq!(title.x + title.w / 2.0, l.card.x + l.card.w / 2.0);
             assert_eq!((title.y, title.h), (l.band.y, l.band.h));
@@ -1984,6 +2015,7 @@ mod tests {
         let tiny = Layout::for_view(
             Rect::new(0.0, 0.0, 20.0, 20.0),
             false,
+            false,
             View::Pane {
                 width: 248.0,
                 drawn_caption: true,
@@ -1996,10 +2028,12 @@ mod tests {
     fn the_bar_view_is_todays_layout() {
         let win = Rect::new(0.0, 0.0, 1040.0, 660.0);
         for inbox in [false, true] {
-            assert_eq!(
-                Layout::for_view(win, inbox, View::Bar),
-                Layout::with_inbox(win, inbox)
-            );
+            for arrow in [false, true] {
+                assert_eq!(
+                    Layout::for_view(win, inbox, arrow, View::Bar),
+                    Layout::with_inbox(win, inbox)
+                );
+            }
         }
         assert_eq!(Layout::new(win).pane, None);
     }
@@ -2010,7 +2044,7 @@ mod tests {
     fn each_views_body_gives_the_grid_its_own_size() {
         let win = Rect::new(0.0, 0.0, 1040.0, 660.0);
         let grid = |view| {
-            let body = Layout::for_view(win, false, view).body;
+            let body = Layout::for_view(win, false, false, view).body;
             let g = place_grid(body, metrics(8, 17, 1.0));
             (g.origin, g.cols, g.rows)
         };
@@ -2662,6 +2696,18 @@ mod tests {
             text: &mut TextCache,
             events: Vec<Event>,
         ) -> (ShellOut, Repaint) {
+            let (out, output) = self.frame_output(store, text, events);
+            (out, output.repaint)
+        }
+
+        /// A frame: what the shell reported and what the toolkit made of the frame (its
+        /// semantic tree among it).
+        fn frame_output(
+            self,
+            store: &mut UiStore,
+            text: &mut TextCache,
+            events: Vec<Event>,
+        ) -> (ShellOut, lune_ui::input::FrameOutput) {
             let input = RawInput {
                 size: self.size,
                 scale: 1.0,
@@ -2720,7 +2766,7 @@ mod tests {
             let mut ui = Ui::begin(store, &input, config, text);
             let out = draw(&mut ui, view);
             let (_, output) = ui.finish();
-            (out, output.repaint)
+            (out, output)
         }
 
         /// A press and a release at `at` after the pointer got there: what each reported.
@@ -2751,6 +2797,7 @@ mod tests {
             let layout = Layout::for_view(
                 Rect::new(0.0, 0.0, 1040.0, 660.0),
                 true,
+                false,
                 PaneShell::pane(chrome).view,
             );
             let pane = layout.pane.expect("pane");
@@ -2808,8 +2855,9 @@ mod tests {
         }
     }
 
-    /// A point on the footer's New Tab button, with the bell or without it.
-    const NEW_TAB_POINT: (f32, f32) = (24.0, 638.0);
+    /// A point on the caption's New Tab button, with the bell or without it, with the picker
+    /// arrow or without: its main part is 196..220 with the arrow and 212..236 without.
+    const NEW_TAB_POINT: (f32, f32) = (216.0, 48.0);
 
     /// A list of two loose tabs.
     const TWO_ROWS: &[PaneRow<'static>] = &[
@@ -2833,7 +2881,7 @@ mod tests {
         }),
     ];
 
-    /// The footer's New Tab button asks for a tab, beside the bell or without it and over the
+    /// The caption's New Tab button asks for a tab, beside the bell or without it and over the
     /// settings page too (D31).
     #[test]
     fn the_panes_new_tab_button_asks_for_a_tab() {
@@ -2988,10 +3036,10 @@ mod tests {
         assert!((moved - 22.0).abs() < 0.01, "{moved}");
     }
 
-    /// The pane footer's picker asks reach the app: a secondary click on the button with or
+    /// The pane caption's picker asks reach the app: a secondary click on the button with or
     /// without a profile, the arrow's click only with one.
     #[test]
-    fn the_panes_footer_picker_asks_reach_the_app() {
+    fn the_panes_caption_picker_asks_reach_the_app() {
         let scene = |arrow| PaneShell {
             inbox: false,
             list: Some(TWO_ROWS),
@@ -3021,9 +3069,13 @@ mod tests {
             at
         };
         let (with, without) = (whole(true), whole(false));
-        assert_eq!((with.x, without.x, with.w), (12.0, 12.0, without.w + 16.0));
+        assert_eq!(
+            (with.x, without.x, with.w),
+            (196.0, 212.0, without.w + 16.0)
+        );
+        assert_eq!((with.right(), without.right()), (236.0, 236.0));
         // The arrow is the button's last 16: its click asks for the picker there, and without a
-        // profile nothing stands there.
+        // profile the same point is the plain button's: a new tab, no picker.
         let arrow = (with.right() - 8.0, NEW_TAB_POINT.1);
         let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
         let (down, up) = scene(true).press(&mut store, &mut text, arrow);
@@ -3034,11 +3086,12 @@ mod tests {
         assert_eq!((at.w, at.right()), (16.0, with.right()));
         let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
         let (down, up) = scene(false).press(&mut store, &mut text, arrow);
-        assert!(down.pane_events.is_empty() && up.pane_events.is_empty());
+        assert!(down.pane_events.is_empty());
+        assert_eq!(up.pane_events, [PaneEvent::NewTab]);
     }
 
-    /// A row dragged onto the footer's New Tab button and released there makes no tab: it drops at
-    /// the end of the list, as anywhere on the footer.
+    /// A row dragged onto the caption's New Tab button and released there makes no tab: it drops
+    /// at the top edge of the list, as anywhere on the caption (D6).
     #[test]
     fn a_drag_released_on_the_new_tab_button_makes_no_tab() {
         let scene = PaneShell {
@@ -3048,18 +3101,19 @@ mod tests {
         let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
         let mut go = |events| scene.run(&mut store, &mut text, events).pane_events;
         let moved = |pos| Event::PointerMoved { pos };
-        let row = (100.0, 50.0);
+        // The second row, so that the top edge is another place than its own.
+        let row = (100.0, 116.0);
         go(vec![]);
         go(vec![moved(row)]);
         go(vec![]);
-        assert_eq!(go(vec![button(row, true)]), [PaneEvent::Activate(7)]);
+        assert_eq!(go(vec![button(row, true)]), [PaneEvent::Activate(8)]);
         assert_eq!(go(vec![moved(NEW_TAB_POINT)]), [PaneEvent::Dragging]);
         assert_eq!(go(vec![]), [PaneEvent::Dragging]);
         assert_eq!(
             go(vec![button(NEW_TAB_POINT, false)]),
             [PaneEvent::Drop {
-                item: DragItem::Tab(7),
-                index: 1,
+                item: DragItem::Tab(8),
+                index: 0,
                 group: None,
             }]
         );
@@ -3081,7 +3135,7 @@ mod tests {
     /// (D31), and the bar view draws none of it.
     #[test]
     fn the_tab_list_is_drawn_in_the_pane_view_only() {
-        let at = (100.0, 50.0);
+        let at = (100.0, 78.0);
         for page_open in [false, true] {
             let scene = PaneShell {
                 page_open,
@@ -3115,7 +3169,12 @@ mod tests {
                 page_open,
                 ..PaneShell::pane(chrome)
             };
-            let layout = Layout::for_view(Rect::new(0.0, 0.0, 1040.0, 660.0), true, scene.view);
+            let layout = Layout::for_view(
+                Rect::new(0.0, 0.0, 1040.0, 660.0),
+                true,
+                scene.arrow,
+                scene.view,
+            );
             let pane = layout.pane.expect("pane");
             let (down, up) = scene.press(
                 &mut store,
@@ -3127,7 +3186,7 @@ mod tests {
             let (_, up) = scene.press(&mut store, &mut text, centre(layout.overflow));
             assert_eq!(up.overflow, Some(layout.overflow), "page {page_open}");
             assert!(!up.pane_toggle);
-            // The footer's bell works over the page too (D31).
+            // The caption's bell works over the page too (D31).
             let (_, up) = scene.press(&mut store, &mut text, centre(layout.inbox));
             assert!(up.inbox_clicked && !up.pane_toggle, "page {page_open}");
             assert!(up.tab_events.is_empty() && up.tab_context.is_none());
@@ -3370,6 +3429,7 @@ mod tests {
         let layout = Layout::for_view(
             Rect::new(0.0, 0.0, 1040.0, 660.0),
             false,
+            false,
             PaneShell::pane(MACOS_CHROME).view,
         );
         let bar = Layout::new(Rect::new(0.0, 0.0, 1040.0, 660.0));
@@ -3417,7 +3477,7 @@ mod tests {
         for width in [200, 248, 420] {
             let win = Rect::new(0.0, 0.0, 1040.0, 660.0);
             let view = pane::resolve(true, width, win.w, MACOS_CHROME);
-            let card = Layout::for_view(win, false, view).card;
+            let card = Layout::for_view(win, false, false, view).card;
             let pts = card_cue::outline(card);
             assert!(pts.len() > 8, "{}", pts.len());
             let ends = |axis: usize| {
@@ -3481,53 +3541,143 @@ mod tests {
         }
     }
 
-    /// From the pane's footer the inbox list opens upward, left edges aligned, over the terminal.
+    /// From the pane's caption the inbox list opens downward, left edges aligned, over the
+    /// terminal, with the picker arrow (which moves the bell) and without, anchored to the layout
+    /// the frame itself drew with (`ShellOut::layout`).
     #[test]
-    fn the_inbox_list_opens_upward_from_the_panes_footer() {
-        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+    fn the_inbox_list_opens_downward_from_the_panes_caption() {
+        let win = Rect::new(0.0, 0.0, 1040.0, 660.0);
+        let mut places = Vec::new();
+        for arrow in [false, true] {
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let scene = PaneShell {
+                arrow,
+                ..PaneShell::pane(MACOS_CHROME)
+            };
+            let layout = scene.run(&mut store, &mut text, vec![]).layout;
+            assert_eq!(layout, Layout::for_view(win, true, arrow, scene.view));
+            let input = RawInput {
+                size: (1040.0, 660.0),
+                scale: 1.0,
+                time: Duration::ZERO,
+                focused: true,
+                events: vec![],
+            };
+            let (strings, shortcuts) = (StringTable::default(), Shortcuts::default());
+            let config = FrameConfig {
+                theme: THEME,
+                tier: MotionTier::Off,
+                busy_cadence: Cadence::BUSY,
+                strings: &strings,
+                arg_format: &DisplayFormat,
+                keymap: keymap(),
+                shortcuts: &shortcuts,
+            };
+            let rows = some_rows(3);
+            let rows: Vec<_> = rows.iter().map(RowText::row).collect();
+            let mut ui = Ui::begin(&mut store, &input, config, &mut text);
+            let list = draw_inbox(
+                &mut ui,
+                &layout,
+                &InboxList {
+                    name: "Notifications",
+                    title: "Notifications",
+                    clear_all: "Clear all",
+                    rows: &rows,
+                },
+            );
+            let _ = ui.finish();
+            assert_eq!(list.rect.x, layout.inbox.x, "{arrow}");
+            assert_eq!(list.rect.y - layout.inbox.bottom(), INBOX_GAP, "{arrow}");
+            assert!(
+                list.rect.right() > layout.card.x,
+                "over the terminal column"
+            );
+            assert!(list.rect.bottom() <= win.bottom());
+            places.push(list.rect.x);
+        }
+        // The arrow moved the bell and the list with it.
+        assert_eq!(
+            places[0] - places[1],
+            lune_ui::widgets::split_button::ARROW_WIDTH
+        );
+    }
+
+    /// The caption's empty part, between its label and the bell, reaches no row and drags no
+    /// window (D5); a row's place right under it is a row's.
+    #[test]
+    fn the_captions_empty_part_is_inert() {
+        for arrow in [false, true] {
+            let scene = PaneShell {
+                arrow,
+                list: Some(TWO_ROWS),
+                ..PaneShell::pane(MACOS_CHROME)
+            };
+            let layout =
+                Layout::for_view(Rect::new(0.0, 0.0, 1040.0, 660.0), true, arrow, scene.view);
+            let pane = layout.pane.expect("pane");
+            for x in [pane.label.right() + 1.0, pane.bell.x - 1.0] {
+                let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+                let (down, up) = scene.press(&mut store, &mut text, (x, pane.caption.y + 14.0));
+                assert!(
+                    down.pane_events.is_empty() && up.pane_events.is_empty(),
+                    "{x}"
+                );
+                assert!(down.commands.is_empty() && up.commands.is_empty(), "{x}");
+                assert!(!up.pane_toggle && !up.inbox_clicked && up.overflow.is_none());
+            }
+            // A press where the first row stands, just under the caption, is the row's.
+            let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+            let (down, _) = scene.press(&mut store, &mut text, (100.0, pane.list.y + 16.0));
+            assert_eq!(down.pane_events, [PaneEvent::Activate(7)]);
+        }
+    }
+
+    /// Tab from the hide button visits `⋯`, the bell and the New Tab button, in that order (D7:
+    /// the New Tab button is registered before the list).
+    #[test]
+    fn tab_visits_the_captions_buttons_before_the_list() {
+        let tab = |pressed| Event::Key {
+            key: lune_ui::input::Key::Named(NamedKey::Tab),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        };
         let layout = Layout::for_view(
             Rect::new(0.0, 0.0, 1040.0, 660.0),
             true,
+            false,
             PaneShell::pane(MACOS_CHROME).view,
         );
-        let input = RawInput {
-            size: (1040.0, 660.0),
-            scale: 1.0,
-            time: Duration::ZERO,
-            focused: true,
-            events: vec![],
+        let pane = layout.pane.expect("pane");
+        let scene = PaneShell {
+            list: Some(TWO_ROWS),
+            ..PaneShell::pane(MACOS_CHROME)
         };
-        let (strings, shortcuts) = (StringTable::default(), Shortcuts::default());
-        let config = FrameConfig {
-            theme: THEME,
-            tier: MotionTier::Off,
-            busy_cadence: Cadence::BUSY,
-            strings: &strings,
-            arg_format: &DisplayFormat,
-            keymap: keymap(),
-            shortcuts: &shortcuts,
-        };
-        let rows = some_rows(3);
-        let rows: Vec<_> = rows.iter().map(RowText::row).collect();
-        let mut ui = Ui::begin(&mut store, &input, config, &mut text);
-        let list = draw_inbox(
-            &mut ui,
-            &layout,
-            &InboxList {
-                name: "Notifications",
-                title: "Notifications",
-                clear_all: "Clear all",
-                rows: &rows,
-            },
+        let (mut store, mut text) = (UiStore::default(), fonts::bundled_text_cache());
+        scene.run(&mut store, &mut text, vec![]);
+        let mut focused = Vec::new();
+        for _ in 0..5 {
+            scene.run(&mut store, &mut text, vec![tab(true)]);
+            let (_, output) = scene.frame_output(&mut store, &mut text, vec![tab(false)]);
+            let nodes = output.tree.nodes;
+            let on: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.states.contains(State::Focused))
+                .map(|n| n.bounds)
+                .collect();
+            assert_eq!(on.len(), 1, "{on:?}");
+            focused.push(on[0]);
+        }
+        let hide = pane::hide_button(&pane, MACOS_CHROME);
+        assert_eq!(
+            &focused[..4],
+            &[hide, pane.menu, pane.bell, pane.new_tab],
+            "{focused:?}"
         );
-        let _ = ui.finish();
-        assert_eq!(list.rect.x, layout.inbox.x);
-        assert_eq!(layout.inbox.y - list.rect.bottom(), INBOX_GAP);
-        assert!(
-            list.rect.right() > layout.card.x,
-            "over the terminal column"
-        );
-        assert!(list.rect.y >= 0.0);
+        // The rows are drag regions, not tab stops (as before this change), so the New Tab button
+        // is the last stop before the wrap.
+        assert_eq!(focused[4], hide);
     }
 
     /// The strip's header: a press on empty space drags the window, a press on a tab activates it
