@@ -168,6 +168,7 @@
     "menu.copyCwd": "Copy Working Directory",
     "menu.showSidePane": "Show Side Pane",
     "menu.hideSidePane": "Hide Side Pane",
+    "pane.tabs": "TABS",
     "menu.settings": "Settings…",
     "menu.about": "About Luneterm",
     "menu.copy": "Copy",

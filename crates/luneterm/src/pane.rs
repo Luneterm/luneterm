@@ -1,9 +1,9 @@
 //! The side pane (plan D20-D22, D26-D35): which of the two views a window shows, the pane's
-//! rects, the bar view's show button, the pane's own controls (the hide button, the divider of
-//! the footer, its New Tab button and the width drag at its right edge) and the tab list: loose
-//! tabs and group cards, scrolling between the header and the footer, with its drag reorder
-//! (D24): a tab's row, or a whole card by its header, dropped in a gap of the list. The window's
-//! drag regions, the footer's bell and `⋯` buttons and the terminal card, with its outline and
+//! rects, the bar view's show button, the pane's own controls (the hide button, the caption's
+//! TABS label and New Tab button, and the width drag at its right edge) and the tab list: loose
+//! tabs and group cards, scrolling from under the caption to the pane's bottom, with its drag
+//! reorder (D24): a tab's row, or a whole card by its header, dropped in a gap of the list. The
+//! window's drag regions, the caption's bell and `⋯` buttons and the terminal card, with its outline and
 //! running-command cue, are the shell's ([`crate::shell`]). A tab's progress report shines over
 //! its title. A tab in a profile carries the profile's mark before its title.
 
@@ -42,12 +42,13 @@ use crate::tabs::{TabId, TabSet};
 pub const CARD_MIN_WIDTH: f32 = 480.0;
 /// The pane's content inset, left and right.
 pub const PAD: f32 = 8.0;
-/// How far inside the content the footer's divider and buttons start.
-pub const FOOTER_INSET: f32 = 4.0;
-/// The gap between the footer's divider and its buttons.
-pub const FOOTER_GAP: f32 = 8.0;
-/// The New Tab button ends this far short of the footer's right-hand buttons.
-const NEW_TAB_CLEAR: f32 = 8.0;
+/// The caption row's height, under the title band.
+pub const CAPTION_HEIGHT: f32 = 28.0;
+/// How far inside the content the caption's label and buttons start.
+pub const CAPTION_INSET: f32 = 4.0;
+/// The extra space after each glyph of the caption's label, logical px (about 0.055 em at 11 px;
+/// the toolkit's text style has no tracking, so the label is placed glyph by glyph).
+const LABEL_TRACKING: f32 = 0.6;
 /// The width of the zone at the pane's right edge that drags its width.
 pub const EDGE_ZONE: f32 = 6.0;
 /// The codicon `layout-sidebar-left`: the hide button, the show button and their menu row.
@@ -98,79 +99,84 @@ pub struct PaneRects {
     /// The title area at its top: the traffic lights' room and the hide button. A press on its
     /// empty part drags the window.
     pub header: Rect,
-    /// The tab list's area, between the header and the footer.
+    /// The caption row under the header: the whole pane's width.
+    pub caption: Rect,
+    /// The caption's label place: from the left inset to short of the bell's place.
+    pub label: Rect,
+    /// The tab list's area, from under the caption to the pane's bottom.
     pub list: Rect,
-    /// The footer's 1 px divider.
-    pub divider: Rect,
-    /// The footer, from the divider to the window's bottom.
-    pub footer: Rect,
-    /// The bell's place at the footer's right, left of `⋯`.
+    /// The bell's place in the caption, left of `⋯`.
     pub bell: Rect,
-    /// The `⋯` button's place at the footer's right end.
+    /// The `⋯` button's place in the caption, left of New Tab.
     pub menu: Rect,
+    /// The New Tab split button's place at the caption's right end: 24 wide, plus the arrow's
+    /// width while a profile exists.
+    pub new_tab: Rect,
     /// The zone at the right edge that drags the width.
     pub edge: Rect,
 }
 
 impl PaneRects {
-    /// The rects of a pane `width` wide at the left of `window`.
-    pub fn new(window: Rect, width: f32) -> PaneRects {
+    /// The rects of a pane `width` wide at the left of `window`. `new_tab_arrow` is whether the
+    /// New Tab button has its picker arrow (a profile exists): the three buttons pack right to
+    /// left from the caption's right inset, so the arrow moves `⋯` and the bell left.
+    pub fn new(window: Rect, width: f32, new_tab_arrow: bool) -> PaneRects {
         let rect = Rect::new(window.x, window.y, width.min(window.w).max(0.0), window.h);
         let header = Rect::new(rect.x, rect.y, rect.w, TITLE_BAND.min(rect.h));
-        // The buttons stand on the card's bottom line.
-        let button_y = rect.bottom() - CARD_MARGIN - OVERFLOW_SIZE;
-        let divider_y = button_y - FOOTER_GAP - 1.0;
-        let inset = PAD + FOOTER_INSET;
+        let caption = Rect::new(
+            rect.x,
+            header.bottom(),
+            rect.w,
+            CAPTION_HEIGHT.min((rect.bottom() - header.bottom()).max(0.0)),
+        );
+        // The buttons are centred in the caption row.
+        let button_y = caption.y + (caption.h - OVERFLOW_SIZE) / 2.0;
+        let new_tab_w = OVERFLOW_SIZE
+            + if new_tab_arrow {
+                split_button::ARROW_WIDTH
+            } else {
+                0.0
+            };
+        let new_tab = Rect::new(
+            rect.right() - PAD - CAPTION_INSET - new_tab_w,
+            button_y,
+            new_tab_w,
+            OVERFLOW_SIZE,
+        );
         let menu = Rect::new(
-            rect.right() - inset - OVERFLOW_SIZE,
+            new_tab.x - INBOX_GAP - OVERFLOW_SIZE,
             button_y,
             OVERFLOW_SIZE,
             OVERFLOW_SIZE,
         );
+        let bell = Rect::new(
+            menu.x - INBOX_GAP - OVERFLOW_SIZE,
+            button_y,
+            OVERFLOW_SIZE,
+            OVERFLOW_SIZE,
+        );
+        let label_x = rect.x + PAD + CAPTION_INSET;
         PaneRects {
             rect,
             header,
+            caption,
+            label: Rect::new(
+                label_x,
+                caption.y,
+                (bell.x - INBOX_GAP - label_x).max(0.0),
+                caption.h,
+            ),
             list: Rect::new(
                 rect.x + PAD,
-                header.bottom(),
+                caption.bottom(),
                 (rect.w - 2.0 * PAD).max(0.0),
-                (divider_y - header.bottom()).max(0.0),
+                (rect.bottom() - caption.bottom()).max(0.0),
             ),
-            divider: Rect::new(
-                rect.x + inset,
-                divider_y,
-                (rect.w - 2.0 * inset).max(0.0),
-                1.0,
-            ),
-            footer: Rect::new(
-                rect.x,
-                divider_y,
-                rect.w,
-                (rect.bottom() - divider_y).max(0.0),
-            ),
-            bell: Rect::new(
-                menu.x - INBOX_GAP - OVERFLOW_SIZE,
-                button_y,
-                OVERFLOW_SIZE,
-                OVERFLOW_SIZE,
-            ),
+            bell,
             menu,
+            new_tab,
             edge: Rect::new(rect.right() - EDGE_ZONE, rect.y, EDGE_ZONE, rect.h),
         }
-    }
-
-    /// The room of the footer's New Tab button (D22', D28'): from the footer's left to short of
-    /// the bell, or of `⋯` while there is no bell. The button is as wide as its content, up to
-    /// this.
-    pub fn new_tab_room(&self, bell_shown: bool) -> Rect {
-        let next = if bell_shown { self.bell } else { self.menu };
-        let left = self.divider.x;
-        Rect::new(
-            left,
-            self.menu.y,
-            (next.x - NEW_TAB_CLEAR - left).max(0.0),
-            self.menu.h,
-        )
     }
 }
 
@@ -280,10 +286,33 @@ pub fn drag_step(
     }
 }
 
-/// The pane's own paint under its controls: the footer's divider. The pane has no layer of its own
-/// (D33): the window's panel is behind it.
-pub fn paint<H: Copy + PartialEq>(p: &mut Painter<'_, H>, rects: &PaneRects, theme: &Theme) {
-    p.fill(rects.divider, 0.0, theme.border);
+/// The pane's own paint under its controls: the caption's `label` ("TABS"), 11 px medium in the
+/// muted ink, each glyph placed [`LABEL_TRACKING`] after the previous one (the toolkit's text
+/// style has no tracking, so kerning inside the word is lost), clipped to the label's place and
+/// vertically centred in the caption. It adds no node: the buttons beside it are the caption's
+/// controls. The pane has no layer of its own (D33): the window's panel is behind it.
+pub fn paint<H: Copy + PartialEq>(
+    p: &mut Painter<'_, H>,
+    rects: &PaneRects,
+    theme: &Theme,
+    label: &str,
+) {
+    if rects.label.w <= 0.0 {
+        return;
+    }
+    let style = Style::ui(theme.font_s, theme.fg_muted).medium();
+    p.push_clip(rects.label);
+    let mut x = rects.label.x;
+    for glyph in label.chars() {
+        let spec = Spec::plain(glyph.to_string(), style);
+        let (w, _) = p.text_in(
+            &spec,
+            Rect::new(x, rects.caption.y, 0.0, rects.caption.h),
+            0.0,
+        );
+        x += w + LABEL_TRACKING;
+    }
+    p.pop_clip();
 }
 
 /// What the pane's controls asked in a frame.
@@ -608,10 +637,10 @@ pub enum PaneEvent {
     ToggleGroup(GroupId),
     /// A card's `+`.
     NewTabIn(GroupId),
-    /// The footer's New Tab button: a tab in no group, at the end.
+    /// The caption's New Tab button: a tab in no group, at the end.
     NewTab,
-    /// The footer's button asked for the New Tab picker, to open upward from this rect: its arrow,
-    /// or for a secondary click the whole button.
+    /// The caption's button asked for the New Tab picker, to open downward from this rect: its
+    /// arrow, or for a secondary click the whole button.
     ProfileMenu(Rect),
     /// A secondary click on a card's `+` asked for the picker for that group, to open at `at`.
     GroupProfileMenu { id: GroupId, at: (f32, f32) },
@@ -989,7 +1018,7 @@ fn auto_scroll(ui: &mut Ui<'_>, live: &mut LiveDrag, rects: &PaneRects, view: Re
 }
 
 /// The slot under a drag's pointer: none outside the pane. Above or below the list (the header,
-/// the footer) it is the slot at that edge of what shows.
+/// the caption) it is the slot at that edge of what shows.
 fn target(
     ui: &Ui<'_>,
     rects: &PaneRects,
@@ -1130,7 +1159,7 @@ fn viewport(rects: &PaneRects) -> Rect {
     )
 }
 
-/// Draws the list between the pane's header and footer, scrolled vertically (D32), and returns
+/// Draws the list from under the pane's caption to its bottom, scrolled vertically (D32), and returns
 /// what the user asked of it. A drag of a row or a card (D24) leaves it in place, dimmed, and
 /// draws a copy at the pointer; Escape, the window losing the keyboard or a release outside the
 /// pane ends it with nothing moved. With `group_picker` (a profile exists) a secondary click on a
@@ -1655,46 +1684,40 @@ fn header(
     }
 }
 
-/// What the footer's New Tab button asked.
+/// What the caption's New Tab button asked.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct NewTabOut {
     /// The main part was activated: a plain new tab.
     pub clicked: bool,
-    /// The picker was asked for, to open upward from this rect: the arrow was activated, or either
-    /// part got a secondary click (then the whole button's rect).
+    /// The picker was asked for, to open downward from this rect: the arrow was activated, or
+    /// either part got a secondary click (then the whole button's rect).
     pub menu: Option<Rect>,
 }
 
-/// The footer's New Tab button (D22', D28'): the toolkit's split button, joined, a `+` and its
-/// label with no outline, as wide as that needs up to [`PaneRects::new_tab_room`] (the label
-/// elided there), on the line of the footer's other buttons; no shortcut hint. With `arrow` (a
-/// profile exists) it has the arrow that opens the New Tab picker upward. `bell_shown` is whether
-/// the bell takes room beside it. A drag of the list captures the pointer, so nothing here hovers
-/// during one.
+/// The caption's New Tab button (D22', D28'): the toolkit's split button, joined, an icon-only
+/// `+` with no outline and no shortcut hint, at [`PaneRects::new_tab`] (its width follows `arrow`:
+/// the rects were made with the same answer). With `arrow` (a profile exists) it has the arrow
+/// that opens the New Tab picker downward. A drag of the list captures the pointer, so nothing
+/// here hovers during one.
 pub fn new_tab_button(
     ui: &mut Ui<'_>,
     rects: &PaneRects,
-    bell_shown: bool,
     arrow: Option<NewTabArrow<'_>>,
 ) -> NewTabOut {
-    let room = rects.new_tab_room(bell_shown);
-    if room.w <= 0.0 {
+    let rect = rects.new_tab;
+    if rect.w <= 0.0 {
         return NewTabOut::default();
     }
     let theme = *ui.theme();
     let name = ui.tr("menu.newTab");
-    let mut button = SplitButton::labelled(name)
-        .with_glyph(icon::ADD)
+    let mut button = SplitButton::icon(icon::ADD, name)
+        .with_glyph_size(16.0)
         .with_color(theme.fg_muted)
         .with_gap(0.0)
-        .with_opens_up(true);
+        .with_opens_up(false);
     if let Some(arrow) = arrow {
         button = button.with_menu(arrow.name).with_open(arrow.open);
     }
-    let width = split_button::width(ui.painter(), &button, room.h)
-        .ceil()
-        .min(room.w);
-    let rect = Rect::new(room.x, room.y, width, room.h);
     let out = ui.split_button("pane-new-tab", rect, &button);
     let secondary =
         out.main.secondary_clicked || out.arrow.as_ref().is_some_and(|a| a.secondary_clicked);
@@ -1753,29 +1776,72 @@ mod tests {
     }
 
     #[test]
-    fn the_pane_rects_follow_d26_and_the_directors_footer() {
-        let r = PaneRects::new(WINDOW, 248.0);
+    fn the_pane_rects_follow_d26_and_the_caption_row() {
+        let r = PaneRects::new(WINDOW, 248.0, true);
         assert_eq!(r.rect, Rect::new(0.0, 0.0, 248.0, 660.0));
         assert_eq!(r.header, Rect::new(0.0, 0.0, 248.0, 34.0));
         assert_eq!(r.edge, Rect::new(242.0, 0.0, 6.0, 660.0));
-        // Footer buttons end on the card's bottom line (660 - 10), the divider 8 above them: the
-        // bell 4 left of `⋯`, New Tab from the footer's left to 8 short of the next button.
-        assert_eq!(r.bell, Rect::new(184.0, 626.0, 24.0, 24.0));
-        assert_eq!(r.menu, Rect::new(212.0, 626.0, 24.0, 24.0));
-        assert_eq!(r.new_tab_room(true), Rect::new(12.0, 626.0, 164.0, 24.0));
-        assert_eq!(r.new_tab_room(false), Rect::new(12.0, 626.0, 192.0, 24.0));
-        assert_eq!(r.divider, Rect::new(12.0, 617.0, 224.0, 1.0));
-        assert_eq!(r.footer, Rect::new(0.0, 617.0, 248.0, 43.0));
-        assert_eq!(r.list, Rect::new(8.0, 34.0, 232.0, 583.0));
-        // No control overlaps the edge zone.
-        for c in [
-            r.bell,
-            r.menu,
-            r.list,
-            r.new_tab_room(false),
-            hide_button(&r, MACOS_CHROME),
-        ] {
-            assert!(c.right() <= r.edge.x, "{c:?}");
+        // The caption row under the header, its buttons packed right to left from 12 px inside
+        // the pane's right edge: New Tab (with its arrow), `⋯`, the bell, 4 px apart.
+        assert_eq!(r.caption, Rect::new(0.0, 34.0, 248.0, 28.0));
+        assert_eq!(r.new_tab, Rect::new(196.0, 36.0, 40.0, 24.0));
+        assert_eq!(r.menu, Rect::new(168.0, 36.0, 24.0, 24.0));
+        assert_eq!(r.bell, Rect::new(140.0, 36.0, 24.0, 24.0));
+        assert_eq!(r.list, Rect::new(8.0, 62.0, 232.0, 598.0));
+        // Without a profile there is no arrow: the buttons stand 16 px further right.
+        let r = PaneRects::new(WINDOW, 248.0, false);
+        assert_eq!(r.new_tab, Rect::new(212.0, 36.0, 24.0, 24.0));
+        assert_eq!(r.menu, Rect::new(184.0, 36.0, 24.0, 24.0));
+        assert_eq!(r.bell, Rect::new(156.0, 36.0, 24.0, 24.0));
+        assert_eq!(r.list, Rect::new(8.0, 62.0, 232.0, 598.0));
+        // A window shorter than the header and the caption: no negative size.
+        for h in [0.0, 20.0, 34.0, 50.0, 61.0, 62.0] {
+            let r = PaneRects::new(Rect::new(0.0, 0.0, 1040.0, h), 248.0, true);
+            for c in [r.header, r.caption, r.list, r.label, r.edge] {
+                assert!(c.w >= 0.0 && c.h >= 0.0, "{h}: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_caption_row_keeps_its_relations_at_every_width() {
+        for width in [200.0, 248.0, 420.0] {
+            for arrow in [true, false] {
+                let r = PaneRects::new(WINDOW, width, arrow);
+                let tag = format!("{width} {arrow}");
+                assert_eq!(
+                    r.new_tab.right(),
+                    r.rect.right() - PAD - CAPTION_INSET,
+                    "{tag}"
+                );
+                assert_eq!(r.new_tab.x - r.menu.right(), INBOX_GAP, "{tag}");
+                assert_eq!(r.menu.x - r.bell.right(), INBOX_GAP, "{tag}");
+                let want = OVERFLOW_SIZE
+                    + if arrow {
+                        split_button::ARROW_WIDTH
+                    } else {
+                        0.0
+                    };
+                assert_eq!(r.new_tab.w, want, "{tag}");
+                assert_eq!(r.list.y, r.caption.bottom(), "{tag}");
+                assert_eq!(r.list.bottom(), r.rect.bottom(), "{tag}");
+                assert!(r.label.x >= r.rect.x + PAD, "{tag}: {:?}", r.label);
+                assert!(r.label.right() <= r.bell.x, "{tag}: {:?}", r.label);
+                // The buttons and the label stand inside the caption; none reaches the edge zone.
+                for c in [r.new_tab, r.menu, r.bell, r.label] {
+                    assert!(
+                        c.x >= r.caption.x
+                            && c.right() <= r.caption.right()
+                            && c.y >= r.caption.y
+                            && c.bottom() <= r.caption.bottom(),
+                        "{tag}: {c:?}"
+                    );
+                    assert!(c.right() <= r.edge.x, "{tag}: {c:?}");
+                }
+                for c in [r.list, hide_button(&r, MACOS_CHROME)] {
+                    assert!(c.right() <= r.edge.x, "{tag}: {c:?}");
+                }
+            }
         }
     }
 
@@ -1783,7 +1849,7 @@ mod tests {
     fn the_title_buttons_sit_on_the_lights_line_or_the_caption_buttons() {
         // The hide button takes the show button's place at every width, inside the header.
         for width in [200.0, 248.0, 420.0] {
-            let r = PaneRects::new(WINDOW, width);
+            let r = PaneRects::new(WINDOW, width, false);
             for chrome in [MACOS_CHROME, WINDOWS_CHROME, LINUX_CHROME] {
                 let hide = hide_button(&r, chrome);
                 assert_eq!(hide, show_button(WINDOW, chrome));
@@ -2095,20 +2161,22 @@ mod tests {
         let infra = set.group_named("infra").expect("group");
         set.set_collapsed(infra, true);
         let built = rows(&set, &strip);
-        let area = PaneRects::new(WINDOW, 248.0).list;
+        let area = PaneRects::new(WINDOW, 248.0, false).list;
         let l = layout_list(&built, area);
         // The loose row: inside the list by the block's padding.
-        assert_eq!(l.rows[0], Rect::new(12.0, 34.0, 224.0, 32.0));
+        let top = area.y;
+        assert_eq!(top, 62.0);
+        assert_eq!(l.rows[0], Rect::new(12.0, top, 224.0, 32.0));
         // The expanded card: padding 3, header 30, three rows of 32 each after a 1 px gap.
-        assert_eq!(l.cards[0].1, Rect::new(8.0, 72.0, 232.0, 135.0));
-        assert_eq!(l.rows[1], Rect::new(11.0, 75.0, 226.0, 30.0));
-        assert_eq!(l.rows[2], Rect::new(11.0, 106.0, 226.0, 32.0));
-        assert_eq!(l.rows[3].y, 139.0);
+        assert_eq!(l.cards[0].1, Rect::new(8.0, top + 38.0, 232.0, 135.0));
+        assert_eq!(l.rows[1], Rect::new(11.0, top + 41.0, 226.0, 30.0));
+        assert_eq!(l.rows[2], Rect::new(11.0, top + 72.0, 226.0, 32.0));
+        assert_eq!(l.rows[3].y, top + 105.0);
         assert_eq!(l.rows[4].bottom(), l.cards[0].1.bottom() - CARD_PAD);
         // The collapsed card: its header alone.
-        assert_eq!(l.cards[1].1, Rect::new(8.0, 213.0, 232.0, 36.0));
+        assert_eq!(l.cards[1].1, Rect::new(8.0, top + 179.0, 232.0, 36.0));
         // The last block, and the 6 under it.
-        assert_eq!(l.height, 255.0 - 34.0);
+        assert_eq!(l.height, 221.0);
         assert_eq!(l.rows.len(), built.len());
         // No rows: nothing.
         let empty = layout_list(&[], area);
@@ -2123,7 +2191,7 @@ mod tests {
         let (set, strip) = tabs(MOCK);
         let built = rows(&set, &strip);
         for width in [200.0, 248.0, 420.0] {
-            let l = layout_list(&built, PaneRects::new(WINDOW, width).list);
+            let l = layout_list(&built, PaneRects::new(WINDOW, width, false).list);
             let mut seen = (0, 0);
             for (row, rect) in built.iter().zip(&l.rows) {
                 let PaneRow::Tab(tab) = row else {
@@ -2206,7 +2274,7 @@ mod tests {
         let (set, strip) = tabs(MOCK);
         let built = rows(&set, &strip);
         for width in [200.0, 248.0, 420.0] {
-            let l = layout_list(&built, PaneRects::new(WINDOW, width).list);
+            let l = layout_list(&built, PaneRects::new(WINDOW, width, false).list);
             for (row, rect) in built.iter().zip(&l.rows) {
                 let PaneRow::Tab(tab) = row else {
                     continue;
@@ -2280,7 +2348,7 @@ mod tests {
         let was = node(&nodes, Role::Tab, "server").description.clone();
 
         let (_, nodes) = h.frame(&marked, vec![]);
-        let layout = list_layout(&marked, &PaneRects::new(WINDOW, 248.0));
+        let layout = list_layout(&marked, &PaneRects::new(WINDOW, 248.0, false));
         let want: Vec<([f32; 4], f32)> = marked
             .iter()
             .zip(&layout.rows)
@@ -2309,7 +2377,7 @@ mod tests {
         let mut list = rows(&set, &strip);
         let logs = strip[2].id;
         set_profiles(&mut list, |id| (id == logs).then_some(WORK));
-        let layout = list_layout(&list, &PaneRects::new(WINDOW, 248.0));
+        let layout = list_layout(&list, &PaneRects::new(WINDOW, 248.0, false));
         let at = list
             .iter()
             .position(|r| matches!(r, PaneRow::Tab(t) if t.id == logs))
@@ -2385,7 +2453,7 @@ mod tests {
                 keymap: keymap(),
                 shortcuts: &shortcuts,
             };
-            let rects = PaneRects::new(WINDOW, 248.0);
+            let rects = PaneRects::new(WINDOW, 248.0, false);
             let view = PaneList {
                 rows,
                 look: LookTheme::Luneterm,
@@ -2398,17 +2466,11 @@ mod tests {
             (out, frame.tree.nodes)
         }
 
-        /// The footer's New Tab button alone in the same window: the frame's semantic nodes. Its
-        /// plain press is the shell's tests'.
-        fn footer(&mut self, rects: &PaneRects, bell: bool) -> Vec<Node> {
-            self.footer_frame(rects, bell, None, vec![]).1
-        }
-
-        /// One frame of the footer's button with `arrow` and `events`.
-        fn footer_frame(
+        /// One frame of the caption's New Tab button with `arrow` and `events`: the frame's semantic
+        /// nodes. Its plain press is the shell's tests'.
+        fn caption_frame(
             &mut self,
             rects: &PaneRects,
-            bell: bool,
             arrow: Option<NewTabArrow<'_>>,
             events: Vec<Event>,
         ) -> (NewTabOut, Vec<Node>) {
@@ -2432,22 +2494,22 @@ mod tests {
                 shortcuts: &shortcuts,
             };
             let mut ui = Ui::begin(&mut self.store, &input, config, &mut self.text);
-            let out = new_tab_button(&mut ui, rects, bell, arrow);
+            let out = new_tab_button(&mut ui, rects, arrow);
             let (_, frame) = ui.finish();
             (out, frame.tree.nodes)
         }
 
-        /// A press and release of `which` at `at` on the footer's button: what each of the two
+        /// A press and release of `which` at `at` on the caption's button: what each of the two
         /// frames reported.
-        fn footer_click(
+        fn caption_click(
             &mut self,
             rects: &PaneRects,
             arrow: Option<NewTabArrow<'_>>,
             at: (f32, f32),
             which: PointerButton,
         ) -> [NewTabOut; 2] {
-            self.footer_frame(rects, false, arrow, vec![]);
-            self.footer_frame(rects, false, arrow, vec![Event::PointerMoved { pos: at }]);
+            self.caption_frame(rects, arrow, vec![]);
+            self.caption_frame(rects, arrow, vec![Event::PointerMoved { pos: at }]);
             [true, false].map(|pressed| {
                 let press = Event::PointerButton {
                     pos: at,
@@ -2455,7 +2517,7 @@ mod tests {
                     pressed,
                     modifiers: Modifiers::default(),
                 };
-                self.footer_frame(rects, false, arrow, vec![press]).0
+                self.caption_frame(rects, arrow, vec![press]).0
             })
         }
 
@@ -2496,7 +2558,7 @@ mod tests {
     fn a_row_activates_on_the_press_once_and_its_close_button_closes() {
         let (set, strip) = tabs(MOCK);
         let rows = rows(&set, &strip);
-        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0).list);
+        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0, false).list);
         let logs = strip[2].id;
         let row = layout.rows[3];
         let mut h = Harness::new();
@@ -2516,7 +2578,7 @@ mod tests {
     fn a_secondary_press_on_a_row_or_its_close_button_asks_for_the_tab_menu_there() {
         let (set, strip) = tabs(MOCK);
         let rows = rows(&set, &strip);
-        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0).list);
+        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0, false).list);
         let row = layout.rows[3];
         for at in [
             (row.x + 60.0, row.y + 16.0),
@@ -2533,7 +2595,7 @@ mod tests {
     fn a_header_toggles_on_the_click_its_plus_adds_and_its_menu_is_the_groups() {
         let (set, strip) = tabs(MOCK);
         let rows = rows(&set, &strip);
-        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0).list);
+        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0, false).list);
         let api = set.group_named("api").expect("group");
         let header = layout.rows[1];
         let name = (header.x + 80.0, header.y + 15.0);
@@ -2561,7 +2623,7 @@ mod tests {
     fn with_a_profile_a_cards_plus_right_click_asks_for_the_picker_and_the_rest_is_unchanged() {
         let (set, strip) = tabs(MOCK);
         let rows = rows(&set, &strip);
-        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0).list);
+        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0, false).list);
         let api = set.group_named("api").expect("group");
         let header = layout.rows[1];
         let name = (header.x + 80.0, header.y + 15.0);
@@ -2597,26 +2659,31 @@ mod tests {
     }
 
     #[test]
-    fn the_footers_arrow_is_there_with_a_profile_only_and_asks_for_the_picker() {
-        let rects = PaneRects::new(WINDOW, 248.0);
+    fn the_captions_arrow_is_there_with_a_profile_only_and_asks_for_the_picker() {
         let arrow = Some(NewTabArrow {
             name: "New Tab in Profile",
             open: false,
         });
         // Without a profile: the one button, and no arrow node.
-        let (_, nodes) = Harness::new().footer_frame(&rects, false, None, vec![]);
+        let bare = PaneRects::new(WINDOW, 248.0, false);
+        let (_, nodes) = Harness::new().caption_frame(&bare, None, vec![]);
         assert!(!nodes.iter().any(|n| n.name == "New Tab in Profile"));
         let plain = node(&nodes, Role::Button, "New Tab").bounds;
-        // With one: the arrow follows the button's main part, 16 wide, joined to it.
-        let (_, nodes) = Harness::new().footer_frame(&rects, false, arrow, vec![]);
+        assert_eq!(plain, bare.new_tab);
+        // With one: the arrow follows the button's main part, 16 wide, joined to it; the main part
+        // is where it stood, the whole button ends at the caption's right inset.
+        let rects = PaneRects::new(WINDOW, 248.0, true);
+        let (_, nodes) = Harness::new().caption_frame(&rects, arrow, vec![]);
         let main = node(&nodes, Role::Button, "New Tab").bounds;
         let part = node(&nodes, Role::Button, "New Tab in Profile").bounds;
-        assert_eq!((main, part.x, part.w), (plain, main.right(), 16.0));
+        assert_eq!(main, Rect::new(rects.new_tab.x, 36.0, 24.0, 24.0));
+        assert_eq!((part.x, part.w), (main.right(), 16.0));
+        assert_eq!(part.right(), rects.new_tab.right());
         assert_eq!((part.y, part.h), (main.y, main.h));
         let whole = Rect::new(main.x, main.y, main.w + part.w, main.h);
         // The main part's click is a plain new tab and no picker.
         let [down, up] =
-            Harness::new().footer_click(&rects, arrow, middle(main), PointerButton::Primary);
+            Harness::new().caption_click(&rects, arrow, middle(main), PointerButton::Primary);
         assert_eq!(
             (down, up),
             (
@@ -2629,7 +2696,7 @@ mod tests {
         );
         // The arrow's click asks for the picker at the arrow and opens no tab.
         let [_, up] =
-            Harness::new().footer_click(&rects, arrow, middle(part), PointerButton::Primary);
+            Harness::new().caption_click(&rects, arrow, middle(part), PointerButton::Primary);
         assert_eq!(
             up,
             NewTabOut {
@@ -2640,14 +2707,14 @@ mod tests {
         // A secondary click on either part asks for the picker at the whole button.
         for at in [middle(main), middle(part)] {
             let [down, up] =
-                Harness::new().footer_click(&rects, arrow, at, PointerButton::Secondary);
+                Harness::new().caption_click(&rects, arrow, at, PointerButton::Secondary);
             let asked: Vec<_> = [down, up].iter().filter_map(|o| o.menu).collect();
             assert_eq!(asked, [whole], "{at:?}");
             assert!(!down.clicked && !up.clicked);
         }
         // Without a profile the button still opens the picker on a secondary click.
         let [down, up] =
-            Harness::new().footer_click(&rects, None, middle(plain), PointerButton::Secondary);
+            Harness::new().caption_click(&bare, None, middle(plain), PointerButton::Secondary);
         let asked: Vec<_> = [down, up].iter().filter_map(|o| o.menu).collect();
         assert_eq!(asked, [plain]);
     }
@@ -2656,7 +2723,7 @@ mod tests {
     fn the_gaps_of_the_list_ask_for_nothing() {
         let (set, strip) = tabs(MOCK);
         let rows = rows(&set, &strip);
-        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0).list);
+        let layout = layout_list(&rows, PaneRects::new(WINDOW, 248.0, false).list);
         // The 6 px between the loose row and the first card, and the room under the last block.
         for y in [
             layout.rows[0].bottom() + 3.0,
@@ -2667,36 +2734,34 @@ mod tests {
         }
     }
 
-    /// The footer's New Tab button: from the footer's left on the line of its buttons, as wide as
-    /// its content, and in a narrow pane cut short of the button beside it.
+    /// The caption's New Tab button stands at its place at every width, with and without the
+    /// arrow, 4 px short of `⋯`.
     #[test]
-    fn the_new_tab_button_stands_at_the_footers_left_short_of_the_next_button() {
-        let place = |width: f32, bell: bool| {
-            let rects = PaneRects::new(WINDOW, width);
-            let nodes = Harness::new().footer(&rects, bell);
-            let b = node(&nodes, Role::Button, "New Tab").bounds;
-            let next = if bell { rects.bell } else { rects.menu };
-            assert_eq!((b.x, b.y, b.h), (12.0, 626.0, 24.0), "{width} {bell}");
-            assert!(b.right() <= next.x - 8.0, "{width} {bell}: {b:?}");
-            b
-        };
-        // Room to spare at the default and the least width: the content's own width, the same
-        // with and without the bell.
-        let wide = place(248.0, false);
-        for (width, bell) in [(248.0, true), (200.0, false), (200.0, true), (420.0, true)] {
-            assert_eq!(place(width, bell), wide, "{width} {bell}");
+    fn the_new_tab_button_stands_at_the_captions_right_end() {
+        for width in [200.0, 248.0, 420.0] {
+            for has_arrow in [true, false] {
+                let rects = PaneRects::new(WINDOW, width, has_arrow);
+                let arrow = has_arrow.then_some(NewTabArrow {
+                    name: "New Tab in Profile",
+                    open: false,
+                });
+                let (_, nodes) = Harness::new().caption_frame(&rects, arrow, vec![]);
+                let b = node(&nodes, Role::Button, "New Tab").bounds;
+                assert_eq!((b.x, b.y, b.w, b.h), (rects.new_tab.x, 36.0, 24.0, 24.0));
+                assert_eq!(
+                    b.right() + 16.0 * f32::from(u8::from(has_arrow)),
+                    rects.new_tab.right()
+                );
+                assert_eq!(rects.new_tab.x - rects.menu.right(), INBOX_GAP, "{width}");
+            }
         }
-        assert!(wide.w > 60.0 && wide.right() < 176.0 - 8.0, "{wide:?}");
-        // Narrower than the content: the label gives way, never the bell.
-        let cut = place(130.0, true);
-        assert!(cut.w < wide.w, "{cut:?}");
     }
 
     /// While the rows overflow the list they keep clear of the scroll thumb's track; while they
     /// fit they are as wide as the list (D26').
     #[test]
     fn an_overflowing_list_keeps_a_gutter_for_the_scroll_thumb() {
-        // Loose tabs are 38 apart in a list 583 high: 15 fit (570), 16 do not (608).
+        // Loose tabs are 38 apart in a list 598 high: 15 fit (570), 16 do not (608).
         let titles: Vec<String> = (1..=60).map(|i| format!("tab {i}")).collect();
         let loose: Vec<(&str, &str)> = titles.iter().map(|t| (t.as_str(), "")).collect();
         let groups: Vec<String> = (0..60).map(|i| format!("area {}", i / 6)).collect();
@@ -2706,7 +2771,7 @@ mod tests {
             .map(|(t, g)| (t.as_str(), g.as_str()))
             .collect();
         for width in [200.0, 248.0, 420.0] {
-            let rects = PaneRects::new(WINDOW, width);
+            let rects = PaneRects::new(WINDOW, width, false);
             let limit = viewport(&rects).right() - scrollbar::BAR - 3.0;
             for (picture, overflows) in [
                 (&loose[..15], false),
@@ -2740,7 +2805,7 @@ mod tests {
             }
         }
         // What a frame draws and presses is that layout.
-        let rects = PaneRects::new(WINDOW, 248.0);
+        let rects = PaneRects::new(WINDOW, 248.0, false);
         let limit = viewport(&rects).right() - scrollbar::BAR - 3.0;
         let (set, strip) = tabs(&grouped);
         let built = rows(&set, &strip);
@@ -2824,7 +2889,7 @@ mod tests {
             .map(|(t, g)| (t.as_str(), g.as_str()))
             .collect();
         let (mut set, strip) = tabs(&picture);
-        let list = PaneRects::new(WINDOW, 248.0).list;
+        let list = PaneRects::new(WINDOW, 248.0, false).list;
         let layout = layout_list(&rows(&set, &strip), list);
         assert!(layout.height > 4.0 * list.h, "{}", layout.height);
         // Where the row named `title` stands in the window, and whether it is in the list.
@@ -2874,9 +2939,11 @@ mod tests {
         h.frame(&built, vec![]);
         let (_, nodes) = h.frame(&built, vec![]);
         assert!(place(&nodes, "tab 1").1);
-        // A press where the footer is reaches no row, whatever lies there unscrolled.
-        let footer = middle(PaneRects::new(WINDOW, 248.0).footer);
-        let (down, up) = h.click(&built, footer, PointerButton::Primary);
+        // A press on the caption's empty part reaches no row, whatever lies there unscrolled.
+        let r = PaneRects::new(WINDOW, 248.0, false);
+        let empty = (r.label.right() + 2.0, r.caption.y + 2.0);
+        assert!(empty.0 < r.bell.x);
+        let (down, up) = h.click(&built, empty, PointerButton::Primary);
         assert_eq!((down, up), (ListOut::default(), ListOut::default()));
     }
 
@@ -2891,7 +2958,7 @@ mod tests {
         set.set_collapsed(last, true);
         set.activate(strip[40].id);
         let built = rows(&set, &strip);
-        let list = PaneRects::new(WINDOW, 248.0).list;
+        let list = PaneRects::new(WINDOW, 248.0, false).list;
         let mut h = Harness::new();
         h.reveal = true;
         h.frame(&built, vec![]);
@@ -2928,13 +2995,18 @@ mod tests {
     }
 
     fn area() -> Rect {
-        PaneRects::new(WINDOW, 248.0).list
+        PaneRects::new(WINDOW, 248.0, false).list
     }
 
-    /// The slot of a drag of `item` at `y` of the list of `set`.
+    /// The list of the slot tests' numbers: 583 high from y 34 (where the pane's list stood
+    /// before the caption row). The slot rules depend on the list's own geometry, not on where
+    /// the pane puts it.
+    const SLOT_AREA: Rect = Rect::new(8.0, 34.0, 232.0, 583.0);
+
+    /// The slot of a drag of `item` at `y` of the list of `set`, laid out in [`SLOT_AREA`].
     fn slot(set: &TabSet<()>, strip: &[StripTab<'_>], item: DragItem, y: f32) -> Option<Slot> {
         let rows = rows(set, strip);
-        slot_at(&rows, &layout_list(&rows, area()), item, y)
+        slot_at(&rows, &layout_list(&rows, SLOT_AREA), item, y)
     }
 
     /// A line between blocks, centred at `y`: as wide as the list.
@@ -3337,13 +3409,13 @@ mod tests {
         let logs = strip[2].id;
         let api = set.group_named("api");
         let mut h = Harness::new();
-        let (down, dragging) = start_drag(&mut h, &list, (110.0, 155.0), (110.0, 196.0));
+        let (down, dragging) = start_drag(&mut h, &list, (110.0, 183.0), (110.0, 224.0));
         // The press activates, as without a drag; the drag asks for nothing more.
         assert_eq!(down.events, [PaneEvent::Activate(logs)]);
         assert_eq!(dragging.events, [PaneEvent::Dragging]);
         let (still, _) = h.frame(&list, vec![]);
         assert_eq!(still.events, [PaneEvent::Dragging]);
-        let (up, _) = h.frame(&list, vec![button((110.0, 196.0), false)]);
+        let (up, _) = h.frame(&list, vec![button((110.0, 224.0), false)]);
         assert_eq!(
             up.events,
             [PaneEvent::Drop {
@@ -3355,7 +3427,7 @@ mod tests {
         let (after, _) = h.frame(&list, vec![]);
         assert_eq!(after, ListOut::default());
         // A move of less than the 4 px threshold is no drag.
-        let (_, small) = start_drag(&mut Harness::new(), &list, (110.0, 155.0), (110.0, 158.0));
+        let (_, small) = start_drag(&mut Harness::new(), &list, (110.0, 183.0), (110.0, 186.0));
         assert!(small.events.is_empty(), "{:?}", small.events);
     }
 
@@ -3366,10 +3438,10 @@ mod tests {
         // `logs` onto itself; `shop`'s header over `api`'s rows; `logs` over the terminal and
         // above the window.
         for (from, to) in [
-            ((110.0, 155.0), (110.0, 130.0)),
-            ((110.0, 230.0), (110.0, 155.0)),
-            ((110.0, 155.0), (400.0, 80.0)),
-            ((110.0, 155.0), (110.0, -20.0)),
+            ((110.0, 183.0), (110.0, 158.0)),
+            ((110.0, 258.0), (110.0, 183.0)),
+            ((110.0, 183.0), (400.0, 80.0)),
+            ((110.0, 183.0), (110.0, -20.0)),
         ] {
             let mut h = Harness::new();
             let (_, dragging) = start_drag(&mut h, &list, from, to);
@@ -3379,14 +3451,15 @@ mod tests {
         }
         // Out and back in: the drop is made.
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 155.0), (400.0, 80.0));
-        h.frame(&list, vec![moved((110.0, 210.0))]);
-        let (up, _) = h.frame(&list, vec![button((110.0, 210.0), false)]);
+        start_drag(&mut h, &list, (110.0, 183.0), (400.0, 80.0));
+        h.frame(&list, vec![moved((110.0, 238.0))]);
+        let (up, _) = h.frame(&list, vec![button((110.0, 238.0), false)]);
         assert!(matches!(up.events[..], [PaneEvent::Drop { .. }]));
-        // Over the header or the footer: the slot at that edge of the list.
-        for (to, want) in [((110.0, 10.0), 0), ((110.0, 638.0), 6)] {
+        // Over the header, the caption (its `+` included) or the empty room under the rows: the
+        // slot at that edge of the list.
+        for (to, want) in [((110.0, 10.0), 0), ((110.0, 48.0), 0), ((110.0, 638.0), 6)] {
             let mut h = Harness::new();
-            start_drag(&mut h, &list, (110.0, 155.0), to);
+            start_drag(&mut h, &list, (110.0, 183.0), to);
             let (up, _) = h.frame(&list, vec![button(to, false)]);
             assert!(
                 matches!(
@@ -3403,13 +3476,13 @@ mod tests {
     fn escape_or_a_lost_window_ends_the_drag_with_nothing_moved() {
         let (set, strip) = cards();
         let list = rows(&set, &strip);
-        let to = (110.0, 210.0);
+        let to = (110.0, 238.0);
         // Escape.
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 155.0), to);
+        start_drag(&mut h, &list, (110.0, 183.0), to);
         let (cancelled, _) = h.frame(&list, vec![escape()]);
         assert!(cancelled.events.is_empty(), "{:?}", cancelled.events);
-        let (still, _) = h.frame(&list, vec![moved((110.0, 215.0))]);
+        let (still, _) = h.frame(&list, vec![moved((110.0, 243.0))]);
         assert!(
             still.events.is_empty(),
             "the held button drags nothing more"
@@ -3418,12 +3491,12 @@ mod tests {
         assert!(up.events.is_empty(), "{:?}", up.events);
         // Escape before the release of the same frame cancels too.
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 155.0), to);
+        start_drag(&mut h, &list, (110.0, 183.0), to);
         let (up, _) = h.frame(&list, vec![escape(), button(to, false)]);
         assert!(up.events.is_empty(), "{:?}", up.events);
         // The window loses the keyboard.
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 155.0), to);
+        start_drag(&mut h, &list, (110.0, 183.0), to);
         h.focused = false;
         let (lost, _) = h.frame(&list, vec![]);
         assert!(lost.events.is_empty(), "{:?}", lost.events);
@@ -3431,7 +3504,7 @@ mod tests {
         let (up, _) = h.frame(&list, vec![button(to, false)]);
         assert!(up.events.is_empty(), "{:?}", up.events);
         // The next drag works.
-        let (_, again) = start_drag(&mut h, &list, (110.0, 155.0), to);
+        let (_, again) = start_drag(&mut h, &list, (110.0, 183.0), to);
         assert_eq!(again.events, [PaneEvent::Dragging]);
     }
 
@@ -3440,14 +3513,14 @@ mod tests {
         let (mut set, strip) = cards();
         let list = rows(&set, &strip);
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 155.0), (110.0, 210.0));
+        start_drag(&mut h, &list, (110.0, 183.0), (110.0, 238.0));
         // Its card collapses under it (a program's `ctl`, or a menu's shortcut).
         let api = set.group_named("api").expect("group");
         set.set_collapsed(api, true);
         let collapsed = rows(&set, &strip);
         let (gone, _) = h.frame(&collapsed, vec![]);
         assert!(gone.events.is_empty(), "{:?}", gone.events);
-        let (up, _) = h.frame(&collapsed, vec![button((110.0, 210.0), false)]);
+        let (up, _) = h.frame(&collapsed, vec![button((110.0, 238.0), false)]);
         assert!(up.events.is_empty(), "{:?}", up.events);
     }
 
@@ -3457,10 +3530,10 @@ mod tests {
         let list = rows(&set, &strip);
         let shop = set.group_named("shop").expect("group");
         let mut h = Harness::new();
-        let (down, dragging) = start_drag(&mut h, &list, (110.0, 230.0), (110.0, 80.0));
+        let (down, dragging) = start_drag(&mut h, &list, (110.0, 258.0), (110.0, 108.0));
         assert!(down.events.is_empty(), "{:?}", down.events);
         assert_eq!(dragging.events, [PaneEvent::Dragging]);
-        let (up, _) = h.frame(&list, vec![button((110.0, 80.0), false)]);
+        let (up, _) = h.frame(&list, vec![button((110.0, 108.0), false)]);
         assert_eq!(
             up.events,
             [PaneEvent::Drop {
@@ -3471,12 +3544,12 @@ mod tests {
         );
         // Dropped back where it was: no toggle either.
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 230.0), (110.0, 260.0));
-        let (up, _) = h.frame(&list, vec![button((110.0, 260.0), false)]);
+        start_drag(&mut h, &list, (110.0, 258.0), (110.0, 288.0));
+        let (up, _) = h.frame(&list, vec![button((110.0, 288.0), false)]);
         assert!(up.events.is_empty(), "{:?}", up.events);
         // A drag from the `+` or a row's close button drags nothing.
-        for from in [(222.0, 231.0), (222.0, 155.0)] {
-            let (_, drag) = start_drag(&mut Harness::new(), &list, from, (110.0, 80.0));
+        for from in [(222.0, 259.0), (222.0, 183.0)] {
+            let (_, drag) = start_drag(&mut Harness::new(), &list, from, (110.0, 108.0));
             assert!(drag.events.is_empty(), "{from:?}: {:?}", drag.events);
         }
     }
@@ -3502,7 +3575,7 @@ mod tests {
                 (out, area.y - first)
             };
             let bottom = (110.0, area.bottom() - 1.0);
-            start_drag(&mut h, &list, (110.0, 50.0), (110.0, 300.0));
+            start_drag(&mut h, &list, (110.0, 78.0), (110.0, 328.0));
             assert_eq!(top(&mut h).1, 0.0, "{tier:?}: the middle scrolls nothing");
             h.frame(&list, vec![moved(bottom)]);
             // A second at about 700 px/s.
@@ -3518,7 +3591,7 @@ mod tests {
             assert!((end - (height - area.h)).abs() < 0.5, "{tier:?}: {end}");
             assert_eq!(out.events, [PaneEvent::Dragging]);
             // Back in the middle it stays.
-            h.frame(&list, vec![moved((110.0, 300.0))]);
+            h.frame(&list, vec![moved((110.0, 328.0))]);
             top(&mut h);
             let rest = top(&mut h).1;
             assert!((top(&mut h).1 - rest).abs() < 0.01, "{tier:?}");
@@ -3561,7 +3634,7 @@ mod tests {
         let (set, strip) = tabs(&picture);
         let list = rows(&set, &strip);
         let mut h = Harness::new();
-        start_drag(&mut h, &list, (110.0, 50.0), (500.0, area().bottom() - 1.0));
+        start_drag(&mut h, &list, (110.0, 78.0), (500.0, area().bottom() - 1.0));
         for _ in 0..20 {
             h.frame(&list, vec![]);
         }

@@ -494,7 +494,7 @@ struct Scene {
 /// The pane at its default width.
 const PANE: Option<u32> = Some(DEFAULT_PANE_WIDTH);
 
-/// The inbox with what the scene's notices put in it: the footer bell, the list closed.
+/// The inbox with what the scene's notices put in it: the caption bell, the list closed.
 const NOTICE_BELL: Option<InboxScene> = Some(InboxScene {
     fill: |_| {},
     open: false,
@@ -858,25 +858,27 @@ const OPEN_APP_PROFILES: &[(usize, Input)] = &[
 ];
 /// Where the second row of the app menu is, in the top bar view at the window's first size.
 const APP_PROFILES_ROW: (f32, f32) = (900.0, 114.0);
-/// The picker's scenes: the pointer on the strip's `+` and its arrow, and on the pane footer's
-/// button and its arrow, in the dump's window with the profiles staged.
+/// The picker's scenes: the pointer on the strip's `+` and its arrow, and on the pane caption's
+/// button and its arrow, in the dump's window with the profiles staged (the caption's `+` is at
+/// (196, 36), 24 wide, its arrow 16 beside it; a test holds the points to
+/// [`PaneRects::new_tab`]).
 const OVER_STRIP_PLUS: (f32, f32) = (473.0, 50.0);
 const OVER_STRIP_ARROW: (f32, f32) = (490.0, 50.0);
-const OVER_FOOTER_MAIN: (f32, f32) = (60.0, 638.0);
-const OVER_FOOTER_ARROW: (f32, f32) = (122.0, 638.0);
+const OVER_CAPTION_MAIN: (f32, f32) = (208.0, 48.0);
+const OVER_CAPTION_ARROW: (f32, f32) = (228.0, 48.0);
 const HOVER_STRIP_PLUS: &[(usize, Input)] =
     &[(1, Input::Move(OVER_STRIP_PLUS.0, OVER_STRIP_PLUS.1))];
-const HOVER_FOOTER_MAIN: &[(usize, Input)] =
-    &[(1, Input::Move(OVER_FOOTER_MAIN.0, OVER_FOOTER_MAIN.1))];
-const HOVER_FOOTER_ARROW: &[(usize, Input)] =
-    &[(1, Input::Move(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1))];
+const HOVER_CAPTION_MAIN: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_CAPTION_MAIN.0, OVER_CAPTION_MAIN.1))];
+const HOVER_CAPTION_ARROW: &[(usize, Input)] =
+    &[(1, Input::Move(OVER_CAPTION_ARROW.0, OVER_CAPTION_ARROW.1))];
 const OPEN_STRIP_PICKER: &[(usize, Input)] = &[
     (1, Input::Move(OVER_STRIP_ARROW.0, OVER_STRIP_ARROW.1)),
     (2, Input::Click(OVER_STRIP_ARROW.0, OVER_STRIP_ARROW.1)),
 ];
-const OPEN_FOOTER_PICKER: &[(usize, Input)] = &[
-    (1, Input::Move(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1)),
-    (2, Input::Click(OVER_FOOTER_ARROW.0, OVER_FOOTER_ARROW.1)),
+const OPEN_CAPTION_PICKER: &[(usize, Input)] = &[
+    (1, Input::Move(OVER_CAPTION_ARROW.0, OVER_CAPTION_ARROW.1)),
+    (2, Input::Click(OVER_CAPTION_ARROW.0, OVER_CAPTION_ARROW.1)),
 ];
 const OPEN_SUBMENU_FLIPPED: &[(usize, Input)] = &[
     (1, Input::Move(400.0, OVER_TAB.1)),
@@ -1548,26 +1550,26 @@ const SCENES: &[Scene] = &[
         ..STRIP_PROFILES
     },
     Scene {
-        name: "pane-footer-split@2x.png",
+        name: "pane-caption-split@2x.png",
         tabs: FOUR,
         profiles: true,
         pane: PANE,
         ..BASE
     },
     Scene {
-        name: "pane-footer-split-hover@2x.png",
+        name: "pane-caption-split-hover@2x.png",
         tabs: FOUR,
         profiles: true,
         pane: PANE,
-        script: HOVER_FOOTER_MAIN,
+        script: HOVER_CAPTION_MAIN,
         ..BASE
     },
     Scene {
-        name: "pane-footer-split-arrow@2x.png",
+        name: "pane-caption-split-arrow@2x.png",
         tabs: FOUR,
         profiles: true,
         pane: PANE,
-        script: HOVER_FOOTER_ARROW,
+        script: HOVER_CAPTION_ARROW,
         ..BASE
     },
     Scene {
@@ -1575,7 +1577,7 @@ const SCENES: &[Scene] = &[
         tabs: FOUR,
         profiles: true,
         pane: PANE,
-        script: OPEN_FOOTER_PICKER,
+        script: OPEN_CAPTION_PICKER,
         ..BASE
     },
     Scene {
@@ -1674,8 +1676,8 @@ const SCENES: &[Scene] = &[
         },
         ..BASE
     },
-    // The side pane view (the frame: header, footer, the empty list): both looks, the footer with
-    // and without the bell, the menus opening upward from it, Windows chrome, opaque, the settings
+    // The side pane view (the frame: header, caption, the empty list): both looks, the caption with
+    // and without the bell, the menus opening downward from it, Windows chrome, opaque, the settings
     // page in the card, and the width's two limits.
     Scene {
         name: "pane@2x.png",
@@ -2160,7 +2162,12 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     let placement = r.place_for(window, scale, scene.chrome).placement;
     let (cols, rows) = (placement.cols, placement.rows);
     let view_kind = pane::resolve(scene.pane.is_some(), pane_width, window.0, scene.chrome);
-    let layout = Layout::for_view(Rect::new(0.0, 0.0, window.0, window.1), false, view_kind);
+    let layout = Layout::for_view(
+        Rect::new(0.0, 0.0, window.0, window.1),
+        false,
+        scene.profiles,
+        view_kind,
+    );
     let failure = SpawnFailure {
         kind: std::io::ErrorKind::NotFound,
         program: "pwsh.exe".to_owned(),
@@ -2395,9 +2402,9 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
     };
     let mut place = match scene.menu {
         MenuScene::App => {
-            // As the app: below the strip's button, above the pane's.
+            // As the app: below the strip's button, and below the pane's.
             let (side, align) = if layout.pane.is_some() {
-                (Side::Top, PlaceAlign::Start)
+                (Side::Bottom, PlaceAlign::Start)
             } else {
                 (Side::Bottom, PlaceAlign::End)
             };
@@ -2631,14 +2638,14 @@ fn dump_scene(r: &mut Renderer, scene: &Scene, path: &Path) -> Result<u8, String
                 ctx.at,
             ));
         }
-        // As the app: the strip's arrow, or the pane footer's button, opens the New Tab picker.
+        // As the app: the strip's arrow, or the pane caption's button, opens the New Tab picker.
         let mut opened = drawn
             .strip_menu
             .map(|at| (false, split_button::menu_place(at, false)));
         for event in &drawn.pane_events {
             match *event {
                 PaneEvent::ProfileMenu(at) => {
-                    opened = Some((true, split_button::menu_place(at, true)));
+                    opened = Some((true, split_button::menu_place(at, false)));
                 }
                 PaneEvent::GroupProfileMenu { at, .. } => {
                     opened = Some((true, MenuPlace::At(at)));
@@ -2774,6 +2781,22 @@ mod tests {
             })
             .find(|dir| !dir.exists())
             .unwrap_or_else(|| panic!("no free scratch name for {base}"))
+    }
+
+    /// The hover and click points of the pane's picker scenes are on the caption's New Tab button:
+    /// the first on its main part, the second on its arrow, in the pane of the dump's window.
+    #[test]
+    fn the_caption_scene_points_are_on_the_new_tab_button() {
+        let rects = pane::PaneRects::new(
+            Rect::new(0.0, 0.0, SIZE.0, SIZE.1),
+            DEFAULT_PANE_WIDTH as f32,
+            true,
+        );
+        let main = Rect::new(rects.new_tab.x, rects.new_tab.y, 24.0, rects.new_tab.h);
+        let arrow = Rect::new(main.right(), main.y, split_button::ARROW_WIDTH, main.h);
+        assert!(main.contains(OVER_CAPTION_MAIN), "{main:?}");
+        assert!(arrow.contains(OVER_CAPTION_ARROW), "{arrow:?}");
+        assert_eq!(arrow.right(), rects.new_tab.right());
     }
 
     #[test]
@@ -2970,18 +2993,21 @@ mod tests {
             }
         }
         // The split buttons: the arrow, the two hover levels and the open picker are each their
-        // own picture, in the strip and in the pane's footer.
+        // own picture, in the strip and in the pane's caption.
         assert_ne!(named("strip-split@2x.png"), tabs);
         for (a, b) in [
             ("strip-split@2x.png", "strip-split-hover@2x.png"),
             ("strip-split@2x.png", "menu-new-tab-in@2x.png"),
-            ("pane@2x.png", "pane-footer-split@2x.png"),
-            ("pane-footer-split@2x.png", "pane-footer-split-hover@2x.png"),
+            ("pane@2x.png", "pane-caption-split@2x.png"),
             (
-                "pane-footer-split-hover@2x.png",
-                "pane-footer-split-arrow@2x.png",
+                "pane-caption-split@2x.png",
+                "pane-caption-split-hover@2x.png",
             ),
-            ("pane-footer-split-arrow@2x.png", "pane-new-tab-in@2x.png"),
+            (
+                "pane-caption-split-hover@2x.png",
+                "pane-caption-split-arrow@2x.png",
+            ),
+            ("pane-caption-split-arrow@2x.png", "pane-new-tab-in@2x.png"),
         ] {
             assert_ne!(named(a), named(b), "{a} and {b}");
         }
