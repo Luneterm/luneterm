@@ -44,11 +44,14 @@ pub const CARD_MIN_WIDTH: f32 = 480.0;
 pub const PAD: f32 = 8.0;
 /// The caption row's height, under the title band.
 pub const CAPTION_HEIGHT: f32 = 28.0;
-/// How far inside the content the caption's label and buttons start.
+/// How far inside the content the caption's buttons end.
 pub const CAPTION_INSET: f32 = 4.0;
-/// The extra space after each glyph of the caption's label, logical px (about 0.055 em at 11 px;
-/// the toolkit's text style has no tracking, so the label is placed glyph by glyph).
-const LABEL_TRACKING: f32 = 0.6;
+/// How far inside the content the caption's label starts (mockup 9c: 20 px from the pane's edge,
+/// under the row marks).
+pub const LABEL_INSET: f32 = 12.0;
+/// The extra space after each glyph of the caption's label, logical px (0.07 em at 11 px, as
+/// mockup 9c; the toolkit's text style has no tracking, so the label is placed glyph by glyph).
+const LABEL_TRACKING: f32 = 0.77;
 /// The width of the zone at the pane's right edge that drags its width.
 pub const EDGE_ZONE: f32 = 6.0;
 /// The codicon `layout-sidebar-left`: the hide button, the show button and their menu row.
@@ -155,7 +158,7 @@ impl PaneRects {
             OVERFLOW_SIZE,
             OVERFLOW_SIZE,
         );
-        let label_x = rect.x + PAD + CAPTION_INSET;
+        let label_x = rect.x + PAD + LABEL_INSET;
         PaneRects {
             rect,
             header,
@@ -300,7 +303,7 @@ pub fn paint<H: Copy + PartialEq>(
     if rects.label.w <= 0.0 {
         return;
     }
-    let style = Style::ui(theme.font_s, theme.fg_muted).medium();
+    let style = Style::ui(theme.font_s, theme.fg_tertiary).medium();
     p.push_clip(rects.label);
     let mut x = rects.label.x;
     for glyph in label.chars() {
@@ -1708,11 +1711,10 @@ pub fn new_tab_button(
     if rect.w <= 0.0 {
         return NewTabOut::default();
     }
-    let theme = *ui.theme();
     let name = ui.tr("menu.newTab");
     let mut button = SplitButton::icon(icon::ADD, name)
         .with_glyph_size(16.0)
-        .with_color(theme.fg_muted)
+        .with_arrow_glyph(10.0)
         .with_gap(0.0)
         .with_opens_up(false);
     if let Some(arrow) = arrow {
@@ -1825,7 +1827,12 @@ mod tests {
                 assert_eq!(r.new_tab.w, want, "{tag}");
                 assert_eq!(r.list.y, r.caption.bottom(), "{tag}");
                 assert_eq!(r.list.bottom(), r.rect.bottom(), "{tag}");
-                assert!(r.label.x >= r.rect.x + PAD, "{tag}: {:?}", r.label);
+                assert_eq!(
+                    r.label.x,
+                    r.rect.x + PAD + LABEL_INSET,
+                    "{tag}: {:?}",
+                    r.label
+                );
                 assert!(r.label.right() <= r.bell.x, "{tag}: {:?}", r.label);
                 // The buttons and the label stand inside the caption; none reaches the edge zone.
                 for c in [r.new_tab, r.menu, r.bell, r.label] {
