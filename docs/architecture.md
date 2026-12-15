@@ -1181,12 +1181,15 @@ shows, the choice stays and the show button is not drawn.
   window resize takes. The pane has no glass layer of its own (it sits on the window panel). The
   Settings page draws in the card with the pane live; a press on a tab row, a New Tab action, an app
   menu row other than Settings, About and the pane toggle, or opening the inbox leaves the page.
-- *Footer.* One row: New Tab at the left (a `+` and its label, no outline, as wide as that needs up
-  to the next button, the label cut short there), and at the right the bell (only while the inbox has
-  entries) beside the app menu. The inbox list and the app menu open upward, over the terminal.
-  Toasts stay at the card's bottom right in both views.
+- *Caption.* A 28 px row under the header, with no divider: "TABS" at the left (11 px medium, dim,
+  letter-spaced; paint only, kerning inside the word is lost), and at the right, packed right to
+  left, the bell (only while the inbox has entries), the app menu `⋯` and New Tab, an icon-only `+`
+  (named "New Tab") that has the picker's arrow while a profile exists, which moves `⋯` and the bell
+  16 px left. The picker, the app menu and the inbox list open downward from their buttons, over the
+  terminal. The row's empty part is inert (it is no window drag). Toasts stay at the card's bottom
+  right in both views.
 - *List.* Loose tab rows and group cards (header with name and tab count, then the member rows unless
-  collapsed), scrolling between header and footer. While they overflow the list, rows and cards stop
+  collapsed), scrolling from under the caption to the pane's bottom. While they overflow the list, rows and cards stop
   3 px short of the scroll thumb's track; while they fit they use the full width. An activation change,
   a go-to or the pane appearing scrolls the active row into view (the card header when the group is
   collapsed). A row activates on the press, as on the strip; the active and the hovered row have a
@@ -1208,6 +1211,8 @@ shows, the choice stays and the show button is not drawn.
   highlighted collapsed card) marks the slot, the list scrolls near its edges, and Escape, a loss of
   window focus or a release outside the pane cancels. The commit is `TabSet::move_tab` or
   `move_group`; the active tab never changes (a dragged row became active at its press).
+  A release over the caption (the New Tab button included) drops at the slot at the top edge of what
+  shows and makes no tab.
 - *Not run in a real window yet:* pane, menu and drag behaviour is covered by tests and offscreen
   dumps; the Windows and Linux GUI has not been run with it.
 
@@ -1375,7 +1380,7 @@ background tab also leaves an inbox row (next part).
 
 **Bell and notifications (bell-notifications plan).** A bell in a background tab shows an amber dot
 on that tab; a program message (plain OSC 9, or `OSC 777;notify;<title>;<body>`) shows an in-app
-toast and is kept in an inbox (the bell in the bar's header or the pane's footer). Nothing goes to
+toast and is kept in an inbox (the bell in the bar's header or the pane's caption). Nothing goes to
 the OS but the attention request above (the bell's, and a message's in an unfocused window).
 - *Path.* Bytes reach `lune-vt`: `ext/osc_notify.rs` turns a message into
   `HostEvent::Notification { title, body }`, only with `StandardExtensions::notifications` on (the
