@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/luneterm"]
 
 [workspace.package]
-version = "0.9.5"
+version = "0.9.6"
 edition = "2024"
 rust-version = "1.90"
 publish = false
@@ -38,21 +38,37 @@ unwrap_used = "warn"
 collapsible_if = "allow"
 manual_is_multiple_of = "allow"
 
-# Shipping build: small and fast. Terminal throughput matters, so opt-level stays 3.
+# Shipping build: small and fast. Terminal throughput matters, so the engine and the renderer stay at
+# opt-level 3; everything else is built for size.
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.lune-vt]
+opt-level = 3
+
+[profile.release.package.lune-termview]
+opt-level = 3
 
 # The shipping build of the C ABI library: `cargo build -p luneterm-ffi --profile ffi-release`.
 # Release, but unwinding, so `catch_unwind` can keep a panic from crossing into the host (program
 # D18, M8 D4); profiles cannot be set per package. luneterm-ffi refuses `panic = "abort"`.
 [profile.ffi-release]
 inherits = "release"
+opt-level = 3
 panic = "unwind"
 
 # Size experiments only (`cargo build --profile min-size`); measure throughput before adopting.
 [profile.min-size]
 inherits = "release"
+opt-level = "z"
+
+# The overrides of `release` are inherited too, so they are set back here.
+[profile.min-size.package.lune-vt]
+opt-level = "z"
+
+[profile.min-size.package.lune-termview]
 opt-level = "z"
