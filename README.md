@@ -29,7 +29,7 @@ of xterm.js 6.0.0, checked against the original with golden and differential tes
 on the GPU by [luneui](https://github.com/lune-rs/luneui): **no web engine and no CSS**.
 
 <p align="center">
-  <img alt="Luneterm with the side pane open: coloured tab groups on the left, a shell on the right" src="docs/images/side-pane.png" width="100%">
+  <img alt="Luneterm on Windows 11, with the wallpaper showing through the glass: coloured tab groups on the left, a shell on the right" src="docs/images/side-pane.webp" width="100%">
 </p>
 
 **Status** (December 2026): version 0.9, in active development. It runs real shells in tabs on all
@@ -54,17 +54,17 @@ three systems and updates itself. The builds are unsigned, so each system warns 
 
 <table>
   <tr>
-    <td width="50%"><img alt="Terminal with the top tab bar" src="docs/images/terminal.png"><br><sub><b>Top bar</b>: colours, text styles, wide characters, icons</sub></td>
-    <td width="50%"><img alt="Notification list" src="docs/images/notifications.png"><br><sub><b>Notifications</b>: what happened in the tabs you were not watching</sub></td>
+    <td width="50%"><img alt="Terminal with the top tab bar" src="docs/images/terminal.webp"><br><sub><b>Top bar</b>: colours, text styles, wide characters, icons</sub></td>
+    <td width="50%"><img alt="Notification list" src="docs/images/notifications.webp"><br><sub><b>Notifications</b>: what happened in the tabs you were not watching</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img alt="Settings page" src="docs/images/settings.png"><br><sub><b>Settings</b>: glass, fonts, palettes and behaviour</sub></td>
-    <td width="50%"><img alt="Menu" src="docs/images/tab-menu.png"><br><sub><b>Menu</b>: tabs, groups and profiles</sub></td>
+    <td width="50%"><img alt="Settings page" src="docs/images/settings.webp"><br><sub><b>Settings</b>: glass, fonts, palettes and behaviour</sub></td>
+    <td width="50%"><img alt="Menu" src="docs/images/tab-menu.webp"><br><sub><b>Menu</b>: tabs, groups and profiles</sub></td>
   </tr>
 </table>
 
-These images are frames the app's own renderer draws offscreen, in the solid dark look. On macOS and
-Windows the desktop shows through the window.
+These are captures of Luneterm 0.9.6 on Windows 11: the blue behind the text is the desktop wallpaper,
+showing through the glass.
 
 ## 🚀 Install
 
